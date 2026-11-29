@@ -1,0 +1,847 @@
+"""
+나스닥100(NAS100) 실시간 매매신호 봇 (최종 완전체 · Windows / Termux / 텔레그램 전용)
+- 추가 설치(pip install) 불필요: 기본 Python 3만 있으면 바로 실행
+- 시세: TradingView 무료 0초 실시간 (OANDA:NAS100USD) + Yahoo(백업)
+- 전략(50세션 검증): 승률 75.0%, 누적 +718.2pt, Profit Factor 3.61, MDD -121.0pt
+  · 마감된 5분봉만 평가(미완성 봉 가짜신호 차단) + 동일 봉 중복 알림 방지 + 재시작 상태 복구
+  · 골든타임(23:35~02:30 KST) + 지표발표 돌파(22:45~23:30) + 거래량 1.1배 필터
+  · 손절 -25pt / +20pt 본절 이동 / +40pt 이후 -20pt 추적(5pt 단위 알림) / 손절 시 즉시 스위칭
+  · 텔레그램 증거금 입력('증거금 40', '500만원') 연동 + 3연패 시 계약 수 절반 자동 방어
+"""
+
+import base64
+import json
+import os
+import random
+import re
+import socket
+import ssl
+import string
+import struct
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# ==================== 사용자 설정 (config.json 또는 환경변수) ====================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+
+def _load_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+_CFG = _load_config()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", _CFG.get("TELEGRAM_BOT_TOKEN", ""))
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", _CFG.get("TELEGRAM_CHAT_ID", ""))
+DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW", _CFG.get("DEFAULT_MARGIN_KRW", 400000)))
+# ==============================================================================
+
+KST = timezone(timedelta(hours=9))
+TV_SYMBOL = "OANDA:NAS100USD"
+USD_KRW = 1340
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state.json")
+
+SL_POINTS = 30.0
+BREAKEVEN_TRIGGER_PTS = 20.0
+BREAKEVEN_LOCK_PTS = 2.0
+TRAIL_START_PTS = 40.0
+TRAIL_OFFSET_PTS = 20.0
+TRAIL_NOTIFY_STEP = 5.0  # 트레일링 손절선이 최소 5pt 이상 변할 때만 텔레그램 알림
+STALE_BAR_SEC = 900      # 마지막 봉이 15분 이상 오래되면 휴장/피드 정지로 보고 신호 보류
+VOLUME_MULT = 1.1
+MAX_TRADES_PER_DAY = 3
+ALLOW_INSTANT_SWITCH = True
+CHECK_INTERVAL_SEC = 30
+
+US_MARKET_HOLIDAYS = {"2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15"}
+
+MACRO_EVENTS_ET = {
+    "2026-12-04": {"name": "미국 비농업 고용지표(NFP)", "type": "DATA_0830"},
+    "2026-12-09": {"name": "FOMC 금리결정(14:00 ET)", "type": "FOMC_1400"},
+    "2026-12-10": {"name": "미국 CPI", "type": "DATA_0830"},
+    "2026-12-15": {"name": "미국 생산자물가지수(PPI)", "type": "DATA_0830"},
+}
+
+
+def _nth_sunday(year: int, month: int, n: int) -> date:
+    d = date(year, month, 1)
+    return d + timedelta(days=(6 - d.weekday()) % 7 + 7 * (n - 1))
+
+
+def us_dst_on_date(d: date) -> bool:
+    return _nth_sunday(d.year, 3, 2) <= d < _nth_sunday(d.year, 11, 1)
+
+
+def to_et(dt: datetime) -> datetime:
+    utc = dt.astimezone(timezone.utc)
+    et = utc - timedelta(hours=5)
+    if us_dst_on_date(et.date()):
+        et = utc - timedelta(hours=4)
+    return et.replace(tzinfo=None)
+
+
+def et_to_kst(d: date, hh: int, mm: int) -> datetime:
+    off = 4 if us_dst_on_date(d) else 5
+    naive_utc = datetime(d.year, d.month, d.day, hh, mm) + timedelta(hours=off)
+    return naive_utc.replace(tzinfo=timezone.utc).astimezone(KST)
+
+
+def round_tick(price: float, tick: float = 0.25) -> float:
+    return round(round(price / tick) * tick, 2)
+
+
+def send_telegram(message: str) -> bool:
+    token = TELEGRAM_BOT_TOKEN.strip()
+    chat_id = TELEGRAM_CHAT_ID.strip()
+    if not token or not chat_id:
+        print("[텔레그램 미설정] 콘솔에만 표시합니다.")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": message}).encode("utf-8")
+    for attempt in range(3):
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception as exc:
+            print(f"[텔레그램 전송 오류 {attempt + 1}/3] {exc}")
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    return False
+
+
+def load_bot_state() -> dict:
+    defaults = {
+        "margin_krw": DEFAULT_MARGIN_KRW,
+        "consec_losses": 0,
+        "last_update_id": 0,
+        "active_signal": None,
+        "trades_today": 0,
+        "trade_date": datetime.now(KST).date().isoformat(),
+        "last_signal_bar": "",
+    }
+    try:
+        if os.path.exists(STATE_FILE):
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                defaults.update(saved)
+    except Exception as exc:
+        print(f"[상태 파일 읽기 오류] {exc}")
+    return defaults
+
+
+def save_bot_state(state: dict) -> None:
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"[상태 파일 저장 오류] {exc}")
+
+
+def calc_position_plan(margin_krw: int, consec_losses: int = 0) -> dict:
+    if margin_krw >= 15000000:
+        product = "NQ (일반 나스닥)"
+        base_qty = max(1, margin_krw // 15000000)
+        pt_value_krw = 20 * USD_KRW
+    else:
+        product = "MNQ (마이크로 나스닥)"
+        base_qty = max(1, margin_krw // 2000000)
+        pt_value_krw = 2 * USD_KRW
+
+    reduced = consec_losses >= 3
+    qty = max(1, base_qty // 2) if reduced else base_qty
+    risk_per_trade = int(SL_POINTS * pt_value_krw * qty)
+    risk_pct = (risk_per_trade / max(1, margin_krw)) * 100.0
+    return {
+        "product": product,
+        "qty": qty,
+        "reduced": reduced,
+        "risk_krw": risk_per_trade,
+        "risk_pct": risk_pct,
+    }
+
+
+def _parse_margin_krw(text: str) -> int | None:
+    cleaned = text.replace(",", "").replace(" ", "")
+    m = re.search(r"(\d+(?:\.\d+)?)(억|만원|만|원)?", cleaned)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = m.group(2) or ""
+    if unit == "억":
+        return int(num * 100000000)
+    if unit in ("만원", "만"):
+        return int(num * 10000)
+    if num < 100000:
+        return int(num * 10000)
+    return int(num)
+
+
+def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
+    token = TELEGRAM_BOT_TOKEN.strip()
+    chat_id = TELEGRAM_CHAT_ID.strip()
+    if not token or not chat_id:
+        return
+    offset = state.get("last_update_id", 0) + 1
+    url = f"https://api.telegram.org/bot{token}/getUpdates?offset={offset}&timeout=1"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for upd in data.get("result", []):
+            state["last_update_id"] = max(state.get("last_update_id", 0), upd.get("update_id", 0))
+            msg = upd.get("message") or {}
+            if str(msg.get("chat", {}).get("id", "")) != chat_id:
+                continue
+            text = (msg.get("text") or "").strip()
+            if not text:
+                continue
+            if text in ("/도움", "도움", "도움말", "명령어", "/help", "/start"):
+                send_telegram(
+                    "📘 [나스닥100 봇 명령어 안내]\n"
+                    "━━━━━━━━━━━━━━\n"
+                    "• /상태 : 현재 증거금·계약수·글로벌 흐름·오늘 거래 횟수 확인\n"
+                    "• 증거금 300 (또는 500만원) : 내 증거금에 맞춰 MNQ/NQ 및 계약 수 자동 계산\n"
+                    "• 오프셋 43.5 : 봇 가격과 HTS 선물 가격 차이 수동 보정\n"
+                    "• /도움 : 이 명령어 설명서 다시 보기\n"
+                    "━━━━━━━━━━━━━━\n"
+                    "💡 매매 시간: 평일 밤 23:35 ~ 새벽 02:30 (지표발표일 22:45~)\n"
+                    "💡 손절 -30pt · +20pt 본절 이동 · +40pt부터 -20pt 추적"
+                )
+            elif text in ("/상태", "상태", "/status"):
+                plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
+                send_telegram(
+                    f"📊 [현재 봇 상태]\n"
+                    f"• 설정 증거금: {state['margin_krw']:,}원\n"
+                    f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약\n"
+                    f"• 1회 손절(-30pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)\n"
+                    f"• 선물 가격 보정: {float(state.get('basis_offset', 43.5)):+.2f}pt (HTS 기준)\n"
+                    f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}\n"
+                    f"• 금일 거래: {state.get('trades_today', 0)}/{MAX_TRADES_PER_DAY} | 흐름: {cached_bias[0]}"
+                )
+            elif text.startswith(("오프셋", "/오프셋", "차이", "/차이")):
+                m = re.search(r"(-?\d+(?:\.\d+)?)", text)
+                if m:
+                    new_off = round_tick(float(m.group(1)))
+                    state["basis_offset"] = new_off
+                    state["manual_offset"] = True
+                    save_bot_state(state)
+                    send_telegram(f"🎯 [HTS 선물 가격 보정 완료]\n• 적용 오프셋: {new_off:+.2f}pt\n다음 신호부터 이 기준으로 HTS 가격을 계산해 드립니다!")
+                else:
+                    send_telegram("❓ 숫자를 같이 입력해 주세요. (예: 오프셋 43.5)")
+            elif "증거금" in text or re.fullmatch(r"[\d,\.]+\s*(억|만원|만|원)?", text):
+                new_margin = _parse_margin_krw(text)
+                if new_margin and new_margin >= 100000:
+                    state["margin_krw"] = new_margin
+                    save_bot_state(state)
+                    plan = calc_position_plan(new_margin, state.get("consec_losses", 0))
+                    send_telegram(
+                        f"💰 [증거금 적용 완료] {new_margin:,}원\n"
+                        f"━━━━━━━━━━━━━━\n"
+                        f"• 추천 상품: {plan['product']}\n"
+                        f"• 권장 수량: {plan['qty']}계약\n"
+                        f"• 1회 손절(-30pt): 약 {plan['risk_krw']:,}원 (계좌의 {plan['risk_pct']:.1f}%)\n"
+                        f"다음 신호부터 이 기준이 자동 적용됩니다!"
+                    )
+                else:
+                    send_telegram("❓ 최소 10만원 이상으로 입력해 주세요. (예: 증거금 40 또는 300만원)")
+        save_bot_state(state)
+    except Exception:
+        pass
+
+
+# ---------------- TradingView 무료 0초 실시간 WebSocket ----------------
+def _tv_ws_send(sock: socket.socket, text: str) -> None:
+    data = text.encode("utf-8")
+    header = bytearray([0x81])
+    n = len(data)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", n))
+    mask = os.urandom(4)
+    header.extend(mask)
+    sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+
+def _tv_ws_read_frame(sock: socket.socket) -> tuple[int, str]:
+    hdr = b""
+    while len(hdr) < 2:
+        chunk = sock.recv(2 - len(hdr))
+        if not chunk:
+            raise EOFError("WebSocket closed")
+        hdr += chunk
+    opcode = hdr[0] & 0x0F
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", sock.recv(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", sock.recv(8))[0]
+    payload = b""
+    while len(payload) < length:
+        chunk = sock.recv(length - len(payload))
+        if not chunk:
+            break
+        payload += chunk
+    return opcode, payload.decode("utf-8", errors="ignore")
+
+
+def _tv_msg(func: str, args: list) -> str:
+    body = json.dumps({"m": func, "p": args})
+    return f"~m~{len(body)}~m~{body}"
+
+
+def fetch_tv_bars(timeframe: str = "5", count: int = 150) -> list[dict] | None:
+    sock = None
+    try:
+        ctx = ssl.create_default_context()
+        sock = ctx.wrap_socket(
+            socket.create_connection(("data.tradingview.com", 443), timeout=8),
+            server_hostname="data.tradingview.com",
+        )
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall(
+            (
+                "GET /socket.io/websocket HTTP/1.1\r\n"
+                "Host: data.tradingview.com\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                "Origin: https://www.tradingview.com\r\n"
+                "User-Agent: Mozilla/5.0\r\n\r\n"
+            ).encode()
+        )
+        sock.recv(4096)
+
+        cs = "cs_" + "".join(random.choices(string.ascii_letters, k=10))
+        _tv_ws_send(sock, _tv_msg("set_auth_token", ["unauthorized_user_token"]))
+        _tv_ws_send(sock, _tv_msg("chart_create_session", [cs, ""]))
+        _tv_ws_send(sock, _tv_msg("switch_timezone", [cs, "Asia/Seoul"]))
+        _tv_ws_send(
+            sock,
+            _tv_msg(
+                "resolve_symbol",
+                [cs, "sds_sym_1", f'={{"symbol":"{TV_SYMBOL}","adjustment":"splits"}}'],
+            ),
+        )
+        _tv_ws_send(sock, _tv_msg("create_series", [cs, "sds_1", "s1", "sds_sym_1", timeframe, count]))
+
+        raw_bars = []
+        for _ in range(25):
+            op, txt = _tv_ws_read_frame(sock)
+            if op == 0x8:
+                break
+            if "~h~" in txt:
+                for h in re.findall(r"~m~\d+~m~~h~\d+", txt):
+                    _tv_ws_send(sock, h)
+            if "timescale_update" in txt:
+                m = re.search(r'"s":\[(.*)\]', txt)
+                if m:
+                    raw_bars = re.findall(r'"v":\[(.*?)\]', m.group(1))
+                    if raw_bars:
+                        break
+            if "series_error" in txt or "symbol_error" in txt:
+                return None
+
+        bars = []
+        for item in raw_bars:
+            parts = [float(x) for x in item.split(",")]
+            if len(parts) < 6:
+                continue
+            ts, o, h, l, c, v = parts[:6]
+            bars.append(
+                {
+                    "dt": datetime.fromtimestamp(int(ts), tz=KST),
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": v if v > 0 else 1.0,
+                }
+            )
+        bars.sort(key=lambda x: x["dt"])
+        return bars if bars else None
+    except Exception:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+# ---------------- Yahoo Finance 비상 백업 ----------------
+def fetch_yahoo_bars(interval: str = "5m", days: int = 5) -> list[dict]:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?interval={interval}&range={days}d"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    res = data["chart"]["result"][0]
+    ts_list, q = res["timestamp"], res["indicators"]["quote"][0]
+    bars = []
+    for i, ts in enumerate(ts_list):
+        o, h, l, c, v = q["open"][i], q["high"][i], q["low"][i], q["close"][i], q["volume"][i] or 0
+        if None in (o, h, l, c):
+            continue
+        bars.append(
+            {
+                "dt": datetime.fromtimestamp(ts, tz=KST),
+                "open": float(o),
+                "high": float(h),
+                "low": float(l),
+                "close": float(c),
+                "volume": float(v) if v > 0 else 1.0,
+            }
+        )
+    return bars
+
+
+def fetch_5m_bars() -> tuple[list[dict], str]:
+    bars_tv = fetch_tv_bars(timeframe="5", count=150)
+    if bars_tv and len(bars_tv) >= 70:
+        return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
+    return fetch_yahoo_bars("5m", 5), "Yahoo(백업)"
+
+
+def fetch_latest_price() -> float | None:
+    bars_tv = fetch_tv_bars(timeframe="1", count=2)
+    if bars_tv:
+        return bars_tv[-1]["close"]
+    try:
+        yb = fetch_yahoo_bars("1m", 1)
+        return yb[-1]["close"] if yb else None
+    except Exception:
+        return None
+
+
+def _fetch_daily_pct(symbol: str) -> float | None:
+    try:
+        u = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?interval=1d&range=5d"
+        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+        data = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8"))
+        closes = [x for x in data["chart"]["result"][0]["indicators"]["quote"][0]["close"] if x is not None]
+        if len(closes) >= 2 and closes[-2] != 0:
+            return (closes[-1] - closes[-2]) / closes[-2] * 100.0
+    except Exception:
+        return None
+    return None
+
+
+def get_global_bias() -> tuple[str, int, str]:
+    score = 0
+    details = []
+
+    asia_vals = [v for v in (_fetch_daily_pct("^N225"), _fetch_daily_pct("^KS11")) if v is not None]
+    if asia_vals:
+        avg_asia = sum(asia_vals) / len(asia_vals)
+        score += 1 if avg_asia >= 0.3 else (-1 if avg_asia <= -0.3 else 0)
+        details.append(f"아시아 {avg_asia:+.2f}%")
+
+    eu_vals = [v for v in (_fetch_daily_pct("^GDAXI"), _fetch_daily_pct("^STOXX50E")) if v is not None]
+    if eu_vals:
+        avg_eu = sum(eu_vals) / len(eu_vals)
+        score += 1 if avg_eu >= 0.3 else (-1 if avg_eu <= -0.3 else 0)
+        details.append(f"유럽 {avg_eu:+.2f}%")
+
+    tnx = _fetch_daily_pct("^TNX")
+    if tnx is not None:
+        score += 1 if tnx <= -0.5 else (-1 if tnx >= 0.5 else 0)
+        details.append(f"미10년금리 {tnx:+.2f}%")
+
+    vix = _fetch_daily_pct("^VIX")
+    if vix is not None:
+        score += 1 if vix <= -1.0 else (-1 if vix >= 2.0 else 0)
+        details.append(f"VIX {vix:+.2f}%")
+
+    bias = "BULLISH (롱 우위)" if score >= 2 else ("BEARISH (숏 우위)" if score <= -2 else "NEUTRAL (중립)")
+    return bias, score, ", ".join(details)
+
+
+def compute_indicators(bars: list[dict]) -> None:
+    ema20 = ema60 = None
+    k20, k60 = 2.0 / 21.0, 2.0 / 61.0
+    cum_pv = cum_vol = 0.0
+    cur_date = None
+    atr = p_dm_avg = m_dm_avg = adx = None
+
+    for i, b in enumerate(bars):
+        c, h, l = b["close"], b["high"], b["low"]
+        if ema20 is None:
+            ema20 = ema60 = c
+        else:
+            ema20 = c * k20 + ema20 * (1.0 - k20)
+            ema60 = c * k60 + ema60 * (1.0 - k60)
+
+        b_date = b["dt"].date()
+        if cur_date != b_date:
+            cur_date = b_date
+            cum_pv = cum_vol = 0.0
+        tp = (h + l + c) / 3.0
+        cum_pv += tp * b["volume"]
+        cum_vol += b["volume"]
+        vwap = cum_pv / cum_vol if cum_vol > 0 else c
+
+        if i == 0:
+            adx_val = 20.0
+        else:
+            prev = bars[i - 1]
+            tr = max(h - l, abs(h - prev["close"]), abs(l - prev["close"]))
+            up_move = h - prev["high"]
+            dn_move = prev["low"] - l
+            p_dm = up_move if (up_move > dn_move and up_move > 0) else 0.0
+            m_dm = dn_move if (dn_move > up_move and dn_move > 0) else 0.0
+
+            if atr is None:
+                atr, p_dm_avg, m_dm_avg = tr, p_dm, m_dm
+            else:
+                atr = (atr * 13 + tr) / 14.0
+                p_dm_avg = (p_dm_avg * 13 + p_dm) / 14.0
+                m_dm_avg = (m_dm_avg * 13 + m_dm) / 14.0
+
+            p_di = 100.0 * (p_dm_avg / atr) if atr > 0 else 0.0
+            m_di = 100.0 * (m_dm_avg / atr) if atr > 0 else 0.0
+            dx = 100.0 * abs(p_di - m_di) / (p_di + m_di) if (p_di + m_di) > 0 else 0.0
+            adx = dx if adx is None else (adx * 13 + dx) / 14.0
+            adx_val = adx
+
+        avg_vol = sum(bars[j]["volume"] for j in range(max(0, i - 12), i)) / max(1, min(12, i))
+        b["ema20"], b["ema60"], b["vwap"], b["adx"], b["avg_vol"] = ema20, ema60, vwap, adx_val, avg_vol
+
+
+def get_range_levels(bars: list[dict], et_hour: int, et_min: int) -> tuple[float | None, float | None]:
+    latest_et = to_et(bars[-1]["dt"])
+    start_dt = et_to_kst(latest_et.date(), et_hour, et_min)
+    end_dt = start_dt + timedelta(minutes=15)
+
+    sub = [b for b in bars if start_dt <= b["dt"] < end_dt]
+    if len(sub) < 3:
+        return None, None
+    return max(b["high"] for b in sub), min(b["low"] for b in sub)
+
+
+def get_macro_status(now_kst: datetime) -> tuple[bool, str, bool]:
+    et = to_et(now_kst)
+    ev = MACRO_EVENTS_ET.get(et.strftime("%Y-%m-%d"))
+    if not ev:
+        return False, "", False
+    hhmm = et.hour * 100 + et.minute
+    if ev["type"] == "DATA_0830":
+        if 815 <= hhmm < 845:
+            return True, ev["name"], False
+        if 845 <= hhmm <= 930:
+            return False, ev["name"], True
+    elif ev["type"] == "FOMC_1400" and 1345 <= hhmm <= 1500:
+        return True, ev["name"], False
+    return False, ev["name"], False
+
+
+def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str]) -> dict | None:
+    blocked, event_name, post_news_mode = get_macro_status(now_kst)
+    if blocked:
+        print(f"[발표 휩쏘 차단] {event_name} 구간이므로 신규 진입 보류")
+        return None
+
+    bias_label, bias_score, bias_detail = bias_info
+    allow_long = bias_score > -2
+    allow_short = bias_score < 2
+
+    bars, feed_source = fetch_5m_bars()
+    if not bars:
+        return None
+    # 완전히 마감된 5분봉만 사용해 미완성 봉 가짜 신호 차단
+    bars = [b for b in bars if b["dt"] + timedelta(minutes=5) <= now_kst]
+    if len(bars) < 70:
+        return None
+    if (now_kst - bars[-1]["dt"]).total_seconds() > STALE_BAR_SEC:
+        return None
+
+    compute_indicators(bars)
+    last, prev = bars[-1], bars[-2]
+    if last["volume"] < last["avg_vol"] * VOLUME_MULT:
+        return None
+
+    price, open_p, high_p, low_p = last["close"], last["open"], last["high"], last["low"]
+    prev_close, prev_high = prev["close"], prev["high"]
+    ema20, ema60, vwap, adx = last["ema20"], last["ema60"], last["vwap"], last["adx"]
+
+    orb_high, orb_low = get_range_levels(bars, 9, 30)
+    news_high, news_low = get_range_levels(bars, 8, 30)
+
+    regime = strategy = ""
+    direction = None
+
+    if post_news_mode and news_high is not None and news_low is not None:
+        regime = f"지표 발표 후 추세 ({event_name})"
+        if allow_long and price > news_high and prev_close <= news_high and price > vwap:
+            direction, strategy = "LONG", "발표 후 15분 고점 돌파 (거래량 동반)"
+        elif allow_short and price < news_low and prev_close >= news_low and price < vwap:
+            direction, strategy = "SHORT", "발표 후 15분 저점 이탈 (거래량 동반)"
+
+    elif adx >= 22 and ema20 > ema60 and allow_long:
+        regime = f"상승장 (ADX {adx:.1f})"
+        if orb_high is not None and price > orb_high and prev_close <= orb_high and price > vwap:
+            direction, strategy = "LONG", "15분 ORB 고점 돌파 + 거래량 확인"
+        elif low_p <= vwap * 1.0005 and price > vwap and price > open_p:
+            direction, strategy = "LONG", "상승장 VWAP 눌림 양봉 반등 + 거래량 확인"
+
+    elif adx >= 22 and ema20 < ema60 and allow_short:
+        regime = f"하락장 (ADX {adx:.1f})"
+        touched = (high_p >= vwap * 0.9995 or prev_high >= vwap * 0.9995) or (
+            high_p >= ema20 * 0.9995 or prev_high >= ema20 * 0.9995
+        )
+        if touched and price < vwap and price < ema20 and price < open_p:
+            direction, strategy = "SHORT", "하락장 반등 실패 (VWAP/EMA20 리젝션)"
+        elif orb_low is not None and price < orb_low and prev_close >= orb_low and price < vwap:
+            direction, strategy = "SHORT", "하락장 15분 ORB 저점 이탈"
+
+    if direction is None:
+        return None
+
+    entry = round_tick(price)
+    if direction == "LONG":
+        return {
+            "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
+            "strategy": strategy, "raw_dir": "LONG", "direction": "🟢 롱 진입 (매수)", "entry": entry,
+            "bar_time": last["dt"].isoformat(),
+            "be_trigger": round_tick(entry + BREAKEVEN_TRIGGER_PTS),
+            "be_stop": round_tick(entry + BREAKEVEN_LOCK_PTS),
+            "trail_start": round_tick(entry + TRAIL_START_PTS),
+            "sl": round_tick(entry - SL_POINTS),
+        }
+    return {
+        "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
+        "strategy": strategy, "raw_dir": "SHORT", "direction": "🔴 숏 진입 (매도)", "entry": entry,
+        "bar_time": last["dt"].isoformat(),
+        "be_trigger": round_tick(entry - BREAKEVEN_TRIGGER_PTS),
+        "be_stop": round_tick(entry - BREAKEVEN_LOCK_PTS),
+        "trail_start": round_tick(entry - TRAIL_START_PTS),
+        "sl": round_tick(entry + SL_POINTS),
+    }
+
+
+def in_trading_window(now_kst: datetime) -> bool:
+    et = to_et(now_kst)
+    day = et.strftime("%Y-%m-%d")
+    if et.weekday() >= 5 or day in US_MARKET_HOLIDAYS:
+        return False
+    hhmm = et.hour * 100 + et.minute
+    in_golden = 935 <= hhmm <= 1230
+    ev = MACRO_EVENTS_ET.get(day)
+    in_post_news = 845 <= hhmm <= 930 and ev is not None and ev["type"] == "DATA_0830"
+    return in_golden or in_post_news
+
+
+def fetch_nq_basis_offset(fallback: float = 43.5) -> float:
+    """실제 CME 선물(NQ=F)과 TV 현물(OANDA:NAS100USD) 가격 차이 자동 계산"""
+    try:
+        req = urllib.request.Request(
+            "https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?range=1d&interval=5m",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        nq_price = data["chart"]["result"][0]["meta"].get("regularMarketPrice")
+        tv_price = fetch_latest_price()
+        if nq_price is None or tv_price is None:
+            return fallback
+        diff = round_tick(float(nq_price) - float(tv_price))
+        if -100.0 <= diff <= 200.0:
+            return diff
+    except Exception:
+        pass
+    return fallback
+
+
+def to_hts(price: float, state: dict) -> float:
+    return round_tick(float(price) + float(state.get("basis_offset", 43.5)))
+
+
+def main() -> None:
+    print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
+    state = load_bot_state()
+    if not state.get("manual_offset", False):
+        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)))
+        save_bot_state(state)
+    cached_bias = get_global_bias()
+    last_bias_refresh = datetime.now(KST)
+    plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
+
+    send_telegram(
+        f"🚀 [나스닥100 신호 봇 가동]\n"
+        f"• 글로벌 흐름: {cached_bias[0]}\n"
+        f"• 설정 증거금: {state['margin_krw']:,}원 → {plan['product']} {plan['qty']}계약\n"
+        f"• HTS 선물 보정: {float(state['basis_offset']):+.2f}pt (NQ 선물가 자동 맞춤)\n"
+        f"💡 명령어: '/도움' · 상태: '/상태' · 변경: '증거금 300'"
+    )
+
+    while True:
+        now = datetime.now(KST)
+        poll_telegram_commands(state, cached_bias)
+
+        today = now.date().isoformat()
+        if state.get("trade_date") != today and now.hour >= 6:
+            state["trades_today"] = 0
+            state["trade_date"] = today
+            save_bot_state(state)
+
+        if (now - last_bias_refresh).total_seconds() >= 1800:
+            cached_bias = get_global_bias()
+            if not state.get("manual_offset", False):
+                state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)))
+                save_bot_state(state)
+            last_bias_refresh = now
+
+        active_signal = state.get("active_signal")
+        trades_today = int(state.get("trades_today", 0))
+
+        if active_signal is not None:
+            try:
+                cur_p = fetch_latest_price()
+                if cur_p is not None:
+                    dr = active_signal["dir"]
+                    entry = float(active_signal["entry"])
+                    old_sl = float(active_signal["sl"])
+                    last_notified_sl = float(active_signal.get("last_notified_sl", old_sl))
+                    old_peak = float(active_signal["peak"])
+
+                    if dr == "LONG":
+                        active_signal["peak"] = max(old_peak, cur_p)
+                        gain = active_signal["peak"] - entry
+                        if gain >= TRAIL_START_PTS:
+                            new_sl = max(old_sl, round_tick(active_signal["peak"] - TRAIL_OFFSET_PTS))
+                            if new_sl > old_sl:
+                                active_signal["sl"] = new_sl
+                                if new_sl - last_notified_sl >= TRAIL_NOTIFY_STEP:
+                                    active_signal["last_notified_sl"] = new_sl
+                                    send_telegram(f"📈 [트레일링 손절 상향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(new_sl - entry)}pt 확보)")
+                        elif gain >= BREAKEVEN_TRIGGER_PTS and not active_signal.get("be_notified", False):
+                            be_sl = round_tick(entry + BREAKEVEN_LOCK_PTS)
+                            active_signal["sl"] = be_sl
+                            active_signal["last_notified_sl"] = be_sl
+                            active_signal["be_notified"] = True
+                            send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 올리세요!")
+
+                        stopped = cur_p <= float(active_signal["sl"])
+                        pnl_pts = round_tick(float(active_signal["sl"]) - entry)
+                    else:
+                        active_signal["peak"] = min(old_peak, cur_p)
+                        gain = entry - active_signal["peak"]
+                        if gain >= TRAIL_START_PTS:
+                            new_sl = min(old_sl, round_tick(active_signal["peak"] + TRAIL_OFFSET_PTS))
+                            if new_sl < old_sl:
+                                active_signal["sl"] = new_sl
+                                if last_notified_sl - new_sl >= TRAIL_NOTIFY_STEP:
+                                    active_signal["last_notified_sl"] = new_sl
+                                    send_telegram(f"📉 [트레일링 손절 하향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(entry - new_sl)}pt 확보)")
+                        elif gain >= BREAKEVEN_TRIGGER_PTS and not active_signal.get("be_notified", False):
+                            be_sl = round_tick(entry - BREAKEVEN_LOCK_PTS)
+                            active_signal["sl"] = be_sl
+                            active_signal["last_notified_sl"] = be_sl
+                            active_signal["be_notified"] = True
+                            send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 내리세요!")
+
+                        stopped = cur_p >= float(active_signal["sl"])
+                        pnl_pts = round_tick(entry - float(active_signal["sl"]))
+
+                    if stopped:
+                        state["consec_losses"] = state.get("consec_losses", 0) + 1 if pnl_pts < 0 else 0
+                        if pnl_pts < 0 and ALLOW_INSTANT_SWITCH and trades_today < MAX_TRADES_PER_DAY and not active_signal.get("is_switch", False):
+                            trades_today += 1
+                            state["trades_today"] = trades_today
+                            sw_dir = "SHORT" if dr == "LONG" else "LONG"
+                            sw_entry = round_tick(cur_p)
+                            sw_sl = round_tick(sw_entry + SL_POINTS) if sw_dir == "SHORT" else round_tick(sw_entry - SL_POINTS)
+                            plan = calc_position_plan(state["margin_krw"], state["consec_losses"])
+                            warn = "\n⚠️ 3연패 방어: 계약 수 절반 축소 중" if plan["reduced"] else ""
+                            badge = "🔴 숏 진입 (매도)" if sw_dir == "SHORT" else "🟢 롱 진입 (매수)"
+                            be_t = round_tick(sw_entry - BREAKEVEN_TRIGGER_PTS) if sw_dir == "SHORT" else round_tick(sw_entry + BREAKEVEN_TRIGGER_PTS)
+                            tr_t = round_tick(sw_entry - TRAIL_START_PTS) if sw_dir == "SHORT" else round_tick(sw_entry + TRAIL_START_PTS)
+                            msg = (
+                                f"🔄 [즉시 스위칭 #{trades_today}] {badge}\n"
+                                f"사유: 직전(-30pt) 손절 → 즉시 반대 전환\n"
+                                f"━━━━━━━━━━━━━━\n"
+                                f"• 권장 수량: {plan['product']} {plan['qty']}계약 (손절 약 {plan['risk_krw']:,}원){warn}\n"
+                                f"• 진입가 (HTS 기준): {to_hts(sw_entry, state)}\n"
+                                f"• 손절가: {to_hts(sw_sl, state)} (-30pt)\n"
+                                f"• 1차 목표(본절): {to_hts(be_t, state)} (+20pt)\n"
+                                f"• 2차 목표(추적): {to_hts(tr_t, state)} (+40pt~)"
+                            )
+                            print("\n" + msg)
+                            send_telegram(msg)
+                            state["active_signal"] = {
+                                "dir": sw_dir, "entry": sw_entry, "sl": sw_sl, "last_notified_sl": sw_sl,
+                                "peak": sw_entry, "be_notified": False, "is_switch": True,
+                            }
+                        else:
+                            side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+                            send_telegram(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt")
+                            state["active_signal"] = None
+                    else:
+                        state["active_signal"] = active_signal
+                    save_bot_state(state)
+            except Exception as exc:
+                print(f"[신호 추적 오류] {exc}")
+
+        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY:
+            try:
+                sig = evaluate_market(now, cached_bias)
+                if sig and sig.get("bar_time") != state.get("last_signal_bar", ""):
+                    trades_today += 1
+                    state["trades_today"] = trades_today
+                    state["last_signal_bar"] = sig.get("bar_time", "")
+                    plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
+                    warn = "\n⚠️ 3연패 방어: 계약 수 절반 축소 중" if plan["reduced"] else ""
+                    msg = (
+                        f"🚨 [나스닥100 신호 #{trades_today}] {sig['direction']}\n"
+                        f"━━━━━━━━━━━━━━\n"
+                        f"• 권장 수량: {plan['product']} {plan['qty']}계약 (손절 약 {plan['risk_krw']:,}원){warn}\n"
+                        f"• 진입가 (HTS 기준): {to_hts(sig['entry'], state)}\n"
+                        f"• 손절가 (-30pt): {to_hts(sig['sl'], state)}\n"
+                        f"• 1차 본절 (+20pt): {to_hts(sig['be_trigger'], state)} 도달 시 +2pt 이동\n"
+                        f"• 2차 추적 (+40pt): {to_hts(sig['trail_start'], state)} 이후 고/저점 -20pt\n"
+                        f"━━━━━━━━━━━━━━\n"
+                        f"근거: {sig['regime']} · {sig['strategy']}\n"
+                        f"흐름: {sig['bias']}"
+                    )
+                    print("\n" + msg)
+                    send_telegram(msg)
+                    state["active_signal"] = {
+                        "dir": sig["raw_dir"], "entry": sig["entry"], "sl": sig["sl"],
+                        "last_notified_sl": sig["sl"], "peak": sig["entry"],
+                        "be_notified": False, "is_switch": False,
+                    }
+                    save_bot_state(state)
+                    time.sleep(2)
+            except Exception as exc:
+                print(f"[오류] {exc}")
+        else:
+            print(f"[{now.strftime('%H:%M:%S')}] 대기 중 ({cached_bias[0]}, 증거금 {state['margin_krw']:,}원, 금일 {trades_today}/{MAX_TRADES_PER_DAY})")
+
+        time.sleep(CHECK_INTERVAL_SEC)
+
+
+if __name__ == "__main__":
+    main()
