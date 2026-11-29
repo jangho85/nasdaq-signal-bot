@@ -726,11 +726,12 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
             return
         bname = backup_current_script()
         subprocess.run(["git", "-C", BASE_DIR, "pull", "--ff-only", "origin", "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        msg = "🔄 봇 코드 자동 업데이트 완료\n"
-        if bname:
-            msg += f"💾 기존 파일 백업: backups/{bname}\n"
-        msg += "♻️ 최신 버전으로 지금 재시작합니다."
-        send_telegram(msg)
+        if force:
+            msg = "🔄 봇 코드 자동 업데이트 완료\n"
+            if bname:
+                msg += f"💾 기존 파일 백업: backups/{bname}\n"
+            msg += "♻️ 최신 버전으로 지금 재시작합니다."
+            send_telegram(msg)
         print(f"[자동 업데이트] {local_rev[:7]} -> {remote_rev[:7]}, 백업: {bname}")
         os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
     except Exception as e:
@@ -747,12 +748,10 @@ def main() -> None:
     last_bias_refresh = datetime.now(KST)
     plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
 
-    send_telegram(
-        f"🚀 [나스닥100 신호 봇 가동]\n"
-        f"• 글로벌 흐름: {cached_bias[0]}\n"
-        f"• 설정 증거금: {state['margin_krw']:,}원 → {plan['product']} {plan['qty']}계약\n"
-        f"• HTS 선물 보정: {float(state['basis_offset']):+.2f}pt (NQ 선물가 자동 맞춤)\n"
-        f"💡 명령어: '/도움' · 상태: '/상태' · 변경: '증거금 300'"
+    print(
+        f"🚀 [나스닥100 신호 봇 가동] 글로벌 흐름: {cached_bias[0]} | "
+        f"{state['margin_krw']:,}원 ({plan['product']} {plan['qty']}계약) | "
+        f"보정: {float(state['basis_offset']):+.2f}pt"
     )
 
     while True:
