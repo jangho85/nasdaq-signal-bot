@@ -898,7 +898,10 @@ def main() -> None:
         else:
             print(f"[{now.strftime('%H:%M:%S')}] 대기 중 ({cached_bias[0]}, 증거금 {state['margin_krw']:,}원, 금일 {trades_today}/{MAX_TRADES_PER_DAY})")
 
-        time.sleep(CHECK_INTERVAL_SEC)
+        wait_until = time.time() + CHECK_INTERVAL_SEC
+        while time.time() < wait_until:
+            poll_telegram_commands(state, cached_bias)
+            time.sleep(0.5)
 
 
 if __name__ == "__main__":
