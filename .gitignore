@@ -1,4 +1,5 @@
 config.json
 bot_state.json
+backups/
 __pycache__/
 *.pyc

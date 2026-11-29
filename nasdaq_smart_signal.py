@@ -14,6 +14,8 @@ import json
 import os
 import random
 import re
+import shutil
+import subprocess
 import socket
 import ssl
 import string
@@ -217,7 +219,8 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 send_telegram(
                     "📘 [나스닥100 봇 명령어 안내]\n"
                     "━━━━━━━━━━━━━━\n"
-                    "• /상태 : 현재 증거금·계약수·글로벌 흐름·오늘 거래 횟수 확인\n"
+                    "• /상태 : 현재 증거금·계약수·글로벌 흐름·오늘 거래 횟수 확인\n"                    "• /업데이트 : 최신 코드 확인 및 자동 백업·적용\n"
+                    "• /백업 : 저장된 백업 파일 목록 보기\n"
                     "• 증거금 300 (또는 500만원) : 내 증거금에 맞춰 MNQ/NQ 및 계약 수 자동 계산\n"
                     "• 오프셋 43.5 : 봇 가격과 HTS 선물 가격 차이 수동 보정\n"
                     "• /도움 : 이 명령어 설명서 다시 보기\n"
@@ -225,6 +228,15 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "💡 매매 시간: 평일 밤 23:35 ~ 새벽 02:30 (지표발표일 22:45~)\n"
                     "💡 손절 -30pt · +20pt 본절 이동 · +40pt부터 -20pt 추적"
                 )
+            elif text in ("/업데이트", "업데이트", "/update"):
+                check_and_auto_update(force=True, active_signal=None)
+            elif text in ("/백업", "백업", "/backup"):
+                files = sorted(os.listdir(BACKUP_DIR), reverse=True) if os.path.isdir(BACKUP_DIR) else []
+                if not files:
+                    send_telegram("💾 아직 저장된 백업 파일이 없습니다.")
+                else:
+                    lst = "\n".join(f"• {fn}" for fn in files[:10])
+                    send_telegram(f"💾 백업 파일 목록 (최근 10개)\n{lst}\n\n되돌리려면 태블릿에서 bash rollback.sh 를 실행하세요.")
             elif text in ("/상태", "상태", "/status"):
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 send_telegram(
@@ -679,6 +691,52 @@ def to_hts(price: float, state: dict) -> float:
     return round_tick(float(price) + float(state.get("basis_offset", 43.5)))
 
 
+
+BACKUP_DIR = os.path.join(BASE_DIR, "backups")
+LAST_UPDATE_CHECK = 0.0
+
+def backup_current_script() -> str | None:
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        ts = datetime.now(KST).strftime("%Y%m%d_%H%M%S")
+        dst = os.path.join(BACKUP_DIR, f"nasdaq_smart_signal_{ts}.py")
+        shutil.copy2(os.path.abspath(__file__), dst)
+        return os.path.basename(dst)
+    except Exception as e:
+        print(f"[백업 오류] {e}")
+        return None
+
+def check_and_auto_update(force: bool = False, active_signal=None) -> None:
+    global LAST_UPDATE_CHECK
+    now_ts = time.time()
+    if not force and (now_ts - LAST_UPDATE_CHECK < 1800):
+        return
+    if not force and active_signal is not None:
+        return  # 포지션 진행 중에는 청산 후 업데이트
+    LAST_UPDATE_CHECK = now_ts
+    if not os.path.isdir(os.path.join(BASE_DIR, ".git")):
+        return
+    try:
+        subprocess.run(["git", "-C", BASE_DIR, "fetch", "origin", "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        local_rev = subprocess.check_output(["git", "-C", BASE_DIR, "rev-parse", "HEAD"], text=True, timeout=5).strip()
+        remote_rev = subprocess.check_output(["git", "-C", BASE_DIR, "rev-parse", "origin/main"], text=True, timeout=5).strip()
+        if local_rev == remote_rev:
+            if force:
+                send_telegram("✅ 현재 이미 최신 버전입니다.")
+            return
+        bname = backup_current_script()
+        subprocess.run(["git", "-C", BASE_DIR, "pull", "--ff-only", "origin", "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        msg = "🔄 봇 코드 자동 업데이트 완료\n"
+        if bname:
+            msg += f"💾 기존 파일 백업: backups/{bname}\n"
+        msg += "♻️ 최신 버전으로 지금 재시작합니다."
+        send_telegram(msg)
+        print(f"[자동 업데이트] {local_rev[:7]} -> {remote_rev[:7]}, 백업: {bname}")
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+    except Exception as e:
+        if force:
+            send_telegram(f"⚠️ 업데이트 확인 실패: {e}")
+
 def main() -> None:
     print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
     state = load_bot_state()
@@ -700,6 +758,7 @@ def main() -> None:
     while True:
         now = datetime.now(KST)
         poll_telegram_commands(state, cached_bias)
+        check_and_auto_update(force=False, active_signal=state.get('active_signal'))
 
         today = now.date().isoformat()
         if state.get("trade_date") != today and now.hour >= 6:

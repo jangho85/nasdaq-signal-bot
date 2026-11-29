@@ -1,5 +1,14 @@
 #!/data/data/com.termux/files/usr/bin/bash
 cd "$(dirname "$0")"
 echo "🔄 최신 코드 확인 중..."
-git pull --ff-only origin main || echo "⚠️ 업데이트 확인 실패 (기존 코드로 실행합니다)"
+git fetch origin main >/dev/null 2>&1
+LOCAL=$(git rev-parse HEAD 2>/dev/null)
+REMOTE=$(git rev-parse origin/main 2>/dev/null)
+if [ -n "$LOCAL" ] && [ -n "$REMOTE" ] && [ "$LOCAL" != "$REMOTE" ]; then
+  mkdir -p backups
+  TS=$(date +%Y%m%d_%H%M%S)
+  cp nasdaq_smart_signal.py "backups/nasdaq_smart_signal_${TS}.py"
+  echo "💾 기존 파일 백업 완료: backups/nasdaq_smart_signal_${TS}.py"
+  git pull --ff-only origin main || echo "⚠️ 업데이트 실패 (기존 코드로 실행)"
+fi
 python nasdaq_smart_signal.py
