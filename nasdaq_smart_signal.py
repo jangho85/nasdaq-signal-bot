@@ -10,6 +10,7 @@
 """
 
 import base64
+import csv
 import json
 import os
 import random
@@ -35,6 +36,32 @@ if hasattr(sys.stdout, "reconfigure"):
 # ==================== 사용자 설정 (config.json 또는 환경변수) ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+TRADE_LOG_FILE = os.path.join(BASE_DIR, "trade_log.csv")
+
+def log_trade_event(event: str, direction: str, oanda_price: float, state: dict, sl_oanda: float = 0.0, pnl_pts: float = 0.0, telegram_ok: bool = True, note: str = "") -> None:
+    try:
+        offset = float(state.get("basis_offset", 0.0))
+        hts_p = to_hts(oanda_price, state)
+        sl_hts = to_hts(sl_oanda, state) if sl_oanda else ""
+        is_new = not os.path.exists(TRADE_LOG_FILE)
+        with open(TRADE_LOG_FILE, "a", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            if is_new:
+                writer.writerow(["timestamp_kst", "event", "direction", "oanda_price", "basis_offset", "hts_price", "sl_hts", "pnl_pts", "telegram_ok", "note"])
+            writer.writerow([
+                datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+                event,
+                direction,
+                round(float(oanda_price), 2),
+                round(offset, 2),
+                hts_p,
+                sl_hts,
+                round(float(pnl_pts), 2) if pnl_pts else 0.0,
+                telegram_ok,
+                note,
+            ])
+    except Exception:
+        pass
 
 def _load_config():
     if os.path.exists(CONFIG_FILE):
@@ -794,13 +821,15 @@ def main() -> None:
                                 active_signal["sl"] = new_sl
                                 if new_sl - last_notified_sl >= TRAIL_NOTIFY_STEP:
                                     active_signal["last_notified_sl"] = new_sl
-                                    send_telegram(f"📈 [트레일링 손절 상향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(new_sl - entry)}pt 확보)")
+                                    ok = send_telegram(f"📈 [트레일링 손절 상향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(new_sl - entry)}pt 확보)")
+                                    log_trade_event("TRAILING", "LONG", cur_p, state, sl_oanda=new_sl, pnl_pts=round_tick(new_sl - entry), telegram_ok=ok)
                         elif gain >= BREAKEVEN_TRIGGER_PTS and not active_signal.get("be_notified", False):
                             be_sl = round_tick(entry + BREAKEVEN_LOCK_PTS)
                             active_signal["sl"] = be_sl
                             active_signal["last_notified_sl"] = be_sl
                             active_signal["be_notified"] = True
-                            send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 올리세요!")
+                            ok = send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 올리세요!")
+                            log_trade_event("BREAKEVEN", "LONG", cur_p, state, sl_oanda=be_sl, telegram_ok=ok)
 
                         stopped = cur_p <= float(active_signal["sl"])
                         pnl_pts = round_tick(float(active_signal["sl"]) - entry)
@@ -813,13 +842,15 @@ def main() -> None:
                                 active_signal["sl"] = new_sl
                                 if last_notified_sl - new_sl >= TRAIL_NOTIFY_STEP:
                                     active_signal["last_notified_sl"] = new_sl
-                                    send_telegram(f"📉 [트레일링 손절 하향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(entry - new_sl)}pt 확보)")
+                                    ok = send_telegram(f"📉 [트레일링 손절 하향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(entry - new_sl)}pt 확보)")
+                                    log_trade_event("TRAILING", "SHORT", cur_p, state, sl_oanda=new_sl, pnl_pts=round_tick(entry - new_sl), telegram_ok=ok)
                         elif gain >= BREAKEVEN_TRIGGER_PTS and not active_signal.get("be_notified", False):
                             be_sl = round_tick(entry - BREAKEVEN_LOCK_PTS)
                             active_signal["sl"] = be_sl
                             active_signal["last_notified_sl"] = be_sl
                             active_signal["be_notified"] = True
-                            send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 내리세요!")
+                            ok = send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 내리세요!")
+                            log_trade_event("BREAKEVEN", "SHORT", cur_p, state, sl_oanda=be_sl, telegram_ok=ok)
 
                         stopped = cur_p >= float(active_signal["sl"])
                         pnl_pts = round_tick(entry - float(active_signal["sl"]))
@@ -848,14 +879,16 @@ def main() -> None:
                                 f"• 2차 목표(추적): {to_hts(tr_t, state)} (+40pt~)"
                             )
                             print("\n" + msg)
-                            send_telegram(msg)
+                            ok = send_telegram(msg)
+                            log_trade_event("SWITCH", sw_dir, sw_entry, state, sl_oanda=sw_sl, pnl_pts=pnl_pts, telegram_ok=ok, note=f"prev_{dr}_sl")
                             state["active_signal"] = {
                                 "dir": sw_dir, "entry": sw_entry, "sl": sw_sl, "last_notified_sl": sw_sl,
                                 "peak": sw_entry, "be_notified": False, "is_switch": True,
                             }
                         else:
                             side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
-                            send_telegram(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt")
+                            ok = send_telegram(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt")
+                            log_trade_event("EXIT", dr, cur_p, state, sl_oanda=float(active_signal["sl"]), pnl_pts=pnl_pts, telegram_ok=ok)
                             state["active_signal"] = None
                     else:
                         state["active_signal"] = active_signal
@@ -885,7 +918,8 @@ def main() -> None:
                         f"흐름: {sig['bias']}"
                     )
                     print("\n" + msg)
-                    send_telegram(msg)
+                    ok = send_telegram(msg)
+                    log_trade_event("ENTRY", sig["raw_dir"], sig["entry"], state, sl_oanda=sig["sl"], telegram_ok=ok, note=f"{sig['regime']} | {sig['strategy']}")
                     state["active_signal"] = {
                         "dir": sig["raw_dir"], "entry": sig["entry"], "sl": sig["sl"],
                         "last_notified_sl": sig["sl"], "peak": sig["entry"],
