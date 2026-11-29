@@ -162,6 +162,7 @@ def load_bot_state() -> dict:
         "consec_losses": 0,
         "last_update_id": 0,
         "active_signal": None,
+        "pending_tg_queue": [],
         "trades_today": 0,
         "trade_date": datetime.now(KST).date().isoformat(),
         "last_signal_bar": "",
@@ -175,6 +176,30 @@ def load_bot_state() -> dict:
     except Exception as exc:
         print(f"[상태 파일 읽기 오류] {exc}")
     return defaults
+
+
+def send_reliable(message: str, state: dict) -> bool:
+    ok = send_telegram(message)
+    if not ok:
+        q = list(state.get("pending_tg_queue", []))
+        q.append(message)
+        state["pending_tg_queue"] = q[-10:]
+        save_bot_state(state)
+    return ok
+
+
+def flush_tg_queue(state: dict) -> None:
+    q = state.get("pending_tg_queue", [])
+    if not q:
+        return
+    remaining = []
+    for idx, msg in enumerate(q):
+        if not send_telegram(f"[재전송] {msg}"):
+            remaining = q[idx:]
+            break
+    if len(remaining) != len(q):
+        state["pending_tg_queue"] = remaining
+        save_bot_state(state)
 
 
 def save_bot_state(state: dict) -> None:
@@ -773,6 +798,7 @@ def main() -> None:
         save_bot_state(state)
     cached_bias = get_global_bias()
     last_bias_refresh = datetime.now(KST)
+    last_heartbeat_ts = time.time()
     plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
 
     print(
@@ -784,6 +810,7 @@ def main() -> None:
     while True:
         now = datetime.now(KST)
         poll_telegram_commands(state, cached_bias)
+        flush_tg_queue(state)
         check_and_auto_update(force=False, active_signal=state.get('active_signal'))
 
         today = now.date().isoformat()
@@ -804,6 +831,19 @@ def main() -> None:
 
         if active_signal is not None:
             try:
+                et_now = to_et(now)
+                if et_now.hour >= 16:
+                    dr = active_signal["dir"]
+                    entry = float(active_signal["entry"])
+                    cur_p = fetch_latest_price() or entry
+                    pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
+                    side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+                    ok = send_reliable(f"🌇 [미국 정규장 마감] {side_kr} 자동 추적 종료\n• HTS 마감가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
+                    log_trade_event("EOD_EXIT", dr, cur_p, state, sl_oanda=float(active_signal["sl"]), pnl_pts=pnl_pts, telegram_ok=ok)
+                    state["active_signal"] = None
+                    save_bot_state(state)
+                    continue
+
                 cur_p = fetch_latest_price()
                 if cur_p is not None:
                     dr = active_signal["dir"]
@@ -821,14 +861,14 @@ def main() -> None:
                                 active_signal["sl"] = new_sl
                                 if new_sl - last_notified_sl >= TRAIL_NOTIFY_STEP:
                                     active_signal["last_notified_sl"] = new_sl
-                                    ok = send_telegram(f"📈 [트레일링 손절 상향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(new_sl - entry)}pt 확보)")
+                                    ok = send_reliable(f"📈 [트레일링 손절 상향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(new_sl - entry)}pt 확보)", state)
                                     log_trade_event("TRAILING", "LONG", cur_p, state, sl_oanda=new_sl, pnl_pts=round_tick(new_sl - entry), telegram_ok=ok)
                         elif gain >= BREAKEVEN_TRIGGER_PTS and not active_signal.get("be_notified", False):
                             be_sl = round_tick(entry + BREAKEVEN_LOCK_PTS)
                             active_signal["sl"] = be_sl
                             active_signal["last_notified_sl"] = be_sl
                             active_signal["be_notified"] = True
-                            ok = send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 올리세요!")
+                            ok = send_reliable(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 올리세요!", state)
                             log_trade_event("BREAKEVEN", "LONG", cur_p, state, sl_oanda=be_sl, telegram_ok=ok)
 
                         stopped = cur_p <= float(active_signal["sl"])
@@ -842,14 +882,14 @@ def main() -> None:
                                 active_signal["sl"] = new_sl
                                 if last_notified_sl - new_sl >= TRAIL_NOTIFY_STEP:
                                     active_signal["last_notified_sl"] = new_sl
-                                    ok = send_telegram(f"📉 [트레일링 손절 하향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(entry - new_sl)}pt 확보)")
+                                    ok = send_reliable(f"📉 [트레일링 손절 하향] HTS 기준가 {to_hts(cur_p, state)}\n• 새 손절가: {to_hts(new_sl, state)} (+{round_tick(entry - new_sl)}pt 확보)", state)
                                     log_trade_event("TRAILING", "SHORT", cur_p, state, sl_oanda=new_sl, pnl_pts=round_tick(entry - new_sl), telegram_ok=ok)
                         elif gain >= BREAKEVEN_TRIGGER_PTS and not active_signal.get("be_notified", False):
                             be_sl = round_tick(entry - BREAKEVEN_LOCK_PTS)
                             active_signal["sl"] = be_sl
                             active_signal["last_notified_sl"] = be_sl
                             active_signal["be_notified"] = True
-                            ok = send_telegram(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 내리세요!")
+                            ok = send_reliable(f"🛡️ [본절 이동] HTS 현재가 {to_hts(cur_p, state)} (+20pt 돌파)\n• 손절가를 {to_hts(be_sl, state)}로 내리세요!", state)
                             log_trade_event("BREAKEVEN", "SHORT", cur_p, state, sl_oanda=be_sl, telegram_ok=ok)
 
                         stopped = cur_p >= float(active_signal["sl"])
@@ -879,19 +919,25 @@ def main() -> None:
                                 f"• 2차 목표(추적): {to_hts(tr_t, state)} (+40pt~)"
                             )
                             print("\n" + msg)
-                            ok = send_telegram(msg)
+                            ok = send_reliable(msg, state)
                             log_trade_event("SWITCH", sw_dir, sw_entry, state, sl_oanda=sw_sl, pnl_pts=pnl_pts, telegram_ok=ok, note=f"prev_{dr}_sl")
                             state["active_signal"] = {
                                 "dir": sw_dir, "entry": sw_entry, "sl": sw_sl, "last_notified_sl": sw_sl,
                                 "peak": sw_entry, "be_notified": False, "is_switch": True,
                             }
+                            last_heartbeat_ts = time.time()
                         else:
                             side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
-                            ok = send_telegram(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt")
+                            ok = send_reliable(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
                             log_trade_event("EXIT", dr, cur_p, state, sl_oanda=float(active_signal["sl"]), pnl_pts=pnl_pts, telegram_ok=ok)
                             state["active_signal"] = None
                     else:
                         state["active_signal"] = active_signal
+                        if time.time() - last_heartbeat_ts >= 600:
+                            cur_pnl = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
+                            side_kr = "롱" if dr == "LONG" else "숏"
+                            send_telegram(f"💓 [포지션 감시 중] {side_kr} {cur_pnl:+.2f}pt | HTS 현재가 {to_hts(cur_p, state)} | 손절가 {to_hts(float(active_signal['sl']), state)}")
+                            last_heartbeat_ts = time.time()
                     save_bot_state(state)
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
@@ -918,8 +964,9 @@ def main() -> None:
                         f"흐름: {sig['bias']}"
                     )
                     print("\n" + msg)
-                    ok = send_telegram(msg)
+                    ok = send_reliable(msg, state)
                     log_trade_event("ENTRY", sig["raw_dir"], sig["entry"], state, sl_oanda=sig["sl"], telegram_ok=ok, note=f"{sig['regime']} | {sig['strategy']}")
+                    last_heartbeat_ts = time.time()
                     state["active_signal"] = {
                         "dir": sig["raw_dir"], "entry": sig["entry"], "sl": sig["sl"],
                         "last_notified_sl": sig["sl"], "peak": sig["entry"],
