@@ -1034,6 +1034,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     last, prev = bars[-1], bars[-2]
     if last["dt"].isoformat() == state.get("last_1h_bar"):
         return
+    if state.get("active_signal") is not None:
+        return
     c, pc = last["close"], prev["close"]
     sig_dir = None
     reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
@@ -1087,7 +1089,12 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
 
 def fetch_latest_price(prefer_source: str | None = None) -> float | None:
-    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
+    if prefer_source == "gosutop":
+        return GOSUTOP_FEED.fetch_latest_price() if GOSUTOP_FEED.configured() else None
+    if prefer_source == "oanda":
+        bars_tv = fetch_tv_bars(timeframe="1", count=2)
+        return bars_tv[-1]["close"] if bars_tv else None
+    if GOSUTOP_FEED.configured():
         p_g = GOSUTOP_FEED.fetch_latest_price()
         if p_g is not None:
             return p_g
@@ -1550,14 +1557,15 @@ def main() -> None:
                     continue
 
                 cur_p = fetch_latest_price(prefer_source=active_signal.get("source"))
+                src_label = "고수탑" if active_signal.get("source") == "gosutop" else "TradingView"
                 if cur_p is None:
                     tv_fail_count += 1
                     if tv_fail_count >= 6 and not tv_alerted:
-                        send_telegram("⚠️ [시세 끊김 경고] TradingView 시세가 3분 이상 수신되지 않습니다. HTS를 직접 확인해 주세요!")
+                        send_telegram(f"⚠️ [시세 끊김 경고] {src_label} 시세가 3분 이상 수신되지 않습니다. HTS를 직접 확인해 주세요!")
                         tv_alerted = True
                 if cur_p is not None:
                     if tv_alerted:
-                        send_telegram("✅ [시세 복구] TradingView 실시간 시세가 다시 연결되었습니다.")
+                        send_telegram(f"✅ [시세 복구] {src_label} 실시간 시세가 다시 연결되었습니다.")
                         tv_alerted = False
                     tv_fail_count = 0
                     dr = active_signal["dir"]
@@ -1649,12 +1657,14 @@ def main() -> None:
                             state["active_signal"] = {
                                 "dir": sw_dir, "entry": sw_entry, "sl": sw_sl, "last_notified_sl": sw_sl,
                                 "peak": sw_entry, "be_notified": False, "is_switch": True,
+                                "source": active_signal.get("source"),
                             }
                             last_heartbeat_ts = time.time()
                         else:
                             side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
-                            ok = send_reliable(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
-                            log_trade_event("EXIT", dr, cur_p, state, sl_oanda=float(active_signal["sl"]), pnl_pts=pnl_pts, telegram_ok=ok)
+                            actual_pnl = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
+                            ok = send_reliable(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 손절선: {pnl_pts:+.2f}pt | 현재가 기준: {actual_pnl:+.2f}pt", state)
+                            log_trade_event("EXIT", dr, cur_p, state, sl_oanda=float(active_signal["sl"]), pnl_pts=pnl_pts, telegram_ok=ok, note=f"cur_pnl={actual_pnl:+.2f}pt")
                             state["active_signal"] = None
                     else:
                         state["active_signal"] = active_signal
@@ -1667,7 +1677,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
 
-        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY:
+        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and state.get("active_1h_signal") is None:
             try:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
