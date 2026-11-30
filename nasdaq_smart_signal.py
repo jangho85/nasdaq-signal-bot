@@ -763,8 +763,8 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
     now_ts = time.time()
     if not force and (now_ts - LAST_UPDATE_CHECK < 1800):
         return
-    if not force and active_signal is not None:
-        return  # 포지션 진행 중에는 청산 후 업데이트
+    if not force and (active_signal is not None or in_trading_window(datetime.now(KST))):
+        return  # 포지션 진행 중이거나 장중에는 자동 업데이트 금지 (장 마감 후에만 반영)
     LAST_UPDATE_CHECK = now_ts
     if not os.path.isdir(os.path.join(BASE_DIR, ".git")):
         return
