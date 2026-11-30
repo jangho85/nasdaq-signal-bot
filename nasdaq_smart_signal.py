@@ -703,9 +703,10 @@ def run_gosutop_backtest(state: dict) -> str:
     b5 = GOSUTOP_FEED.fetch_bars(interval="5m", limit=300)
     b1h = GOSUTOP_FEED.fetch_bars(interval="1h", limit=300)
     plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
-    lines = ["📊 [고수탑 원본 데이터 테스트 결과]", "━━━━━━━━━━━━━━"]
+    pt_krw = (2.0 if plan["product"] == "MNQ" else 20.0) * USD_KRW * plan["qty"]
+    lines = [f"📊 [고수탑 원본 데이터 테스트] ({plan['product']} {plan['qty']}계약 기준)", "━━━━━━━━━━━━━━"]
 
-    # 1. 5분봉 단타 테스트 (최근 300봉, 시간필터 제외)
+    # 1. 5분봉 단타 테스트 (실전 본장 시간대 기준)
     if len(b5) >= 70:
         compute_indicators(b5)
         t5, pos5 = [], None
@@ -721,7 +722,7 @@ def run_gosutop_backtest(state: dict) -> str:
                     elif g >= BREAKEVEN_TRIGGER_PTS:
                         pos5["sl"] = max(pos5["sl"], round_tick(e + BREAKEVEN_LOCK_PTS))
                     if b["low"] <= pos5["sl"]:
-                        t5.append(round_tick(pos5["sl"] - e))
+                        t5.append((pos5["dt"], "롱", round_tick(pos5["sl"] - e)))
                         pos5 = None
                 else:
                     pos5["peak"] = min(pos5["peak"], b["low"])
@@ -731,8 +732,10 @@ def run_gosutop_backtest(state: dict) -> str:
                     elif g >= BREAKEVEN_TRIGGER_PTS:
                         pos5["sl"] = min(pos5["sl"], round_tick(e - BREAKEVEN_LOCK_PTS))
                     if b["high"] >= pos5["sl"]:
-                        t5.append(round_tick(e - pos5["sl"]))
+                        t5.append((pos5["dt"], "숏", round_tick(e - pos5["sl"])))
                         pos5 = None
+                continue
+            if not in_trading_window(b["dt"]):
                 continue
             if b["volume"] < b["avg_vol"] * plan["vol_mult"]:
                 continue
@@ -748,12 +751,15 @@ def run_gosutop_backtest(state: dict) -> str:
             elif adx < 22 and p < vwap and p < op and (op - p) >= 6 and lo <= e20 <= hi:
                 sd = "SHORT"
             if sd:
-                pos5 = {"dir": sd, "entry": p, "sl": p - 30.0 if sd == "LONG" else p + 30.0, "peak": p}
-        s5 = sum(t5)
-        w5 = sum(1 for x in t5 if x > 0)
-        lines.append(f"• 5분봉 단타 ({b5[0]['dt'].strftime('%m/%d %H:%M')}~현재, {len(b5)}봉): {len(t5)}전 {w5}승 | {s5:+.1f}pt")
+                pos5 = {"dir": sd, "entry": p, "sl": p - 30.0 if sd == "LONG" else p + 30.0, "peak": p, "dt": b["dt"]}
+        s5 = sum(x[2] for x in t5)
+        w5 = sum(1 for x in t5 if x[2] > 0)
+        krw5 = int(round(s5 * pt_krw))
+        lines.append(f"⚡ 5분봉 단타 ({b5[0]['dt'].strftime('%m/%d %H:%M')}~현재, 본장 기준): {len(t5)}전 {w5}승 | {s5:+.1f}pt ({krw5:+,}원)")
+        for dt_t, dr_t, p_t in t5:
+            lines.append(f"  └ {dt_t.strftime('%m/%d %H:%M')} {dr_t} {p_t:+.1f}pt ({int(round(p_t * pt_krw)):+,}원)")
     else:
-        lines.append(f"• 5분봉 단타: 수신 부족 ({len(b5)}봉)")
+        lines.append(f"⚡ 5분봉 단타: 수신 부족 ({len(b5)}봉)")
 
     # 2. 1시간봉 돌파 데이스윙 E번 테스트 (최근 300봉)
     if len(b1h) >= 70:
@@ -790,7 +796,7 @@ def run_gosutop_backtest(state: dict) -> str:
                     elif pos1h["peak"] - e >= 36:
                         pos1h["sl"] = max(pos1h["sl"], e + 5.0)
                     if b["low"] <= pos1h["sl"]:
-                        t1h.append((pos1h["dt"], "LONG", round_tick(pos1h["sl"] - e)))
+                        t1h.append((pos1h["dt"], "롱", round_tick(pos1h["sl"] - e)))
                         pos1h = None
                 else:
                     pos1h["peak"] = min(pos1h["peak"], b["low"])
@@ -799,7 +805,7 @@ def run_gosutop_backtest(state: dict) -> str:
                     elif e - pos1h["peak"] >= 36:
                         pos1h["sl"] = min(pos1h["sl"], e - 5.0)
                     if b["high"] >= pos1h["sl"]:
-                        t1h.append((pos1h["dt"], "SHORT", round_tick(e - pos1h["sl"])))
+                        t1h.append((pos1h["dt"], "숏", round_tick(e - pos1h["sl"])))
                         pos1h = None
                 continue
             if sd in td or sd not in phl:
@@ -814,11 +820,12 @@ def run_gosutop_backtest(state: dict) -> str:
                 td.add(sd)
         s1h = sum(x[2] for x in t1h)
         w1h = sum(1 for x in t1h if x[2] > 0)
-        lines.append(f"• 1시간봉 데이스윙 ({b1h[0]['dt'].strftime('%m/%d')}~현재, {len(b1h)}봉): {len(t1h)}전 {w1h}승 | {s1h:+.1f}pt")
-        for dt_t, dr_t, p_t in t1h[-3:]:
-            lines.append(f"  └ {dt_t.strftime('%m/%d %H:%M')} {dr_t} {p_t:+.1f}pt")
+        krw1h = int(round(s1h * pt_krw))
+        lines.append(f"\n⏱️ 1시간봉 데이스윙 ({b1h[0]['dt'].strftime('%m/%d')}~현재): {len(t1h)}전 {w1h}승 | {s1h:+.1f}pt ({krw1h:+,}원)")
+        for dt_t, dr_t, p_t in t1h:
+            lines.append(f"  └ {dt_t.strftime('%m/%d %H:%M')} {dr_t} {p_t:+.1f}pt ({int(round(p_t * pt_krw)):+,}원)")
     else:
-        lines.append(f"• 1시간봉 데이스윙: 수신 부족 ({len(b1h)}봉)")
+        lines.append(f"⏱️ 1시간봉 데이스윙: 수신 부족 ({len(b1h)}봉)")
     return "\n".join(lines)
 
 
