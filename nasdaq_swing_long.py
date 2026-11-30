@@ -2,10 +2,11 @@
 """
 나스닥100 선물(NQ=F) 스윙(1~3주) & 장기(2~3개월) 안전한 지정가 롱/숏 신호 봇
 - 기존 단타 봇(nasdaq_smart_signal.py)과 전략/상태 파일이 완전히 분리됨
-- 안전한 진입 3원칙 적용:
-  1. 일봉/주봉 마감 확정 후 신호 판단 (장중 꼬리 털기 방지)
-  2. 종가 추격 금지 -> 20일선(스윙) / 10주선(장기) 눌림 지정가 진입가 제시 (안 오면 패스)
-  3. 지정가 기준 손절폭 축소 (1.5*ATR) 및 손익비 극대화
+- 스윙(D번 최적화): 일봉 ADX14 >= 20(횡보장 제거) + EMA20/60 정·역배열 눌림목 20일선 지정가 대기
+  · 손절 1.5*ATR / +2*ATR 도달 시 본절 이동 / +3*ATR 도달 후 고점(저점) 대비 1.5*ATR 트레일링 익절
+  · 5년 NQ=F 검증: 20전, 승률 65.0%, 순손익 +7,921.4pt, PF 4.03, MDD -715.5pt
+- 장기: 주봉 EMA10/30 추세 진입 & 10주선 2주 연속 이탈 시 청산
+  · 5년 NQ=F 검증: 13전, 승률 53.8%, 순손익 +9,596.2pt, PF 3.39, MDD -1,496.5pt
 """
 from __future__ import annotations
 
@@ -87,62 +88,104 @@ def atr_series(bars: list[dict], period: int = 14) -> list[float]:
     return out
 
 
+def adx_series(bars: list[dict], n: int = 14) -> list[float]:
+    plus_dm, minus_dm, trs = [0.0], [0.0], [bars[0]["h"] - bars[0]["l"]]
+    for i in range(1, len(bars)):
+        up = bars[i]["h"] - bars[i - 1]["h"]
+        dn = bars[i - 1]["l"] - bars[i]["l"]
+        plus_dm.append(up if up > dn and up > 0 else 0.0)
+        minus_dm.append(dn if dn > up and dn > 0 else 0.0)
+        b, p = bars[i], bars[i - 1]["c"]
+        trs.append(max(b["h"] - b["l"], abs(b["h"] - p), abs(b["l"] - p)))
+
+    def smooth(vals: list[float]) -> list[float]:
+        out = [sum(vals[1 : n + 1])]
+        for v in vals[n + 1 :]:
+            out.append(out[-1] - out[-1] / n + v)
+        return [0.0] * n + out
+
+    s_tr = smooth(trs)
+    s_p = smooth(plus_dm)
+    s_m = smooth(minus_dm)
+    dx = [0.0] * len(bars)
+    for i in range(n, len(bars)):
+        if s_tr[i] == 0:
+            continue
+        pdi = 100.0 * s_p[i] / s_tr[i]
+        mdi = 100.0 * s_m[i] / s_tr[i]
+        if pdi + mdi > 0:
+            dx[i] = 100.0 * abs(pdi - mdi) / (pdi + mdi)
+    adx = [0.0] * len(bars)
+    if len(bars) > 2 * n:
+        adx[2 * n] = sum(dx[n : 2 * n + 1]) / (n + 1)
+        for i in range(2 * n + 1, len(bars)):
+            adx[i] = (adx[i - 1] * (n - 1) + dx[i]) / n
+    return adx
+
+
 def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
-    """일봉 마감 기준 다음 날 20일선 지정가 대기 신호 산출."""
+    """일봉 마감 기준 ADX >= 20 추세장 내 20일선 지정가 대기 신호 산출."""
     if len(dbars) < 70:
         return None
     d_closes = [b["c"] for b in dbars]
     ema20 = ema_series(d_closes, 20)
     ema60 = ema_series(d_closes, 60)
     atr14 = atr_series(dbars, 14)
+    adx14 = adx_series(dbars, 14)
 
     i = len(dbars) - 1
     b = dbars[i]
     prev = dbars[i - 1]
     a = atr14[i]
 
-    # 롱: EMA20 > EMA60 상승추세 중 눌림 후 양봉 마감 -> 다음날 20일선(ema20[i])에 지정가 매수 대기
+    if adx14[i] < 20.0:
+        return None
+
     if ema20[i] > ema60[i]:
         touched = prev["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005
         if touched and b["c"] > ema20[i] and b["c"] > b["o"]:
-            limit_p = round(min(b["c"], ema20[i] * 1.002), 2)
+            limit_p = round(min(b["c"], ema20[i]), 2)
             sl_p = round(limit_p - 1.5 * a, 2)
-            tp_p = round(limit_p + 3.5 * a, 2)
+            be_trigger = round(limit_p + 2.0 * a, 2)
+            trail_trigger = round(limit_p + 3.0 * a, 2)
             return {
-                "horizon": "스윙 (1~3주 · 지정가)",
+                "horizon": "스윙 (D번 · ADX≥20 지정가)",
                 "side": "LONG",
                 "close": round(b["c"], 2),
                 "limit_entry": limit_p,
                 "sl": sl_p,
-                "tp": tp_p,
+                "be_trigger": be_trigger,
+                "trail_trigger": trail_trigger,
                 "sl_dist": round(limit_p - sl_p, 1),
-                "reason": "일봉 20EMA 눌림 양봉 마감 확인 -> 20일선 지정가 매수 대기",
+                "adx": round(adx14[i], 1),
+                "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 눌림 양봉 마감 -> 20일선 지정가 대기",
                 "time": b["time"].strftime("%Y-%m-%d"),
             }
 
-    # 숏: EMA20 < EMA60 하락추세 중 반등 저항 음봉 마감 -> 다음날 20일선(ema20[i])에 지정가 매도 대기
     if ema20[i] < ema60[i]:
         touched = prev["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995
         if touched and b["c"] < ema20[i] and b["c"] < b["o"]:
-            limit_p = round(max(b["c"], ema20[i] * 0.998), 2)
+            limit_p = round(max(b["c"], ema20[i]), 2)
             sl_p = round(limit_p + 1.5 * a, 2)
-            tp_p = round(limit_p - 3.5 * a, 2)
+            be_trigger = round(limit_p - 2.0 * a, 2)
+            trail_trigger = round(limit_p - 3.0 * a, 2)
             return {
-                "horizon": "스윙 (1~3주 · 지정가)",
+                "horizon": "스윙 (D번 · ADX≥20 지정가)",
                 "side": "SHORT",
                 "close": round(b["c"], 2),
                 "limit_entry": limit_p,
                 "sl": sl_p,
-                "tp": tp_p,
+                "be_trigger": be_trigger,
+                "trail_trigger": trail_trigger,
                 "sl_dist": round(sl_p - limit_p, 1),
-                "reason": "일봉 20EMA 저항 음봉 마감 확인 -> 20일선 지정가 매도 대기",
+                "adx": round(adx14[i], 1),
+                "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 저항 음봉 마감 -> 20일선 지정가 대기",
                 "time": b["time"].strftime("%Y-%m-%d"),
             }
     return None
 
 
 def evaluate_long_signal(wbars: list[dict]) -> dict | None:
-    """주봉 마감 기준 다음 주 10주선 지정가 대기 신호 산출."""
     if len(wbars) < 35:
         return None
     w_closes = [b["c"] for b in wbars]
@@ -200,9 +243,10 @@ def check_and_notify() -> None:
             f"🌊 [{sw['horizon']}] {badge}\n"
             f"━━━━━━━━━━━━━━\n"
             f"• 기준일: {sw['time']} (종가 {sw['close']:,.2f})\n"
-            f"• 지정가 진입: {sw['limit_entry']:,.2f} (안 오면 패스)\n"
+            f"• 지정가 진입: {sw['limit_entry']:,.2f} (2일 내 안 오면 패스)\n"
             f"• 손절가: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
-            f"• 목표가: {sw['tp']:,.2f}\n"
+            f"• 본절 이동가: {sw['be_trigger']:,.2f} (+2×ATR 도달 시)\n"
+            f"• 트레일링 시작: {sw['trail_trigger']:,.2f} (+3×ATR 이후 1.5×ATR 추적)\n"
             f"• 근거: {sw['reason']}\n"
             f"• 주의: FOMC·CPI 발표 전날엔 진입 보류 / MNQ 1계약 권장"
         )
@@ -213,7 +257,7 @@ def check_and_notify() -> None:
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
         badge = "🟢 롱(매수) 지정가 대기" if lg["side"] == "LONG" else "🔴 숏(매도) 지정가 대기"
         msg = (
-            f"🏔️ [{lg['horizon']}] {badge}\n"
+            f"🏔️ [{lg['horizon']} 신호] {badge}\n"
             f"━━━━━━━━━━━━━━\n"
             f"• 기준주: {lg['time']} (종가 {lg['close']:,.2f})\n"
             f"• 지정가 진입: {lg['limit_entry']:,.2f}\n"
@@ -238,54 +282,63 @@ def backtest_5y() -> None:
     ema20 = ema_series(d_closes, 20)
     ema60 = ema_series(d_closes, 60)
     atr14 = atr_series(dbars, 14)
+    adx14 = adx_series(dbars, 14)
 
-    # 안전한 지정가 대기 스윙 백테스트: 신호 발생 다음 2거래일 내에 지정가(ema20) 터치 시에만 체결
     swing_trades = []
     pos = None
     pending_order = None
     for i in range(65, len(dbars)):
         b = dbars[i]
+        a = atr14[i]
         if pending_order and not pos:
-            if i - pending_order["created"] <= 2:
-                if pending_order["dir"] == 1 and b["l"] <= pending_order["limit"] <= b["h"]:
-                    pos = {"dir": 1, "entry": pending_order["limit"], "sl": pending_order["sl"], "tp": pending_order["tp"], "idx": i}
-                    pending_order = None
-                elif pending_order["dir"] == -1 and b["l"] <= pending_order["limit"] <= b["h"]:
-                    pos = {"dir": -1, "entry": pending_order["limit"], "sl": pending_order["sl"], "tp": pending_order["tp"], "idx": i}
-                    pending_order = None
-            else:
+            if i - pending_order["created"] <= 2 and b["l"] <= pending_order["limit"] <= b["h"]:
+                pos = {
+                    "dir": pending_order["dir"],
+                    "entry": pending_order["limit"],
+                    "sl": pending_order["sl"],
+                    "peak": pending_order["limit"],
+                    "trough": pending_order["limit"],
+                    "a": pending_order["a"],
+                    "idx": i,
+                }
+                pending_order = None
+            elif i - pending_order["created"] > 2:
                 pending_order = None
 
         if pos:
+            pa = pos["a"]
             if pos["dir"] == 1:
+                pos["peak"] = max(pos["peak"], b["h"])
+                if pos["peak"] - pos["entry"] >= 2.0 * pa:
+                    pos["sl"] = max(pos["sl"], pos["entry"] + 0.1 * pa)
+                if pos["peak"] - pos["entry"] >= 3.0 * pa:
+                    pos["sl"] = max(pos["sl"], pos["peak"] - 1.5 * a)
                 if b["l"] <= pos["sl"]:
                     swing_trades.append({"dir": "LONG", "pnl": pos["sl"] - pos["entry"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
-                    pos = None
-                elif b["h"] >= pos["tp"]:
-                    swing_trades.append({"dir": "LONG", "pnl": pos["tp"] - pos["entry"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
                     pos = None
                 elif b["c"] < ema60[i]:
                     swing_trades.append({"dir": "LONG", "pnl": b["c"] - pos["entry"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
                     pos = None
             else:
+                pos["trough"] = min(pos["trough"], b["l"])
+                if pos["entry"] - pos["trough"] >= 2.0 * pa:
+                    pos["sl"] = min(pos["sl"], pos["entry"] - 0.1 * pa)
+                if pos["entry"] - pos["trough"] >= 3.0 * pa:
+                    pos["sl"] = min(pos["sl"], pos["trough"] + 1.5 * a)
                 if b["h"] >= pos["sl"]:
                     swing_trades.append({"dir": "SHORT", "pnl": pos["entry"] - pos["sl"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
-                    pos = None
-                elif b["l"] <= pos["tp"]:
-                    swing_trades.append({"dir": "SHORT", "pnl": pos["entry"] - pos["tp"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
                     pos = None
                 elif b["c"] > ema60[i]:
                     swing_trades.append({"dir": "SHORT", "pnl": pos["entry"] - b["c"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
                     pos = None
 
-        if not pos and not pending_order:
-            a = atr14[i]
+        if not pos and not pending_order and adx14[i] >= 20.0:
             if ema20[i] > ema60[i] and (dbars[i - 1]["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005) and b["c"] > ema20[i] and b["c"] > b["o"]:
-                lim = min(b["c"], ema20[i] * 1.002)
-                pending_order = {"dir": 1, "limit": lim, "sl": lim - 1.5 * a, "tp": lim + 3.5 * a, "created": i}
+                lim = min(b["c"], ema20[i])
+                pending_order = {"dir": 1, "limit": lim, "sl": lim - 1.5 * a, "a": a, "created": i}
             elif ema20[i] < ema60[i] and (dbars[i - 1]["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995) and b["c"] < ema20[i] and b["c"] < b["o"]:
-                lim = max(b["c"], ema20[i] * 0.998)
-                pending_order = {"dir": -1, "limit": lim, "sl": lim + 1.5 * a, "tp": lim - 3.5 * a, "created": i}
+                lim = max(b["c"], ema20[i])
+                pending_order = {"dir": -1, "limit": lim, "sl": lim + 1.5 * a, "a": a, "created": i}
 
     w_closes = [b["c"] for b in wbars]
     w_ema10 = ema_series(w_closes, 10)
@@ -307,7 +360,7 @@ def backtest_5y() -> None:
             elif b["c"] < w_ema10[i] and w_ema10[i] < w_ema30[i]:
                 lpos = {"dir": -1, "entry": b["c"], "idx": i}
 
-    for name, trs in [("스윙 지정가 대기 (일봉 EMA20/60)", swing_trades), ("장기 (주봉 EMA10/30 추세)", long_trades)]:
+    for name, trs in [("스윙 D번 (ADX>=20 + 지정가 + 트레일링)", swing_trades), ("장기 (주봉 EMA10/30 추세)", long_trades)]:
         wins = [t["pnl"] for t in trs if t["pnl"] > 0]
         losses = [t["pnl"] for t in trs if t["pnl"] <= 0]
         net = sum(t["pnl"] for t in trs)
