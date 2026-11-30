@@ -900,7 +900,7 @@ def get_past_daily_sr_levels(target_date) -> tuple[list[float], list[float]]:
     key = target_date.isoformat()
     if key in _DAILY_SR_CACHE:
         return _DAILY_SR_CACHE[key]
-    raw_d = fetch_yahoo_bars("1d", "6mo")
+    raw_d = fetch_yahoo_bars("1d", 180)
     if len(raw_d) < 15:
         return [], []
     past = [b for b in raw_d if b["dt"].date() < target_date]
