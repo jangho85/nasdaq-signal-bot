@@ -739,17 +739,21 @@ def run_gosutop_backtest(state: dict) -> str:
                 continue
             if b["volume"] < b["avg_vol"] * plan["vol_mult"]:
                 continue
-            p, op, hi, lo, pc = b["close"], b["open"], b["high"], b["low"], prev["close"]
+            p, op, hi, lo, pc, ph = b["close"], b["open"], b["high"], b["low"], prev["close"], prev["high"]
             e20, e60, vwap, adx = b["ema20"], b["ema60"], b["vwap"], b["adx"]
+            orb_hi, orb_lo = get_range_levels(b5[: i + 1], 9, 30)
             sd = None
-            if adx >= 22 and e20 > e60 and pc <= prev["ema20"] and p > e20 and p > vwap and p > op:
-                sd = "LONG"
-            elif adx >= 22 and e20 < e60 and pc >= prev["ema20"] and p < e20 and p < vwap and p < op:
-                sd = "SHORT"
-            elif adx < 22 and p > vwap and p > op and (p - op) >= 6 and lo <= e20 <= hi:
-                sd = "LONG"
-            elif adx < 22 and p < vwap and p < op and (op - p) >= 6 and lo <= e20 <= hi:
-                sd = "SHORT"
+            if adx >= 22 and e20 > e60:
+                if orb_hi is not None and p > orb_hi and pc <= orb_hi and p > vwap:
+                    sd = "LONG"
+                elif lo <= vwap * 1.0005 and p > vwap and p > op:
+                    sd = "LONG"
+            elif adx >= 22 and e20 < e60:
+                touched = (hi >= vwap * 0.9995 or ph >= vwap * 0.9995) or (hi >= e20 * 0.9995 or ph >= e20 * 0.9995)
+                if touched and p < vwap and p < e20 and p < op:
+                    sd = "SHORT"
+                elif orb_lo is not None and p < orb_lo and pc >= orb_lo and p < vwap:
+                    sd = "SHORT"
             if sd is None:
                 pv, sw_h, sw_l = get_pivot_and_swing_levels(b5, i)
                 if pv:
@@ -1256,12 +1260,67 @@ def get_range_levels(bars: list[dict], et_hour: int, et_min: int) -> tuple[float
     return max(b["high"] for b in sub), min(b["low"] for b in sub)
 
 
+_MACRO_LAST_FETCH_DATE = ""
+_DYNAMIC_MACRO_EVENTS: dict[str, list[dict]] = {}
+
+
+def refresh_macro_calendar(et_now: datetime) -> None:
+    global _MACRO_LAST_FETCH_DATE
+    today_s = et_now.strftime("%Y-%m-%d")
+    if _MACRO_LAST_FETCH_DATE == today_s:
+        return
+    _MACRO_LAST_FETCH_DATE = today_s
+    merged: dict[str, list[dict]] = {}
+    for url in (
+        "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+        "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+    ):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            items = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8"))
+            for item in items:
+                if item.get("country") != "USD" or item.get("impact") != "High":
+                    continue
+                raw_dt = item.get("date", "")
+                title = item.get("title", "미국 주요 경제지표")
+                try:
+                    dt_et = datetime.fromisoformat(raw_dt).astimezone(ET)
+                except Exception:
+                    continue
+                d_key = dt_et.strftime("%Y-%m-%d")
+                hhmm = dt_et.hour * 100 + dt_et.minute
+                ev_type = "DATA_0830" if hhmm == 830 else ("FOMC_1400" if hhmm == 1400 else f"HHMM_{hhmm:04d}")
+                merged.setdefault(d_key, []).append({"name": title, "type": ev_type, "hhmm": hhmm})
+        except Exception:
+            continue
+    if merged:
+        _DYNAMIC_MACRO_EVENTS.clear()
+        _DYNAMIC_MACRO_EVENTS.update(merged)
+
+
 def get_macro_status(now_kst: datetime) -> tuple[bool, str, bool]:
     et = to_et(now_kst)
-    ev = MACRO_EVENTS_ET.get(et.strftime("%Y-%m-%d"))
+    refresh_macro_calendar(et)
+    d_key = et.strftime("%Y-%m-%d")
+    hhmm = et.hour * 100 + et.minute
+
+    dyn_list = _DYNAMIC_MACRO_EVENTS.get(d_key, [])
+    for ev in dyn_list:
+        if ev["type"] == "DATA_0830":
+            if 815 <= hhmm < 845:
+                return True, ev["name"], False
+            if 845 <= hhmm <= 930:
+                return False, ev["name"], True
+        elif ev["type"] == "FOMC_1400" and 1345 <= hhmm <= 1500:
+            return True, ev["name"], False
+        else:
+            ev_dt = et.replace(hour=ev["hhmm"] // 100, minute=ev["hhmm"] % 100, second=0, microsecond=0)
+            if abs((et - ev_dt).total_seconds()) <= 900:
+                return True, ev["name"], False
+
+    ev = MACRO_EVENTS_ET.get(d_key)
     if not ev:
         return False, "", False
-    hhmm = et.hour * 100 + et.minute
     if ev["type"] == "DATA_0830":
         if 815 <= hhmm < 845:
             return True, ev["name"], False
