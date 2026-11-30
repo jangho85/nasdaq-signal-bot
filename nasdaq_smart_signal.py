@@ -231,12 +231,37 @@ def calc_position_plan(margin_krw: int, consec_losses: int = 0) -> dict:
     qty = max(1, base_qty // 2) if reduced else base_qty
     risk_per_trade = int(SL_POINTS * pt_value_krw * qty)
     risk_pct = (risk_per_trade / max(1, margin_krw)) * 100.0
+
+    if margin_krw < 2000000:
+        mode_code = "DEFENSE"
+        mode_name = "🛡️ 초소액 방어 모드 (거래량 1.3배 · 스위칭 OFF)"
+        vol_mult = 1.3
+        allow_switch = False
+        partial_tp = False
+    elif margin_krw >= 4000000 and qty >= 2:
+        mode_code = "SPLIT"
+        mode_name = "🚀 다계약 분할익절 모드 (+25pt 절반익절 · 트레일링)"
+        vol_mult = 1.1
+        allow_switch = True
+        partial_tp = True
+    else:
+        mode_code = "STANDARD"
+        mode_name = "⚡ 표준 균형 모드 (거래량 1.1배 · 스위칭 ON)"
+        vol_mult = 1.1
+        allow_switch = True
+        partial_tp = False
+
     return {
         "product": product,
         "qty": qty,
         "reduced": reduced,
         "risk_krw": risk_per_trade,
         "risk_pct": risk_pct,
+        "mode_code": mode_code,
+        "mode_name": mode_name,
+        "vol_mult": vol_mult,
+        "allow_switch": allow_switch,
+        "partial_tp": partial_tp,
     }
 
 
@@ -303,6 +328,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 send_telegram(
                     f"📊 [현재 봇 상태]\n"
                     f"• 설정 증거금: {state['margin_krw']:,}원\n"
+                    f"• 적용 기법 모드: {plan['mode_name']}\n"
                     f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약\n"
                     f"• 1회 손절(-30pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)\n"
                     f"• 선물 가격 보정: {float(state.get('basis_offset', 43.5)):+.2f}pt (HTS 기준)\n"
@@ -627,7 +653,7 @@ def get_macro_status(now_kst: datetime) -> tuple[bool, str, bool]:
     return False, ev["name"], False
 
 
-def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str]) -> dict | None:
+def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult: float = VOLUME_MULT) -> dict | None:
     blocked, event_name, post_news_mode = get_macro_status(now_kst)
     if blocked:
         print(f"[발표 휩쏘 차단] {event_name} 구간이므로 신규 진입 보류")
@@ -649,7 +675,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str]) -> dict 
 
     compute_indicators(bars)
     last, prev = bars[-1], bars[-2]
-    if last["volume"] < last["avg_vol"] * VOLUME_MULT:
+    if last["volume"] < last["avg_vol"] * vol_mult:
         return None
 
     price, open_p, high_p, low_p = last["close"], last["open"], last["high"], last["low"]
@@ -876,9 +902,15 @@ def main() -> None:
                     last_notified_sl = float(active_signal.get("last_notified_sl", old_sl))
                     old_peak = float(active_signal["peak"])
 
+                    cur_plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                     if dr == "LONG":
                         active_signal["peak"] = max(old_peak, cur_p)
                         gain = active_signal["peak"] - entry
+                        if cur_plan["partial_tp"] and gain >= 25.0 and not active_signal.get("partial_notified", False):
+                            half_q = max(1, cur_plan["qty"] // 2)
+                            active_signal["partial_notified"] = True
+                            ok = send_reliable(f"💰 [1차 분할익절 +25pt] {half_q}계약 수익 확정! (HTS {to_hts(cur_p, state)})\n• 나머지 {cur_plan['qty'] - half_q}계약은 본절/트레일링 추적 중", state)
+                            log_trade_event("PARTIAL_TP", "LONG", cur_p, state, sl_oanda=old_sl, pnl_pts=25.0, telegram_ok=ok)
                         if gain >= TRAIL_START_PTS:
                             new_sl = max(old_sl, round_tick(active_signal["peak"] - TRAIL_OFFSET_PTS))
                             if new_sl > old_sl:
@@ -900,6 +932,11 @@ def main() -> None:
                     else:
                         active_signal["peak"] = min(old_peak, cur_p)
                         gain = entry - active_signal["peak"]
+                        if cur_plan["partial_tp"] and gain >= 25.0 and not active_signal.get("partial_notified", False):
+                            half_q = max(1, cur_plan["qty"] // 2)
+                            active_signal["partial_notified"] = True
+                            ok = send_reliable(f"💰 [1차 분할익절 +25pt] {half_q}계약 수익 확정! (HTS {to_hts(cur_p, state)})\n• 나머지 {cur_plan['qty'] - half_q}계약은 본절/트레일링 추적 중", state)
+                            log_trade_event("PARTIAL_TP", "SHORT", cur_p, state, sl_oanda=old_sl, pnl_pts=25.0, telegram_ok=ok)
                         if gain >= TRAIL_START_PTS:
                             new_sl = min(old_sl, round_tick(active_signal["peak"] + TRAIL_OFFSET_PTS))
                             if new_sl < old_sl:
@@ -921,7 +958,7 @@ def main() -> None:
 
                     if stopped:
                         state["consec_losses"] = state.get("consec_losses", 0) + 1 if pnl_pts < 0 else 0
-                        if pnl_pts < 0 and ALLOW_INSTANT_SWITCH and trades_today < MAX_TRADES_PER_DAY and not active_signal.get("is_switch", False):
+                        if pnl_pts < 0 and ALLOW_INSTANT_SWITCH and cur_plan["allow_switch"] and trades_today < MAX_TRADES_PER_DAY and not active_signal.get("is_switch", False):
                             trades_today += 1
                             state["trades_today"] = trades_today
                             sw_dir = "SHORT" if dr == "LONG" else "LONG"
@@ -968,16 +1005,17 @@ def main() -> None:
 
         elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY:
             try:
-                sig = evaluate_market(now, cached_bias)
+                plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
+                sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
                 if sig and sig.get("bar_time") != state.get("last_signal_bar", ""):
                     trades_today += 1
                     state["trades_today"] = trades_today
                     state["last_signal_bar"] = sig.get("bar_time", "")
-                    plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                     warn = "\n⚠️ 3연패 방어: 계약 수 절반 축소 중" if plan["reduced"] else ""
                     msg = (
                         f"🚨 [나스닥100 신호 #{trades_today}] {sig['direction']}\n"
                         f"━━━━━━━━━━━━━━\n"
+                        f"• 기법 모드: {plan['mode_name']}\n"
                         f"• 권장 수량: {plan['product']} {plan['qty']}계약 (손절 약 {plan['risk_krw']:,}원){warn}\n"
                         f"• 진입가 (HTS 기준): {to_hts(sig['entry'], state)}\n"
                         f"• 손절가 (-30pt): {to_hts(sig['sl'], state)}\n"
