@@ -140,6 +140,9 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
 
     if adx14[i] < 20.0:
         return None
+    gap = abs(ema20[i] - ema60[i]) / ema60[i] * 100.0 if ema60[i] else 0.0
+    if gap > 4.5:
+        return None
 
     if ema20[i] > ema60[i]:
         touched = prev["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005
@@ -196,6 +199,9 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
     b = wbars[i]
     prev = wbars[i - 1]
     a = w_atr[i]
+    gap = abs(w_ema10[i] - w_ema30[i]) / w_ema30[i] * 100.0 if w_ema30[i] else 0.0
+    if gap > 5.0:
+        return None
 
     if b["c"] > w_ema10[i] and w_ema10[i] > w_ema30[i] and not (prev["c"] > w_ema10[i - 1] and w_ema10[i - 1] > w_ema30[i - 1]):
         limit_p = round(min(b["c"], w_ema10[i] * 1.005), 2)
@@ -332,7 +338,7 @@ def backtest_5y() -> None:
                     swing_trades.append({"dir": "SHORT", "pnl": pos["entry"] - b["c"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
                     pos = None
 
-        if not pos and not pending_order and adx14[i] >= 20.0:
+        if not pos and not pending_order and adx14[i] >= 20.0 and (abs(ema20[i] - ema60[i]) / ema60[i] * 100.0 if ema60[i] else 0.0) <= 4.5:
             if ema20[i] > ema60[i] and (dbars[i - 1]["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005) and b["c"] > ema20[i] and b["c"] > b["o"]:
                 lim = min(b["c"], ema20[i])
                 pending_order = {"dir": 1, "limit": lim, "sl": lim - 1.5 * a, "a": a, "created": i}
@@ -354,7 +360,7 @@ def backtest_5y() -> None:
             elif lpos["dir"] == -1 and b["c"] > w_ema10[i] and wbars[i - 1]["c"] > w_ema10[i - 1]:
                 long_trades.append({"dir": "SHORT", "pnl": lpos["entry"] - b["c"], "days": (i - lpos["idx"]) * 7, "exit": b["time"].strftime("%Y-%m-%d")})
                 lpos = None
-        if not lpos:
+        if not lpos and (abs(w_ema10[i] - w_ema30[i]) / w_ema30[i] * 100.0 if w_ema30[i] else 0.0) <= 5.0:
             if b["c"] > w_ema10[i] and w_ema10[i] > w_ema30[i]:
                 lpos = {"dir": 1, "entry": b["c"], "idx": i}
             elif b["c"] < w_ema10[i] and w_ema10[i] < w_ema30[i]:
