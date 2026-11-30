@@ -318,6 +318,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "• /업데이트 : 최신 코드 확인 및 자동 백업·적용\n"
                     "• /백업 : 저장된 백업 파일 목록 보기\n"
                     "• /고수탑 이메일 비밀번호 : 고수탑 실시간 NQ 시세 연동 (해제: /고수탑 해제)\n"
+                    "• /고수탑테스트 : 고수탑 원본 5분봉·1시간봉으로 즉시 백테스트\n"
                     "• 증거금 300 (또는 500만원) : 내 증거금에 맞춰 MNQ/NQ 및 계약 수 자동 계산\n"
                     "• 오프셋 43.5 : 봇 가격과 HTS 선물 가격 차이 수동 보정\n"
                     "• /도움 : 이 명령어 설명서 다시 보기\n"
@@ -334,6 +335,13 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 else:
                     lst = "\n".join(f"• {fn}" for fn in files[:10])
                     send_telegram(f"💾 백업 파일 목록 (최근 10개)\n{lst}\n\n되돌리려면 태블릿에서 bash rollback.sh 를 실행하세요.")
+            elif text in ("/고수탑테스트", "고수탑테스트", "/테스트"):
+                if not GOSUTOP_FEED.configured():
+                    send_telegram("❓ 먼저 `/고수탑 이메일 비밀번호`로 고수탑 계정을 연동해 주세요!")
+                else:
+                    send_telegram("🧪 고수탑 원본 5분봉·1시간봉 데이터를 불러와 테스트 중입니다...")
+                    msg_bt = run_gosutop_backtest(state)
+                    send_telegram(msg_bt)
             elif text.startswith(("/고수탑", "고수탑")):
                 parts = text.split()
                 if len(parts) >= 2 and parts[1] in ("해제", "끄기", "off", "OFF"):
@@ -689,6 +697,129 @@ class GosutopClient:
 
 
 GOSUTOP_FEED = GosutopClient(GOSUTOP_EMAIL, GOSUTOP_PASSWORD)
+
+
+def run_gosutop_backtest(state: dict) -> str:
+    b5 = GOSUTOP_FEED.fetch_bars(interval="5m", limit=300)
+    b1h = GOSUTOP_FEED.fetch_bars(interval="1h", limit=300)
+    plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
+    lines = ["📊 [고수탑 원본 데이터 테스트 결과]", "━━━━━━━━━━━━━━"]
+
+    # 1. 5분봉 단타 테스트 (최근 300봉, 시간필터 제외)
+    if len(b5) >= 70:
+        compute_indicators(b5)
+        t5, pos5 = [], None
+        for i in range(60, len(b5)):
+            b, prev = b5[i], b5[i - 1]
+            if pos5 is not None:
+                dr, e = pos5["dir"], pos5["entry"]
+                if dr == "LONG":
+                    pos5["peak"] = max(pos5["peak"], b["high"])
+                    g = pos5["peak"] - e
+                    if g >= TRAIL_START_PTS:
+                        pos5["sl"] = max(pos5["sl"], round_tick(pos5["peak"] - TRAIL_OFFSET_PTS))
+                    elif g >= BREAKEVEN_TRIGGER_PTS:
+                        pos5["sl"] = max(pos5["sl"], round_tick(e + BREAKEVEN_LOCK_PTS))
+                    if b["low"] <= pos5["sl"]:
+                        t5.append(round_tick(pos5["sl"] - e))
+                        pos5 = None
+                else:
+                    pos5["peak"] = min(pos5["peak"], b["low"])
+                    g = e - pos5["peak"]
+                    if g >= TRAIL_START_PTS:
+                        pos5["sl"] = min(pos5["sl"], round_tick(pos5["peak"] + TRAIL_OFFSET_PTS))
+                    elif g >= BREAKEVEN_TRIGGER_PTS:
+                        pos5["sl"] = min(pos5["sl"], round_tick(e - BREAKEVEN_LOCK_PTS))
+                    if b["high"] >= pos5["sl"]:
+                        t5.append(round_tick(e - pos5["sl"]))
+                        pos5 = None
+                continue
+            if b["volume"] < b["avg_vol"] * plan["vol_mult"]:
+                continue
+            p, op, hi, lo, pc = b["close"], b["open"], b["high"], b["low"], prev["close"]
+            e20, e60, vwap, adx = b["ema20"], b["ema60"], b["vwap"], b["adx"]
+            sd = None
+            if adx >= 22 and e20 > e60 and pc <= prev["ema20"] and p > e20 and p > vwap and p > op:
+                sd = "LONG"
+            elif adx >= 22 and e20 < e60 and pc >= prev["ema20"] and p < e20 and p < vwap and p < op:
+                sd = "SHORT"
+            elif adx < 22 and p > vwap and p > op and (p - op) >= 6 and lo <= e20 <= hi:
+                sd = "LONG"
+            elif adx < 22 and p < vwap and p < op and (op - p) >= 6 and lo <= e20 <= hi:
+                sd = "SHORT"
+            if sd:
+                pos5 = {"dir": sd, "entry": p, "sl": p - 30.0 if sd == "LONG" else p + 30.0, "peak": p}
+        s5 = sum(t5)
+        w5 = sum(1 for x in t5 if x > 0)
+        lines.append(f"• 5분봉 단타 ({b5[0]['dt'].strftime('%m/%d %H:%M')}~현재, {len(b5)}봉): {len(t5)}전 {w5}승 | {s5:+.1f}pt")
+    else:
+        lines.append(f"• 5분봉 단타: 수신 부족 ({len(b5)}봉)")
+
+    # 2. 1시간봉 돌파 데이스윙 E번 테스트 (최근 300봉)
+    if len(b1h) >= 70:
+        e20 = e60 = None
+        k20, k60 = 2.0 / 21.0, 2.0 / 61.0
+        for b in b1h:
+            c = b["close"]
+            e20 = c if e20 is None else c * k20 + e20 * (1.0 - k20)
+            e60 = c if e60 is None else c * k60 + e60 * (1.0 - k60)
+            b["ema20"], b["ema60"] = e20, e60
+        day_hl, cur_d, hi, lo = {}, None, -1e9, 1e9
+        for b in b1h:
+            sd = (b["dt"] - timedelta(hours=8)).date()
+            if cur_d != sd:
+                if cur_d is not None:
+                    day_hl[cur_d] = (hi, lo)
+                cur_d, hi, lo = sd, b["high"], b["low"]
+            else:
+                hi, lo = max(hi, b["high"]), min(lo, b["low"])
+        if cur_d is not None:
+            day_hl[cur_d] = (hi, lo)
+        ds = sorted(day_hl.keys())
+        phl = {ds[i]: day_hl[ds[i - 1]] for i in range(1, len(ds))}
+        t1h, pos1h, td = [], None, set()
+        for i in range(60, len(b1h)):
+            b, prev = b1h[i], b1h[i - 1]
+            sd = (b["dt"] - timedelta(hours=8)).date()
+            if pos1h is not None:
+                dr, e = pos1h["dir"], pos1h["entry"]
+                if dr == "LONG":
+                    pos1h["peak"] = max(pos1h["peak"], b["high"])
+                    if pos1h["peak"] - e >= 80:
+                        pos1h["sl"] = max(pos1h["sl"], pos1h["peak"] - 40)
+                    elif pos1h["peak"] - e >= 36:
+                        pos1h["sl"] = max(pos1h["sl"], e + 5.0)
+                    if b["low"] <= pos1h["sl"]:
+                        t1h.append((pos1h["dt"], "LONG", round_tick(pos1h["sl"] - e)))
+                        pos1h = None
+                else:
+                    pos1h["peak"] = min(pos1h["peak"], b["low"])
+                    if e - pos1h["peak"] >= 80:
+                        pos1h["sl"] = min(pos1h["sl"], pos1h["peak"] + 40)
+                    elif e - pos1h["peak"] >= 36:
+                        pos1h["sl"] = min(pos1h["sl"], e - 5.0)
+                    if b["high"] >= pos1h["sl"]:
+                        t1h.append((pos1h["dt"], "SHORT", round_tick(e - pos1h["sl"])))
+                        pos1h = None
+                continue
+            if sd in td or sd not in phl:
+                continue
+            p_hi, p_lo = phl[sd]
+            c, pc = b["close"], prev["close"]
+            if pc <= p_hi and c > p_hi and b["ema20"] > b["ema60"]:
+                pos1h = {"dir": "LONG", "entry": c, "sl": c - 60.0, "peak": c, "dt": b["dt"]}
+                td.add(sd)
+            elif pc >= p_lo and c < p_lo and b["ema20"] < b["ema60"]:
+                pos1h = {"dir": "SHORT", "entry": c, "sl": c + 60.0, "peak": c, "dt": b["dt"]}
+                td.add(sd)
+        s1h = sum(x[2] for x in t1h)
+        w1h = sum(1 for x in t1h if x[2] > 0)
+        lines.append(f"• 1시간봉 데이스윙 ({b1h[0]['dt'].strftime('%m/%d')}~현재, {len(b1h)}봉): {len(t1h)}전 {w1h}승 | {s1h:+.1f}pt")
+        for dt_t, dr_t, p_t in t1h[-3:]:
+            lines.append(f"  └ {dt_t.strftime('%m/%d %H:%M')} {dr_t} {p_t:+.1f}pt")
+    else:
+        lines.append(f"• 1시간봉 데이스윙: 수신 부족 ({len(b1h)}봉)")
+    return "\n".join(lines)
 
 
 def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
