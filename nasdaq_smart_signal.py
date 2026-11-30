@@ -349,17 +349,19 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     g_email, g_pw = parts[1].strip(), parts[2].strip()
                     GOSUTOP_FEED.set_credentials(g_email, g_pw)
                     if GOSUTOP_FEED.login(force=True):
-                        p_now = GOSUTOP_FEED.fetch_latest_price()
+                        bars_chk = GOSUTOP_FEED.fetch_bars(interval="5m", limit=150)
+                        p_now = bars_chk[-1]["close"] if bars_chk else GOSUTOP_FEED.fetch_latest_price()
                         _CFG["GOSUTOP_EMAIL"] = g_email
                         _CFG["GOSUTOP_PASSWORD"] = g_pw
                         _save_config(_CFG)
-                        if state.get("active_signal") is None:
+                        if state.get("active_signal") is None and len(bars_chk) >= 70:
                             state["price_source"] = "gosutop"
                             state["basis_offset"] = 0.0
                             state["manual_offset"] = False
                             save_bot_state(state)
                         p_str = f"{p_now:,.2f}" if p_now else "확인 중"
-                        send_telegram(f"✅ [고수탑 실시간 NQ 연동 완료]\n• 계정: {g_email}\n• 실시간 현재가: {p_str} (오프셋 0.00pt 직결)")
+                        bar_msg = f"5분봉 {len(bars_chk)}개 정상" if len(bars_chk) >= 70 else f"⚠️ 5분봉 {len(bars_chk)}개 (70개 미만이라 OANDA 백업 사용)"
+                        send_telegram(f"✅ [고수탑 실시간 NQ 연동 완료]\n• 계정: {g_email}\n• 실시간 현재가: {p_str} (오프셋 0.00pt 직결)\n• 차트 검증: {bar_msg}")
                     else:
                         GOSUTOP_FEED.set_credentials(GOSUTOP_EMAIL, GOSUTOP_PASSWORD)
                         send_telegram("❌ 고수탑 로그인에 실패했습니다. 이메일과 비밀번호를 다시 확인해 주세요!")
