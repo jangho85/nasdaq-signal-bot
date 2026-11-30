@@ -766,6 +766,8 @@ def run_gosutop_backtest(state: dict) -> str:
                         sd = "LONG"
                     elif sw_h and p < op and (op - p) >= 6 and any(hi >= lv - 10 and p < lv for lv in sw_h):
                         sd = "SHORT"
+                if sd is None:
+                    sd = get_ichimoku_signal(b5, i)
             if sd:
                 pos5 = {"dir": sd, "entry": p, "sl": p - 30.0 if sd == "LONG" else p + 30.0, "peak": p, "dt": b["dt"]}
         s5 = sum(x[2] for x in t5)
@@ -1298,6 +1300,26 @@ def refresh_macro_calendar(et_now: datetime) -> None:
         _DYNAMIC_MACRO_EVENTS.update(merged)
 
 
+def get_ichimoku_signal(bars_list: list[dict], idx: int | None = None) -> str | None:
+    i = len(bars_list) - 1 if idx is None else idx
+    if i < 51:
+        return None
+    tk = (max(b["high"] for b in bars_list[i - 8 : i + 1]) + min(b["low"] for b in bars_list[i - 8 : i + 1])) / 2.0
+    kj = (max(b["high"] for b in bars_list[i - 25 : i + 1]) + min(b["low"] for b in bars_list[i - 25 : i + 1])) / 2.0
+    tk_p = (max(b["high"] for b in bars_list[i - 34 : i - 25]) + min(b["low"] for b in bars_list[i - 34 : i - 25])) / 2.0
+    kj_p = (max(b["high"] for b in bars_list[i - 51 : i - 25]) + min(b["low"] for b in bars_list[i - 51 : i - 25])) / 2.0
+    sa = (tk_p + kj_p) / 2.0
+    sb = (max(b["high"] for b in bars_list[i - 51 : i - 25]) + min(b["low"] for b in bars_list[i - 51 : i - 25])) / 2.0
+    c_top, c_bot = max(sa, sb), min(sa, sb)
+    b = bars_list[i]
+    p, op, hi, lo = b["close"], b["open"], b["high"], b["low"]
+    if p > c_top and tk > kj and (lo <= c_top + 8 or lo <= kj + 5) and p > op and (p - op) >= 6:
+        return "LONG"
+    if p < c_bot and tk < kj and (hi >= c_bot - 8 or hi >= kj - 5) and p < op and (op - p) >= 6:
+        return "SHORT"
+    return None
+
+
 def get_macro_status(now_kst: datetime) -> tuple[bool, str, bool]:
     et = to_et(now_kst)
     refresh_macro_calendar(et)
@@ -1406,6 +1428,14 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
             elif allow_short and sw_h and price < open_p and (open_p - price) >= 6 and any(high_p >= lv - 10 and price < lv for lv in sw_h):
                 regime = regime or f"프리장·당일 저항 반락 (ADX {adx:.1f})"
                 direction, strategy = "SHORT", "프리장·당일 직전 고점 저항 반락 + 거래량 확인"
+        if direction is None:
+            ichi_dir = get_ichimoku_signal(bars)
+            if ichi_dir == "LONG" and allow_long:
+                regime = regime or f"일목 구름대 지지 반등 (ADX {adx:.1f})"
+                direction, strategy = "LONG", "일목균형표 구름대·기준선 지지 반등 + 거래량 확인"
+            elif ichi_dir == "SHORT" and allow_short:
+                regime = regime or f"일목 구름대 저항 반락 (ADX {adx:.1f})"
+                direction, strategy = "SHORT", "일목균형표 구름대·기준선 저항 반락 + 거래량 확인"
 
     if direction is None:
         return None
