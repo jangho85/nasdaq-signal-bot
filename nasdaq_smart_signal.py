@@ -12,6 +12,10 @@
 import base64
 import csv
 import json
+try:
+    import nasdaq_swing_long
+except Exception:
+    nasdaq_swing_long = None
 import os
 import random
 import re
@@ -812,6 +816,14 @@ def main() -> None:
 
     while True:
         now = datetime.now(KST)
+        today_s = now.strftime('%Y-%m-%d')
+        if nasdaq_swing_long is not None and now.hour == 7 and 5 <= now.minute <= 15 and state.get('last_swing_check_date') != today_s:
+            try:
+                nasdaq_swing_long.check_and_notify()
+                state['last_swing_check_date'] = today_s
+                save_bot_state(state)
+            except Exception as exc:
+                print(f'[스윙/장기 체크 오류] {exc}')
         poll_telegram_commands(state, cached_bias)
         flush_tg_queue(state)
         check_and_auto_update(force=False, active_signal=state.get('active_signal'))
