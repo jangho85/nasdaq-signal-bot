@@ -5,7 +5,7 @@
 - 전략(50세션 검증): 승률 75.0%, 누적 +718.2pt, Profit Factor 3.61, MDD -121.0pt
   · 마감된 5분봉만 평가(미완성 봉 가짜신호 차단) + 동일 봉 중복 알림 방지 + 재시작 상태 복구
   · 골든타임(23:35~02:30 KST) + 지표발표 돌파(22:45~23:30) + 거래량 1.1배 필터
-  · 손절 -25pt / +20pt 본절 이동 / +40pt 이후 -20pt 추적(5pt 단위 알림) / 손절 시 즉시 스위칭
+  · 손절 -30pt / +20pt 본절 이동 / +40pt 이후 -20pt 추적(5pt 단위 알림) / 손절 시 즉시 스위칭
   · 텔레그램 증거금 입력('증거금 40', '500만원') 연동 + 3연패 시 계약 수 절반 자동 방어
 """
 
@@ -182,7 +182,8 @@ def send_reliable(message: str, state: dict) -> bool:
     ok = send_telegram(message)
     if not ok:
         q = list(state.get("pending_tg_queue", []))
-        q.append(message)
+        ts = datetime.now(KST).strftime("%H:%M:%S")
+        q.append(f"[{ts} 지연] {message}")
         state["pending_tg_queue"] = q[-10:]
         save_bot_state(state)
     return ok
@@ -204,8 +205,10 @@ def flush_tg_queue(state: dict) -> None:
 
 def save_bot_state(state: dict) -> None:
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_FILE)
     except Exception as exc:
         print(f"[상태 파일 저장 오류] {exc}")
 
@@ -244,6 +247,8 @@ def _parse_margin_krw(text: str) -> int | None:
         return int(num * 100000000)
     if unit in ("만원", "만"):
         return int(num * 10000)
+    if unit == "원":
+        return int(num)
     if num < 100000:
         return int(num * 10000)
     return int(num)
@@ -494,11 +499,7 @@ def fetch_latest_price() -> float | None:
     bars_tv = fetch_tv_bars(timeframe="1", count=2)
     if bars_tv:
         return bars_tv[-1]["close"]
-    try:
-        yb = fetch_yahoo_bars("1m", 1)
-        return yb[-1]["close"] if yb else None
-    except Exception:
-        return None
+    return None
 
 
 def _fetch_daily_pct(symbol: str) -> float | None:
@@ -799,6 +800,8 @@ def main() -> None:
     cached_bias = get_global_bias()
     last_bias_refresh = datetime.now(KST)
     last_heartbeat_ts = time.time()
+    tv_fail_count = 0
+    tv_alerted = False
     plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
 
     print(
@@ -821,7 +824,7 @@ def main() -> None:
 
         if (now - last_bias_refresh).total_seconds() >= 1800:
             cached_bias = get_global_bias()
-            if not state.get("manual_offset", False):
+            if not state.get("manual_offset", False) and state.get("active_signal") is None:
                 state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)))
                 save_bot_state(state)
             last_bias_refresh = now
@@ -845,7 +848,16 @@ def main() -> None:
                     continue
 
                 cur_p = fetch_latest_price()
+                if cur_p is None:
+                    tv_fail_count += 1
+                    if tv_fail_count >= 6 and not tv_alerted:
+                        send_telegram("⚠️ [시세 끊김 경고] TradingView 시세가 3분 이상 수신되지 않습니다. HTS를 직접 확인해 주세요!")
+                        tv_alerted = True
                 if cur_p is not None:
+                    if tv_alerted:
+                        send_telegram("✅ [시세 복구] TradingView 실시간 시세가 다시 연결되었습니다.")
+                        tv_alerted = False
+                    tv_fail_count = 0
                     dr = active_signal["dir"]
                     entry = float(active_signal["entry"])
                     old_sl = float(active_signal["sl"])
