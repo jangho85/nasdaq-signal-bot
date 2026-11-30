@@ -750,6 +750,18 @@ def run_gosutop_backtest(state: dict) -> str:
                 sd = "LONG"
             elif adx < 22 and p < vwap and p < op and (op - p) >= 6 and lo <= e20 <= hi:
                 sd = "SHORT"
+            if sd is None:
+                pv, sw_h, sw_l = get_pivot_and_swing_levels(b5, i)
+                if pv:
+                    if p > op and (p - op) >= 6 and any(lo <= lv <= p for lv in [pv["s2"], pv["s1"], pv["pp"], pv["pdl"]]):
+                        sd = "LONG"
+                    elif p < op and (op - p) >= 6 and any(p <= lv <= hi for lv in [pv["r2"], pv["r1"], pv["pp"], pv["pdh"]]):
+                        sd = "SHORT"
+                if sd is None:
+                    if sw_l and p > op and (p - op) >= 6 and any(lo <= lv + 10 and p > lv for lv in sw_l):
+                        sd = "LONG"
+                    elif sw_h and p < op and (op - p) >= 6 and any(hi >= lv - 10 and p < lv for lv in sw_h):
+                        sd = "SHORT"
             if sd:
                 pos5 = {"dir": sd, "entry": p, "sl": p - 30.0 if sd == "LONG" else p + 30.0, "peak": p, "dt": b["dt"]}
         s5 = sum(x[2] for x in t5)
@@ -1130,8 +1142,57 @@ def compute_indicators(bars: list[dict]) -> None:
             adx = dx if adx is None else (adx * 13 + dx) / 14.0
             adx_val = adx
 
-        avg_vol = sum(bars[j]["volume"] for j in range(max(0, i - 12), i)) / max(1, min(12, i))
+        vols = sorted(bars[j]["volume"] for j in range(max(0, i - 20), i))
+        if len(vols) > 5:
+            trimmed = vols[:-3]
+            avg_vol = sum(trimmed) / len(trimmed)
+        else:
+            avg_vol = sum(vols) / max(1, len(vols))
         b["ema20"], b["ema60"], b["vwap"], b["adx"], b["avg_vol"] = ema20, ema60, vwap, adx_val, avg_vol
+
+
+def get_pivot_and_swing_levels(bars: list[dict], upto_idx: int | None = None) -> tuple[dict | None, list[float], list[float]]:
+    end_idx = len(bars) if upto_idx is None else upto_idx
+    if end_idx < 10:
+        return None, [], []
+    sub = bars[:end_idx]
+    cur_et_d = to_et(sub[-1]["dt"]).date()
+    daily_hlc: dict = {}
+    for b in sub:
+        d = to_et(b["dt"]).date()
+        if d not in daily_hlc:
+            daily_hlc[d] = {"high": b["high"], "low": b["low"], "close": b["close"]}
+        else:
+            daily_hlc[d]["high"] = max(daily_hlc[d]["high"], b["high"])
+            daily_hlc[d]["low"] = min(daily_hlc[d]["low"], b["low"])
+            daily_hlc[d]["close"] = b["close"]
+    pv = None
+    prev_dates = sorted(d for d in daily_hlc if d < cur_et_d)
+    if prev_dates:
+        pd = daily_hlc[prev_dates[-1]]
+        h, l, c = pd["high"], pd["low"], pd["close"]
+        pp = (h + l + c) / 3.0
+        pv = {"pdh": h, "pdl": l, "pp": pp, "r1": 2 * pp - l, "s1": 2 * pp - h, "r2": pp + (h - l), "s2": pp - (h - l)}
+
+    sw_h: list[float] = []
+    sw_l: list[float] = []
+    start_m = max(2, end_idx - 72)
+    for m in range(start_m, end_idx - 2):
+        if (
+            sub[m]["high"] > sub[m - 1]["high"]
+            and sub[m]["high"] > sub[m - 2]["high"]
+            and sub[m]["high"] > sub[m + 1]["high"]
+            and sub[m]["high"] > sub[m + 2]["high"]
+        ):
+            sw_h.append(sub[m]["high"])
+        if (
+            sub[m]["low"] < sub[m - 1]["low"]
+            and sub[m]["low"] < sub[m - 2]["low"]
+            and sub[m]["low"] < sub[m + 1]["low"]
+            and sub[m]["low"] < sub[m + 2]["low"]
+        ):
+            sw_l.append(sub[m]["low"])
+    return pv, sw_h[-5:], sw_l[-5:]
 
 
 def get_range_levels(bars: list[dict], et_hour: int, et_min: int) -> tuple[float | None, float | None]:
@@ -1219,6 +1280,23 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
             direction, strategy = "SHORT", "하락장 반등 실패 (VWAP/EMA20 리젝션)"
         elif orb_low is not None and price < orb_low and prev_close >= orb_low and price < vwap:
             direction, strategy = "SHORT", "하락장 15분 ORB 저점 이탈"
+
+    if direction is None:
+        pv, sw_h, sw_l = get_pivot_and_swing_levels(bars)
+        if pv:
+            if allow_long and price > open_p and (price - open_p) >= 6 and any(low_p <= lv <= price for lv in [pv["s2"], pv["s1"], pv["pp"], pv["pdl"]]):
+                regime = regime or f"피벗 지지 반등 (ADX {adx:.1f})"
+                direction, strategy = "LONG", "전일 고·저/피벗 지지선 반등 + 거래량 확인"
+            elif allow_short and price < open_p and (open_p - price) >= 6 and any(price <= lv <= high_p for lv in [pv["r2"], pv["r1"], pv["pp"], pv["pdh"]]):
+                regime = regime or f"피벗 저항 반락 (ADX {adx:.1f})"
+                direction, strategy = "SHORT", "전일 고·저/피벗 저항선 반락 + 거래량 확인"
+        if direction is None:
+            if allow_long and sw_l and price > open_p and (price - open_p) >= 6 and any(low_p <= lv + 10 and price > lv for lv in sw_l):
+                regime = regime or f"프리장·당일 지지 반등 (ADX {adx:.1f})"
+                direction, strategy = "LONG", "프리장·당일 직전 저점 지지 반등 + 거래량 확인"
+            elif allow_short and sw_h and price < open_p and (open_p - price) >= 6 and any(high_p >= lv - 10 and price < lv for lv in sw_h):
+                regime = regime or f"프리장·당일 저항 반락 (ADX {adx:.1f})"
+                direction, strategy = "SHORT", "프리장·당일 직전 고점 저항 반락 + 거래량 확인"
 
     if direction is None:
         return None
