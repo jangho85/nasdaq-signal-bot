@@ -849,6 +849,150 @@ def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
     return fetch_yahoo_bars("5m", 5), "Yahoo(백업)"
 
 
+def fetch_1h_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
+    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
+        bars_g = GOSUTOP_FEED.fetch_bars(interval="1h", limit=150)
+        if bars_g and len(bars_g) >= 70:
+            return bars_g, "고수탑 실시간 (NQ)"
+    bars_tv = fetch_tv_bars(timeframe="60", count=150)
+    if bars_tv and len(bars_tv) >= 70:
+        return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
+    return fetch_yahoo_bars("60m", 14), "Yahoo(백업)"
+
+
+def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
+    sig1h = state.get("active_1h_signal")
+    if sig1h is not None:
+        cur_p = fetch_latest_price(prefer_source=sig1h.get("source"))
+        if cur_p is None:
+            return
+        dr = sig1h["dir"]
+        entry = float(sig1h["entry"])
+        old_sl = float(sig1h["sl"])
+        last_notified_sl = float(sig1h.get("last_notified_sl", old_sl))
+        old_peak = float(sig1h["peak"])
+        if dr == "LONG":
+            sig1h["peak"] = max(old_peak, cur_p)
+            gain = sig1h["peak"] - entry
+            if gain >= 80.0:
+                new_sl = max(old_sl, round_tick(sig1h["peak"] - 40.0))
+                if new_sl > old_sl:
+                    sig1h["sl"] = new_sl
+                    if new_sl - last_notified_sl >= 10.0:
+                        sig1h["last_notified_sl"] = new_sl
+                        send_reliable(f"📈 [1시간봉 추적 익절] 롱 손절선 {to_hts(new_sl, state)}로 상향 (고점 {to_hts(sig1h['peak'], state)})", state)
+            elif gain >= 36.0:
+                be_sl = round_tick(entry + 5.0)
+                if be_sl > old_sl:
+                    sig1h["sl"] = be_sl
+                    if not sig1h.get("be_notified", False):
+                        sig1h["be_notified"] = True
+                        send_reliable(f"🛡️ [1시간봉 본절 이동] +36pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+            hit = cur_p <= float(sig1h["sl"])
+        else:
+            sig1h["peak"] = min(old_peak, cur_p)
+            gain = entry - sig1h["peak"]
+            if gain >= 80.0:
+                new_sl = min(old_sl, round_tick(sig1h["peak"] + 40.0))
+                if new_sl < old_sl:
+                    sig1h["sl"] = new_sl
+                    if last_notified_sl - new_sl >= 10.0:
+                        sig1h["last_notified_sl"] = new_sl
+                        send_reliable(f"📉 [1시간봉 추적 익절] 숏 손절선 {to_hts(new_sl, state)}로 하향 (저점 {to_hts(sig1h['peak'], state)})", state)
+            elif gain >= 36.0:
+                be_sl = round_tick(entry - 5.0)
+                if be_sl < old_sl:
+                    sig1h["sl"] = be_sl
+                    if not sig1h.get("be_notified", False):
+                        sig1h["be_notified"] = True
+                        send_reliable(f"🛡️ [1시간봉 본절 이동] +36pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+            hit = cur_p >= float(sig1h["sl"])
+
+        if hit:
+            pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
+            side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+            ok = send_reliable(f"🔔 [1시간봉 데이스윙 청산] {side_kr}\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
+            log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=ok)
+            state["active_1h_signal"] = None
+        else:
+            state["active_1h_signal"] = sig1h
+        save_bot_state(state)
+        return
+
+    s_date = (now_kst - timedelta(hours=8)).date().isoformat()
+    if state.get("last_1h_trade_date") == s_date:
+        return
+    bars, feed_src = fetch_1h_bars()
+    bars = [b for b in bars if b["dt"] + timedelta(hours=1) <= now_kst]
+    if len(bars) < 70 or (now_kst - bars[-1]["dt"]).total_seconds() > 4200:
+        return
+    e20 = e60 = None
+    k20, k60 = 2.0 / 21.0, 2.0 / 61.0
+    for b in bars:
+        c = b["close"]
+        e20 = c if e20 is None else c * k20 + e20 * (1.0 - k20)
+        e60 = c if e60 is None else c * k60 + e60 * (1.0 - k60)
+        b["ema20"], b["ema60"] = e20, e60
+    day_hl, cur_d, hi, lo = {}, None, -1e9, 1e9
+    for b in bars:
+        sd = (b["dt"] - timedelta(hours=8)).date()
+        if cur_d != sd:
+            if cur_d is not None:
+                day_hl[cur_d] = (hi, lo)
+            cur_d, hi, lo = sd, b["high"], b["low"]
+        else:
+            hi, lo = max(hi, b["high"]), min(lo, b["low"])
+    if cur_d is not None:
+        day_hl[cur_d] = (hi, lo)
+    ds = sorted(day_hl.keys())
+    if len(ds) < 2:
+        return
+    prev_hi, prev_lo = day_hl[ds[-2]]
+    last, prev = bars[-1], bars[-2]
+    if last["dt"].isoformat() == state.get("last_1h_bar"):
+        return
+    c, pc = last["close"], prev["close"]
+    sig_dir = None
+    if pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
+        sig_dir = "LONG"
+    elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
+        sig_dir = "SHORT"
+    if not sig_dir:
+        return
+
+    src_tag = "gosutop" if feed_src.startswith("고수탑") else "oanda"
+    if state.get("active_signal") is None:
+        state["price_source"] = src_tag
+        if src_tag == "gosutop":
+            state["basis_offset"] = 0.0
+    entry = round_tick(c)
+    sl = round_tick(entry - 60.0) if sig_dir == "LONG" else round_tick(entry + 60.0)
+    be_t = round_tick(entry + 36.0) if sig_dir == "LONG" else round_tick(entry - 36.0)
+    tr_t = round_tick(entry + 80.0) if sig_dir == "LONG" else round_tick(entry - 80.0)
+    badge = "🟢 롱 진입 (매수)" if sig_dir == "LONG" else "🔴 숏 진입 (매도)"
+    risk_1h = int(round(60.0 * 2.0 * USD_KRW))
+    msg = (
+        f"⏱️ [1시간봉 데이스윙 신호] {badge}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"• 권장 수량: MNQ 1계약 고정 (손절 약 {risk_1h:,}원)\n"
+        f"• 진입가 (HTS 기준): {to_hts(entry, state)}\n"
+        f"• 손절가 (-60pt): {to_hts(sl, state)}\n"
+        f"• 1차 본절 (+36pt): {to_hts(be_t, state)} 도달 시 +5pt 이동\n"
+        f"• 2차 추적 (+80pt): {to_hts(tr_t, state)} 이후 고/저점 -40pt\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"근거: 전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
+    )
+    ok = send_reliable(msg, state)
+    log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok)
+    state["last_1h_trade_date"] = s_date
+    state["last_1h_bar"] = last["dt"].isoformat()
+    state["active_1h_signal"] = {
+        "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
+        "peak": entry, "be_notified": False, "source": src_tag,
+    }
+    save_bot_state(state)
+
+
 def fetch_latest_price(prefer_source: str | None = None) -> float | None:
     if prefer_source != "oanda" and GOSUTOP_FEED.configured():
         p_g = GOSUTOP_FEED.fetch_latest_price()
@@ -1222,6 +1366,11 @@ def main() -> None:
                     state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
                 save_bot_state(state)
             last_bias_refresh = now
+
+        try:
+            process_1h_dayswing(now, state)
+        except Exception as exc:
+            print(f"[1시간봉 데이스윙 오류] {exc}")
 
         active_signal = state.get("active_signal")
         trades_today = int(state.get("trades_today", 0))
