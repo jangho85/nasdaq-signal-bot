@@ -826,6 +826,15 @@ def run_gosutop_backtest(state: dict) -> str:
             lines.append(f"  └ {dt_t.strftime('%m/%d %H:%M')} {dr_t} {p_t:+.1f}pt ({int(round(p_t * pt_krw)):+,}원)")
     else:
         lines.append(f"⏱️ 1시간봉 데이스윙: 수신 부족 ({len(b1h)}봉)")
+        s1h, krw1h, t1h = 0.0, 0, []
+    if len(b5) < 70:
+        s5, krw5, t5 = 0.0, 0, []
+    tot_pts = s5 + s1h
+    tot_trades = len(t5) + len(t1h)
+    fee_per_trade = (2.5 if plan["product"] == "MNQ" else 5.0) * USD_KRW * plan["qty"]
+    tot_net_krw = int(round((krw5 + krw1h) - tot_trades * fee_per_trade))
+    lines.append("━━━━━━━━━━━━━━")
+    lines.append(f"💰 총 실현 수익 ({tot_trades}전): {tot_pts:+.1f}pt | 순수익 약 {tot_net_krw:+,}원 (수수료 차감)")
     return "\n".join(lines)
 
 
