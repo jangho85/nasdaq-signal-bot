@@ -11,6 +11,7 @@
 
 import base64
 import csv
+import http.cookiejar
 import json
 try:
     import nasdaq_swing_long
@@ -76,10 +77,18 @@ def _load_config():
             pass
     return {}
 
+def _save_config(cfg: dict) -> None:
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
 _CFG = _load_config()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", _CFG.get("TELEGRAM_BOT_TOKEN", ""))
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", _CFG.get("TELEGRAM_CHAT_ID", ""))
 DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW", _CFG.get("DEFAULT_MARGIN_KRW", 400000)))
+GOSUTOP_EMAIL = os.getenv("GOSUTOP_EMAIL", _CFG.get("GOSUTOP_EMAIL", ""))
+GOSUTOP_PASSWORD = os.getenv("GOSUTOP_PASSWORD", _CFG.get("GOSUTOP_PASSWORD", ""))
 # ==============================================================================
 
 KST = timezone(timedelta(hours=9))
@@ -305,8 +314,10 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 send_telegram(
                     "📘 [나스닥100 봇 명령어 안내]\n"
                     "━━━━━━━━━━━━━━\n"
-                    "• /상태 : 현재 증거금·계약수·글로벌 흐름·오늘 거래 횟수 확인\n"                    "• /업데이트 : 최신 코드 확인 및 자동 백업·적용\n"
+                    "• /상태 : 현재 증거금·계약수·시세 출처·글로벌 흐름 확인\n"
+                    "• /업데이트 : 최신 코드 확인 및 자동 백업·적용\n"
                     "• /백업 : 저장된 백업 파일 목록 보기\n"
+                    "• /고수탑 이메일 비밀번호 : 고수탑 실시간 NQ 시세 연동 (해제: /고수탑 해제)\n"
                     "• 증거금 300 (또는 500만원) : 내 증거금에 맞춰 MNQ/NQ 및 계약 수 자동 계산\n"
                     "• 오프셋 43.5 : 봇 가격과 HTS 선물 가격 차이 수동 보정\n"
                     "• /도움 : 이 명령어 설명서 다시 보기\n"
@@ -323,15 +334,48 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 else:
                     lst = "\n".join(f"• {fn}" for fn in files[:10])
                     send_telegram(f"💾 백업 파일 목록 (최근 10개)\n{lst}\n\n되돌리려면 태블릿에서 bash rollback.sh 를 실행하세요.")
+            elif text.startswith(("/고수탑", "고수탑")):
+                parts = text.split()
+                if len(parts) >= 2 and parts[1] in ("해제", "끄기", "off", "OFF"):
+                    _CFG["GOSUTOP_EMAIL"] = ""
+                    _CFG["GOSUTOP_PASSWORD"] = ""
+                    _save_config(_CFG)
+                    GOSUTOP_FEED.set_credentials("", "")
+                    state["price_source"] = "oanda"
+                    state["basis_offset"] = fetch_nq_basis_offset(43.5)
+                    save_bot_state(state)
+                    send_telegram(f"🔌 고수탑 연동을 해제하고 TradingView+오프셋({float(state['basis_offset']):+.2f}pt) 모드로 전환했습니다.")
+                elif len(parts) >= 3:
+                    g_email, g_pw = parts[1].strip(), parts[2].strip()
+                    GOSUTOP_FEED.set_credentials(g_email, g_pw)
+                    if GOSUTOP_FEED.login(force=True):
+                        p_now = GOSUTOP_FEED.fetch_latest_price()
+                        _CFG["GOSUTOP_EMAIL"] = g_email
+                        _CFG["GOSUTOP_PASSWORD"] = g_pw
+                        _save_config(_CFG)
+                        if state.get("active_signal") is None:
+                            state["price_source"] = "gosutop"
+                            state["basis_offset"] = 0.0
+                            state["manual_offset"] = False
+                            save_bot_state(state)
+                        p_str = f"{p_now:,.2f}" if p_now else "확인 중"
+                        send_telegram(f"✅ [고수탑 실시간 NQ 연동 완료]\n• 계정: {g_email}\n• 실시간 현재가: {p_str} (오프셋 0.00pt 직결)")
+                    else:
+                        GOSUTOP_FEED.set_credentials(GOSUTOP_EMAIL, GOSUTOP_PASSWORD)
+                        send_telegram("❌ 고수탑 로그인에 실패했습니다. 이메일과 비밀번호를 다시 확인해 주세요!")
+                else:
+                    send_telegram("❓ 사용법: `/고수탑 이메일 비밀번호` 또는 `/고수탑 해제`")
             elif text in ("/상태", "상태", "/status"):
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
+                src_label = "고수탑 실시간 (NQ 직결)" if state.get("price_source") == "gosutop" else f"TradingView ({TV_SYMBOL})"
                 send_telegram(
                     f"📊 [현재 봇 상태]\n"
+                    f"• 시세 출처: {src_label}\n"
                     f"• 설정 증거금: {state['margin_krw']:,}원\n"
                     f"• 적용 기법 모드: {plan['mode_name']}\n"
                     f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약\n"
                     f"• 1회 손절(-30pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)\n"
-                    f"• 선물 가격 보정: {float(state.get('basis_offset', 43.5)):+.2f}pt (HTS 기준)\n"
+                    f"• 선물 가격 보정: {float(state.get('basis_offset', 0.0)):+.2f}pt (HTS 기준)\n"
                     f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}\n"
                     f"• 금일 거래: {state.get('trades_today', 0)}/{MAX_TRADES_PER_DAY} | 흐름: {cached_bias[0]}"
                 )
@@ -518,14 +562,149 @@ def fetch_yahoo_bars(interval: str = "5m", days: int = 5) -> list[dict]:
     return bars
 
 
-def fetch_5m_bars() -> tuple[list[dict], str]:
+class GosutopClient:
+    def __init__(self, email: str = "", password: str = "") -> None:
+        self.email = email.strip()
+        self.password = password.strip()
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.logged_in = False
+        self.last_login_ts = 0.0
+
+    def set_credentials(self, email: str, password: str) -> None:
+        self.email = email.strip()
+        self.password = password.strip()
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.logged_in = False
+        self.last_login_ts = 0.0
+
+    def configured(self) -> bool:
+        return bool(self.email and self.password)
+
+    def login(self, force: bool = False) -> bool:
+        if not self.configured():
+            return False
+        if not force and self.logged_in and (time.time() - self.last_login_ts < 1800):
+            return True
+        try:
+            body = json.dumps({"email": self.email, "password": self.password}).encode("utf-8")
+            req = urllib.request.Request(
+                "https://gosutop.com/api/auth/login",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0",
+                    "Origin": "https://gosutop.com",
+                    "Referer": "https://gosutop.com/login",
+                },
+                method="POST",
+            )
+            with self.opener.open(req, timeout=10) as resp:
+                if resp.status in (200, 201):
+                    self.logged_in = True
+                    self.last_login_ts = time.time()
+                    return True
+        except Exception:
+            self.logged_in = False
+        return False
+
+    def _parse_bars(self, payload) -> list[dict]:
+        rows = payload
+        if isinstance(payload, dict):
+            for k in ("data", "candles", "ohlcv", "bars", "items", "result"):
+                if isinstance(payload.get(k), list):
+                    rows = payload[k]
+                    break
+        if not isinstance(rows, list):
+            return []
+        bars = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            t_raw = r.get("time") or r.get("timestamp") or r.get("t") or r.get("dt") or r.get("date")
+            o = r.get("open") if "open" in r else r.get("o")
+            h = r.get("high") if "high" in r else r.get("h")
+            l = r.get("low") if "low" in r else r.get("l")
+            c = r.get("close") if "close" in r else r.get("c")
+            v = r.get("volume") if "volume" in r else r.get("v", 1.0)
+            if t_raw is None or None in (o, h, l, c):
+                continue
+            try:
+                if isinstance(t_raw, (int, float)):
+                    ts = float(t_raw) / 1000.0 if t_raw > 1e12 else float(t_raw)
+                    dt = datetime.fromtimestamp(ts, tz=KST)
+                else:
+                    s = str(t_raw).replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(s)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=KST)
+                    else:
+                        dt = dt.astimezone(KST)
+                bars.append(
+                    {
+                        "dt": dt,
+                        "open": float(o),
+                        "high": float(h),
+                        "low": float(l),
+                        "close": float(c),
+                        "volume": float(v) if (v is not None and float(v) > 0) else 1.0,
+                    }
+                )
+            except Exception:
+                continue
+        bars.sort(key=lambda x: x["dt"])
+        return bars
+
+    def fetch_bars(self, interval: str = "5m", limit: int = 150) -> list[dict]:
+        if not self.configured():
+            return []
+        if not self.logged_in and not self.login():
+            return []
+        url = f"https://gosutop.com/api/market/ohlcv?marketType=futures&symbol=NQ&interval={interval}&limit={limit}"
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gosutop.com/chart/nq"})
+                with self.opener.open(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                return self._parse_bars(data)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    if self.login(force=True):
+                        continue
+                break
+            except Exception:
+                break
+        return []
+
+    def fetch_latest_price(self) -> float | None:
+        bars = self.fetch_bars(interval="1m", limit=2)
+        if not bars:
+            bars = self.fetch_bars(interval="5m", limit=2)
+        if bars:
+            return bars[-1]["close"]
+        return None
+
+
+GOSUTOP_FEED = GosutopClient(GOSUTOP_EMAIL, GOSUTOP_PASSWORD)
+
+
+def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
+    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
+        bars_g = GOSUTOP_FEED.fetch_bars(interval="5m", limit=150)
+        if bars_g and len(bars_g) >= 70:
+            return bars_g, "고수탑 실시간 (NQ)"
     bars_tv = fetch_tv_bars(timeframe="5", count=150)
     if bars_tv and len(bars_tv) >= 70:
         return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
     return fetch_yahoo_bars("5m", 5), "Yahoo(백업)"
 
 
-def fetch_latest_price() -> float | None:
+def fetch_latest_price(prefer_source: str | None = None) -> float | None:
+    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
+        p_g = GOSUTOP_FEED.fetch_latest_price()
+        if p_g is not None:
+            return p_g
     bars_tv = fetch_tv_bars(timeframe="1", count=2)
     if bars_tv:
         return bars_tv[-1]["close"]
@@ -749,8 +928,10 @@ def in_trading_window(now_kst: datetime) -> bool:
     return in_golden or in_post_news
 
 
-def fetch_nq_basis_offset(fallback: float = 43.5) -> float:
-    """실제 CME 선물(NQ=F)과 TV 현물(OANDA:NAS100USD) 가격 차이 자동 계산"""
+def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = None) -> float:
+    """고수탑 실시간 NQ 사용 시 0.0, OANDA 사용 시 같은 시각 봉 매칭으로 CME 선물 차이 계산"""
+    if price_source == "gosutop":
+        return 0.0
     try:
         req = urllib.request.Request(
             "https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?range=1d&interval=5m",
@@ -758,13 +939,27 @@ def fetch_nq_basis_offset(fallback: float = 43.5) -> float:
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        nq_price = data["chart"]["result"][0]["meta"].get("regularMarketPrice")
-        tv_price = fetch_latest_price()
-        if nq_price is None or tv_price is None:
-            return fallback
-        diff = round_tick(float(nq_price) - float(tv_price))
-        if -100.0 <= diff <= 200.0:
-            return diff
+        res = data["chart"]["result"][0]
+        ts_list = res.get("timestamp") or []
+        closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
+        nq_ts, nq_price = None, None
+        for t, c in zip(reversed(ts_list), reversed(closes)):
+            if c is not None:
+                nq_ts, nq_price = t, float(c)
+                break
+        bars_tv = fetch_tv_bars(timeframe="5", count=30)
+        if nq_price is not None and bars_tv:
+            matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - nq_ts))
+            if abs(matched["dt"].timestamp() - nq_ts) <= 600:
+                diff = round_tick(nq_price - matched["close"])
+                if -100.0 <= diff <= 200.0:
+                    return diff
+        nq_meta = res["meta"].get("regularMarketPrice")
+        tv_price = bars_tv[-1]["close"] if bars_tv else fetch_latest_price(prefer_source="oanda")
+        if nq_meta is not None and tv_price is not None:
+            diff = round_tick(float(nq_meta) - float(tv_price))
+            if -100.0 <= diff <= 200.0:
+                return diff
     except Exception:
         pass
     return fallback
@@ -824,8 +1019,14 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
 def main() -> None:
     print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
     state = load_bot_state()
-    if not state.get("manual_offset", False):
-        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)))
+    if state.get("active_signal") is None:
+        _, init_feed = fetch_5m_bars()
+        init_src = "gosutop" if init_feed.startswith("고수탑") else "oanda"
+        state["price_source"] = init_src
+        if init_src == "gosutop":
+            state["basis_offset"] = 0.0
+        elif not state.get("manual_offset", False):
+            state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
         save_bot_state(state)
     cached_bias = get_global_bias()
     last_bias_refresh = datetime.now(KST)
@@ -862,8 +1063,14 @@ def main() -> None:
 
         if (now - last_bias_refresh).total_seconds() >= 1800:
             cached_bias = get_global_bias()
-            if not state.get("manual_offset", False) and state.get("active_signal") is None:
-                state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)))
+            if state.get("active_signal") is None:
+                _, cur_feed = fetch_5m_bars()
+                cur_src = "gosutop" if cur_feed.startswith("고수탑") else "oanda"
+                state["price_source"] = cur_src
+                if cur_src == "gosutop":
+                    state["basis_offset"] = 0.0
+                elif not state.get("manual_offset", False):
+                    state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
                 save_bot_state(state)
             last_bias_refresh = now
 
@@ -876,7 +1083,7 @@ def main() -> None:
                 if et_now.hour >= 16:
                     dr = active_signal["dir"]
                     entry = float(active_signal["entry"])
-                    cur_p = fetch_latest_price() or entry
+                    cur_p = fetch_latest_price(prefer_source=active_signal.get("source")) or entry
                     pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
                     side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
                     ok = send_reliable(f"🌇 [미국 정규장 마감] {side_kr} 자동 추적 종료\n• HTS 마감가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
@@ -885,7 +1092,7 @@ def main() -> None:
                     save_bot_state(state)
                     continue
 
-                cur_p = fetch_latest_price()
+                cur_p = fetch_latest_price(prefer_source=active_signal.get("source"))
                 if cur_p is None:
                     tv_fail_count += 1
                     if tv_fail_count >= 6 and not tv_alerted:
@@ -1008,6 +1215,12 @@ def main() -> None:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
                 if sig and sig.get("bar_time") != state.get("last_signal_bar", ""):
+                    sig_src = "gosutop" if sig.get("feed", "").startswith("고수탑") else "oanda"
+                    state["price_source"] = sig_src
+                    if sig_src == "gosutop":
+                        state["basis_offset"] = 0.0
+                    elif not state.get("manual_offset", False) and state.get("basis_offset", 0.0) == 0.0:
+                        state["basis_offset"] = fetch_nq_basis_offset(43.5, price_source="oanda")
                     trades_today += 1
                     state["trades_today"] = trades_today
                     state["last_signal_bar"] = sig.get("bar_time", "")
