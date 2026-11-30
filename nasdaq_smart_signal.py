@@ -834,10 +834,21 @@ def run_gosutop_backtest(state: dict) -> str:
                 continue
             p_hi, p_lo = phl[sd]
             c, pc = b["close"], prev["close"]
+            sd1h = None
             if pc <= p_hi and c > p_hi and b["ema20"] > b["ema60"]:
+                sd1h = "LONG"
+            elif pc >= p_lo and c < p_lo and b["ema20"] < b["ema60"]:
+                sd1h = "SHORT"
+            if sd1h is None:
+                hh_d, hl_d = get_past_daily_sr_levels(sd)
+                if hl_d and any(b["low"] <= lv + 20 and c > lv and c > b["open"] and (c - b["open"]) >= 15 for lv in hl_d):
+                    sd1h = "LONG"
+                elif hh_d and any(b["high"] >= lv - 20 and c < lv and c < b["open"] and (b["open"] - c) >= 15 for lv in hh_d):
+                    sd1h = "SHORT"
+            if sd1h == "LONG":
                 pos1h = {"dir": "LONG", "entry": c, "sl": c - 50.0, "peak": c, "dt": b["dt"], "sw": False}
                 td.add(sd)
-            elif pc >= p_lo and c < p_lo and b["ema20"] < b["ema60"]:
+            elif sd1h == "SHORT":
                 pos1h = {"dir": "SHORT", "entry": c, "sl": c + 50.0, "peak": c, "dt": b["dt"], "sw": False}
                 td.add(sd)
         s1h = sum(x[2] for x in t1h)
@@ -880,6 +891,31 @@ def fetch_1h_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
     if bars_tv and len(bars_tv) >= 70:
         return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
     return fetch_yahoo_bars("60m", 14), "Yahoo(백업)"
+
+
+_DAILY_SR_CACHE: dict[str, tuple[list[float], list[float]]] = {}
+
+
+def get_past_daily_sr_levels(target_date) -> tuple[list[float], list[float]]:
+    key = target_date.isoformat()
+    if key in _DAILY_SR_CACHE:
+        return _DAILY_SR_CACHE[key]
+    raw_d = fetch_yahoo_bars("NQ=F", "1d", "6mo")
+    if len(raw_d) < 15:
+        return [], []
+    past = [b for b in raw_d if b["dt"].date() < target_date]
+    if len(past) < 10:
+        return [], []
+    hist_h = [max(b["high"] for b in past[-5:])]
+    hist_l = [min(b["low"] for b in past[-5:])]
+    sub = past[-60:]
+    for m in range(2, len(sub) - 2):
+        if sub[m]["high"] > sub[m - 1]["high"] and sub[m]["high"] > sub[m - 2]["high"] and sub[m]["high"] > sub[m + 1]["high"] and sub[m]["high"] > sub[m + 2]["high"]:
+            hist_h.append(sub[m]["high"])
+        if sub[m]["low"] < sub[m - 1]["low"] and sub[m]["low"] < sub[m - 2]["low"] and sub[m]["low"] < sub[m + 1]["low"] and sub[m]["low"] < sub[m + 2]["low"]:
+            hist_l.append(sub[m]["low"])
+    _DAILY_SR_CACHE[key] = (hist_h, hist_l)
+    return hist_h, hist_l
 
 
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
@@ -1000,10 +1036,19 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     c, pc = last["close"], prev["close"]
     sig_dir = None
+    reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
     if pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
         sig_dir = "LONG"
     elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
         sig_dir = "SHORT"
+    if sig_dir is None:
+        hh_d, hl_d = get_past_daily_sr_levels(ds[-1])
+        if hl_d and any(last["low"] <= lv + 20 and c > lv and c > last["open"] and (c - last["open"]) >= 15 for lv in hl_d):
+            sig_dir = "LONG"
+            reason_1h = "과거 일봉 주요 지지선 반등 + 1시간봉 양봉"
+        elif hh_d and any(last["high"] >= lv - 20 and c < lv and c < last["open"] and (last["open"] - c) >= 15 for lv in hh_d):
+            sig_dir = "SHORT"
+            reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
     if not sig_dir:
         return
 
@@ -1028,7 +1073,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         f"• 2차 추적 (+80pt): {to_hts(tr_t, state)} 이후 고/저점 -35pt\n"
         f"• 손절 시 반대 방향 즉시 스위칭 적용\n"
         f"━━━━━━━━━━━━━━\n"
-        f"근거: 전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
+        f"근거: {reason_1h}"
     )
     ok = send_reliable(msg, state)
     log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok)
