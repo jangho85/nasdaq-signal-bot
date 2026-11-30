@@ -1034,8 +1034,6 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     last, prev = bars[-1], bars[-2]
     if last["dt"].isoformat() == state.get("last_1h_bar"):
         return
-    if state.get("active_signal") is not None:
-        return
     c, pc = last["close"], prev["close"]
     sig_dir = None
     reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
@@ -1677,7 +1675,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
 
-        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and state.get("active_1h_signal") is None:
+        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY:
             try:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
