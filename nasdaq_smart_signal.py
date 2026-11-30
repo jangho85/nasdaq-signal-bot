@@ -792,31 +792,41 @@ def run_gosutop_backtest(state: dict) -> str:
                 if dr == "LONG":
                     pos1h["peak"] = max(pos1h["peak"], b["high"])
                     if pos1h["peak"] - e >= 80:
-                        pos1h["sl"] = max(pos1h["sl"], pos1h["peak"] - 40)
-                    elif pos1h["peak"] - e >= 36:
+                        pos1h["sl"] = max(pos1h["sl"], pos1h["peak"] - 35)
+                    elif pos1h["peak"] - e >= 40:
                         pos1h["sl"] = max(pos1h["sl"], e + 5.0)
                     if b["low"] <= pos1h["sl"]:
-                        t1h.append((pos1h["dt"], "롱", round_tick(pos1h["sl"] - e)))
-                        pos1h = None
+                        pnl1 = round_tick(pos1h["sl"] - e)
+                        t1h.append((pos1h["dt"], "롱" + ("(스위칭)" if pos1h.get("sw") else ""), pnl1))
+                        if pnl1 < 0 and not pos1h.get("sw"):
+                            se = pos1h["sl"]
+                            pos1h = {"dir": "SHORT", "entry": se, "sl": se + 50.0, "peak": se, "dt": b["dt"], "sw": True}
+                        else:
+                            pos1h = None
                 else:
                     pos1h["peak"] = min(pos1h["peak"], b["low"])
                     if e - pos1h["peak"] >= 80:
-                        pos1h["sl"] = min(pos1h["sl"], pos1h["peak"] + 40)
-                    elif e - pos1h["peak"] >= 36:
+                        pos1h["sl"] = min(pos1h["sl"], pos1h["peak"] + 35)
+                    elif e - pos1h["peak"] >= 40:
                         pos1h["sl"] = min(pos1h["sl"], e - 5.0)
                     if b["high"] >= pos1h["sl"]:
-                        t1h.append((pos1h["dt"], "숏", round_tick(e - pos1h["sl"])))
-                        pos1h = None
+                        pnl1 = round_tick(e - pos1h["sl"])
+                        t1h.append((pos1h["dt"], "숏" + ("(스위칭)" if pos1h.get("sw") else ""), pnl1))
+                        if pnl1 < 0 and not pos1h.get("sw"):
+                            se = pos1h["sl"]
+                            pos1h = {"dir": "LONG", "entry": se, "sl": se - 50.0, "peak": se, "dt": b["dt"], "sw": True}
+                        else:
+                            pos1h = None
                 continue
             if sd in td or sd not in phl:
                 continue
             p_hi, p_lo = phl[sd]
             c, pc = b["close"], prev["close"]
             if pc <= p_hi and c > p_hi and b["ema20"] > b["ema60"]:
-                pos1h = {"dir": "LONG", "entry": c, "sl": c - 60.0, "peak": c, "dt": b["dt"]}
+                pos1h = {"dir": "LONG", "entry": c, "sl": c - 50.0, "peak": c, "dt": b["dt"], "sw": False}
                 td.add(sd)
             elif pc >= p_lo and c < p_lo and b["ema20"] < b["ema60"]:
-                pos1h = {"dir": "SHORT", "entry": c, "sl": c + 60.0, "peak": c, "dt": b["dt"]}
+                pos1h = {"dir": "SHORT", "entry": c, "sl": c + 50.0, "peak": c, "dt": b["dt"], "sw": False}
                 td.add(sd)
         s1h = sum(x[2] for x in t1h)
         w1h = sum(1 for x in t1h if x[2] > 0)
@@ -875,45 +885,70 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             sig1h["peak"] = max(old_peak, cur_p)
             gain = sig1h["peak"] - entry
             if gain >= 80.0:
-                new_sl = max(old_sl, round_tick(sig1h["peak"] - 40.0))
+                new_sl = max(old_sl, round_tick(sig1h["peak"] - 35.0))
                 if new_sl > old_sl:
                     sig1h["sl"] = new_sl
                     if new_sl - last_notified_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(f"📈 [1시간봉 추적 익절] 롱 손절선 {to_hts(new_sl, state)}로 상향 (고점 {to_hts(sig1h['peak'], state)})", state)
-            elif gain >= 36.0:
+            elif gain >= 40.0:
                 be_sl = round_tick(entry + 5.0)
                 if be_sl > old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(f"🛡️ [1시간봉 본절 이동] +36pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+                        send_reliable(f"🛡️ [1시간봉 본절 이동] +40pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
             hit = cur_p <= float(sig1h["sl"])
         else:
             sig1h["peak"] = min(old_peak, cur_p)
             gain = entry - sig1h["peak"]
             if gain >= 80.0:
-                new_sl = min(old_sl, round_tick(sig1h["peak"] + 40.0))
+                new_sl = min(old_sl, round_tick(sig1h["peak"] + 35.0))
                 if new_sl < old_sl:
                     sig1h["sl"] = new_sl
                     if last_notified_sl - new_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(f"📉 [1시간봉 추적 익절] 숏 손절선 {to_hts(new_sl, state)}로 하향 (저점 {to_hts(sig1h['peak'], state)})", state)
-            elif gain >= 36.0:
+            elif gain >= 40.0:
                 be_sl = round_tick(entry - 5.0)
                 if be_sl < old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(f"🛡️ [1시간봉 본절 이동] +36pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+                        send_reliable(f"🛡️ [1시간봉 본절 이동] +40pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
             hit = cur_p >= float(sig1h["sl"])
 
         if hit:
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
-            side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
-            ok = send_reliable(f"🔔 [1시간봉 데이스윙 청산] {side_kr}\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
-            log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=ok)
-            state["active_1h_signal"] = None
+            log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True)
+            if pnl_pts < 0 and not sig1h.get("is_switch", False):
+                sw_dir = "SHORT" if dr == "LONG" else "LONG"
+                sw_entry = round_tick(cur_p)
+                sw_sl = round_tick(sw_entry + 50.0) if sw_dir == "SHORT" else round_tick(sw_entry - 50.0)
+                sw_be = round_tick(sw_entry - 40.0) if sw_dir == "SHORT" else round_tick(sw_entry + 40.0)
+                sw_tr = round_tick(sw_entry - 80.0) if sw_dir == "SHORT" else round_tick(sw_entry + 80.0)
+                badge = "🔴 숏 진입 (매도)" if sw_dir == "SHORT" else "🟢 롱 진입 (매수)"
+                risk_1h = int(round(50.0 * 2.0 * USD_KRW))
+                msg_sw = (
+                    f"🔄 [1시간봉 즉시 스위칭] {badge}\n"
+                    f"사유: 직전(-50pt) 가짜 돌파 손절 → 반대 추세 전환\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"• 권장 수량: MNQ 1계약 고정 (손절 약 {risk_1h:,}원)\n"
+                    f"• 진입가 (HTS 기준): {to_hts(sw_entry, state)}\n"
+                    f"• 손절가 (-50pt): {to_hts(sw_sl, state)}\n"
+                    f"• 1차 본절 (+40pt): {to_hts(sw_be, state)} 도달 시 +5pt 이동\n"
+                    f"• 2차 추적 (+80pt): {to_hts(sw_tr, state)} 이후 고/저점 -35pt"
+                )
+                ok = send_reliable(msg_sw, state)
+                log_trade_event("1H_SWITCH", sw_dir, sw_entry, state, sl_oanda=sw_sl, pnl_pts=pnl_pts, telegram_ok=ok)
+                state["active_1h_signal"] = {
+                    "dir": sw_dir, "entry": sw_entry, "sl": sw_sl, "last_notified_sl": sw_sl,
+                    "peak": sw_entry, "be_notified": False, "source": sig1h.get("source"), "is_switch": True,
+                }
+            else:
+                side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+                send_reliable(f"🔔 [1시간봉 데이스윙 청산] {side_kr}\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
+                state["active_1h_signal"] = None
         else:
             state["active_1h_signal"] = sig1h
         save_bot_state(state)
@@ -966,19 +1001,20 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if src_tag == "gosutop":
             state["basis_offset"] = 0.0
     entry = round_tick(c)
-    sl = round_tick(entry - 60.0) if sig_dir == "LONG" else round_tick(entry + 60.0)
-    be_t = round_tick(entry + 36.0) if sig_dir == "LONG" else round_tick(entry - 36.0)
+    sl = round_tick(entry - 50.0) if sig_dir == "LONG" else round_tick(entry + 50.0)
+    be_t = round_tick(entry + 40.0) if sig_dir == "LONG" else round_tick(entry - 40.0)
     tr_t = round_tick(entry + 80.0) if sig_dir == "LONG" else round_tick(entry - 80.0)
     badge = "🟢 롱 진입 (매수)" if sig_dir == "LONG" else "🔴 숏 진입 (매도)"
-    risk_1h = int(round(60.0 * 2.0 * USD_KRW))
+    risk_1h = int(round(50.0 * 2.0 * USD_KRW))
     msg = (
         f"⏱️ [1시간봉 데이스윙 신호] {badge}\n"
         f"━━━━━━━━━━━━━━\n"
         f"• 권장 수량: MNQ 1계약 고정 (손절 약 {risk_1h:,}원)\n"
         f"• 진입가 (HTS 기준): {to_hts(entry, state)}\n"
-        f"• 손절가 (-60pt): {to_hts(sl, state)}\n"
-        f"• 1차 본절 (+36pt): {to_hts(be_t, state)} 도달 시 +5pt 이동\n"
-        f"• 2차 추적 (+80pt): {to_hts(tr_t, state)} 이후 고/저점 -40pt\n"
+        f"• 손절가 (-50pt): {to_hts(sl, state)}\n"
+        f"• 1차 본절 (+40pt): {to_hts(be_t, state)} 도달 시 +5pt 이동\n"
+        f"• 2차 추적 (+80pt): {to_hts(tr_t, state)} 이후 고/저점 -35pt\n"
+        f"• 손절 시 반대 방향 즉시 스위칭 적용\n"
         f"━━━━━━━━━━━━━━\n"
         f"근거: 전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
     )
@@ -988,7 +1024,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     state["last_1h_bar"] = last["dt"].isoformat()
     state["active_1h_signal"] = {
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
-        "peak": entry, "be_notified": False, "source": src_tag,
+        "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False,
     }
     save_bot_state(state)
 
