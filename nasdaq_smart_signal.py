@@ -1649,6 +1649,24 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
                 regime = regime or f"전일고점·피벗 저항 반락 (ADX {adx:.1f})"
                 direction, strategy = "SHORT", "전일 고·저/피벗 저항선 반락 + 거래량 확인"
 
+    signal_style = "🛡️ 안전한 시그널"
+    if direction is None:
+        # 3갈래(공격적): 개장 초반 23:35~23:55 직전 5분봉 고/저 + VWAP 돌파 반전 (몸통 65%↑, 종가 상위 30%)
+        dt_last = last["dt"]
+        bar_rng_early = max(0.001, high_p - low_p)
+        b_ratio_early = abs(price - open_p) / bar_rng_early
+        c_pos_early = (price - low_p) / bar_rng_early
+        prev_vwap = prev.get("vwap", vwap)
+        if dt_last.hour == 23 and 35 <= dt_last.minute <= 55 and b_ratio_early >= 0.65:
+            if allow_long and price > float(prev["high"]) and price > vwap and float(prev["close"]) <= prev_vwap and c_pos_early >= 0.70:
+                regime = "개장 초반 반전 돌파 (공격적)"
+                direction, strategy = "LONG", "23:35~23:55 직전봉 고점+VWAP 돌파"
+                signal_style = "🔥 공격적 시그널"
+            elif allow_short and price < float(prev["low"]) and price < vwap and float(prev["close"]) >= prev_vwap and c_pos_early <= 0.30:
+                regime = "개장 초반 하락 이탈 (공격적)"
+                direction, strategy = "SHORT", "23:35~23:55 직전봉 저점+VWAP 이탈"
+                signal_style = "🔥 공격적 시그널"
+
     if direction is None:
         return None
 
@@ -1678,6 +1696,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         return {
             "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
             "strategy": strategy, "raw_dir": "LONG", "direction": "🟢 롱 진입 (매수)", "entry": entry,
+            "signal_style": signal_style,
             "adx": round(adx, 1), "body_ratio": round(body_ratio, 2),
             "bar_time": last["dt"].isoformat(),
             "be_trigger": round_tick(entry + BREAKEVEN_TRIGGER_PTS),
@@ -1688,6 +1707,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     return {
         "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
         "strategy": strategy, "raw_dir": "SHORT", "direction": "🔴 숏 진입 (매도)", "entry": entry,
+        "signal_style": signal_style,
         "adx": round(adx, 1), "body_ratio": round(body_ratio, 2),
         "bar_time": last["dt"].isoformat(),
         "be_trigger": round_tick(entry - BREAKEVEN_TRIGGER_PTS),
@@ -2262,7 +2282,7 @@ def main() -> None:
                     lim_be = round_tick(lim_entry + BE_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BE_TRIGGER_PTS)
                     lim_tr = round_tick(lim_entry + TRAIL_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_TRIGGER_PTS)
                     msg = (
-                        f"🚨 [나스닥100 신호 #{trades_today}] {sig['direction']}\n"
+                        f"🚨 [{sig.get('signal_style', '🛡️ 안전한 시그널')}] #{trades_today} {sig['direction']}\n"
                         f"• 신호 등급: {grade_tag}\n"
                         f"{jev_line}"
                         f"━━━━━━━━━━━━━━\n"
