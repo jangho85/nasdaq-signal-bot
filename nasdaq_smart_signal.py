@@ -180,6 +180,7 @@ def load_bot_state() -> dict:
         "daily_losses": 0,
         "kill_switch_notified": False,
         "swing_notified_date": "",
+        "rollover_notified_date": "",
         "trade_date": datetime.now(KST).date().isoformat(),
         "last_signal_bar": "",
     }
@@ -1631,6 +1632,27 @@ def main() -> None:
             process_1h_dayswing(now, state)
         except Exception as exc:
             print(f"[1시간봉 데이스윙 오류] {exc}")
+
+        if now.hour == 23 and now.minute >= 30 and state.get("rollover_notified_date") != today:
+            d_kst = now.date()
+            if d_kst.month in (3, 6, 9, 12):
+                # 셋째 주 금요일 계산 (해당 월 15~21일 중 금요일)
+                first_day = d_kst.replace(day=1)
+                first_fri = 1 + (4 - first_day.weekday()) % 7
+                third_fri = d_kst.replace(day=first_fri + 14)
+                days_left = (third_fri - d_kst).days
+                if 0 <= days_left <= 3:
+                    state["rollover_notified_date"] = today
+                    save_bot_state(state)
+                    next_m = {3: "6월물", 6: "9월물", 9: "12월물", 12: "내년 3월물"}[d_kst.month]
+                    send_reliable(
+                        f"🔄 [나스닥 선물 만기 롤오버 안내 (D-{days_left})]\n"
+                        f"이번 주 금요일({third_fri.strftime('%m/%d')})은 {d_kst.month}월물 만기일입니다.\n"
+                        f"━━━━━━━━━━━━━━\n"
+                        f"• 단타: 목~금요일부터 HTS 종목창을 {next_m}로 변경해 매매하세요.\n"
+                        f"• 스윙·장기 보유 시: 목요일 밤 기존 월물 청산 후 {next_m}로 재진입하세요.",
+                        state,
+                    )
 
         if now.hour == 23 and now.minute >= 30 and state.get("swing_notified_date") != today:
             state["swing_notified_date"] = today
