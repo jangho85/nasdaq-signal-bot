@@ -177,6 +177,8 @@ def load_bot_state() -> dict:
         "active_signal": None,
         "pending_tg_queue": [],
         "trades_today": 0,
+        "daily_losses": 0,
+        "kill_switch_notified": False,
         "trade_date": datetime.now(KST).date().isoformat(),
         "last_signal_bar": "",
     }
@@ -1441,6 +1443,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         return {
             "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
             "strategy": strategy, "raw_dir": "LONG", "direction": "🟢 롱 진입 (매수)", "entry": entry,
+            "adx": round(adx, 1),
             "bar_time": last["dt"].isoformat(),
             "be_trigger": round_tick(entry + BREAKEVEN_TRIGGER_PTS),
             "be_stop": round_tick(entry + BREAKEVEN_LOCK_PTS),
@@ -1450,6 +1453,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     return {
         "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
         "strategy": strategy, "raw_dir": "SHORT", "direction": "🔴 숏 진입 (매도)", "entry": entry,
+        "adx": round(adx, 1),
         "bar_time": last["dt"].isoformat(),
         "be_trigger": round_tick(entry - BREAKEVEN_TRIGGER_PTS),
         "be_stop": round_tick(entry - BREAKEVEN_LOCK_PTS),
@@ -1600,6 +1604,8 @@ def main() -> None:
         today = now.date().isoformat()
         if state.get("trade_date") != today and now.hour >= 6:
             state["trades_today"] = 0
+            state["daily_losses"] = 0
+            state["kill_switch_notified"] = False
             state["trade_date"] = today
             save_bot_state(state)
 
@@ -1713,7 +1719,9 @@ def main() -> None:
 
                     if stopped:
                         state["consec_losses"] = state.get("consec_losses", 0) + 1 if pnl_pts < 0 else 0
-                        if pnl_pts < 0 and ALLOW_INSTANT_SWITCH and cur_plan["allow_switch"] and trades_today < MAX_TRADES_PER_DAY and not active_signal.get("is_switch", False):
+                        if pnl_pts < 0:
+                            state["daily_losses"] = int(state.get("daily_losses", 0)) + 1
+                        if pnl_pts < 0 and ALLOW_INSTANT_SWITCH and cur_plan["allow_switch"] and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2 and not active_signal.get("is_switch", False):
                             trades_today += 1
                             state["trades_today"] = trades_today
                             sw_dir = "SHORT" if dr == "LONG" else "LONG"
@@ -1749,6 +1757,9 @@ def main() -> None:
                             ok = send_reliable(f"🔔 [지금 청산하세요!] {side_kr} 청산\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 손절선: {pnl_pts:+.2f}pt | 현재가 기준: {actual_pnl:+.2f}pt", state)
                             log_trade_event("EXIT", dr, cur_p, state, sl_oanda=float(active_signal["sl"]), pnl_pts=pnl_pts, telegram_ok=ok, note=f"cur_pnl={actual_pnl:+.2f}pt")
                             state["active_signal"] = None
+                        if int(state.get("daily_losses", 0)) >= 2 and not state.get("kill_switch_notified", False):
+                            state["kill_switch_notified"] = True
+                            send_reliable("🛑 [일일 2패 킬스위치 발동]\n금일 손절 2회 도달로 오늘 밤 단타 신호를 자동 종료합니다. (내일 본장 자동 재개)", state)
                     else:
                         state["active_signal"] = active_signal
                         if time.time() - last_heartbeat_ts >= 600:
@@ -1760,7 +1771,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
 
-        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY:
+        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2:
             try:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
@@ -1774,12 +1785,14 @@ def main() -> None:
                     trades_today += 1
                     state["trades_today"] = trades_today
                     state["last_signal_bar"] = sig.get("bar_time", "")
-                    warn = "\n⚠️ 3연패 방어: 계약 수 절반 축소 중" if plan["reduced"] else ""
+                    adx_val = float(sig.get("adx", 20.0))
+                    grade_tag = "🛡️ 초안전 등급 (ADX 25↑)" if adx_val >= 25.0 else "⚡ 일반 등급 (ADX 20~24)"
                     msg = (
                         f"🚨 [나스닥100 신호 #{trades_today}] {sig['direction']}\n"
+                        f"• 신호 등급: {grade_tag} (ADX {adx_val:.1f})\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"• 기법 모드: {plan['mode_name']}\n"
-                        f"• 권장 수량: {plan['product']} {plan['qty']}계약 (손절 약 {plan['risk_krw']:,}원){warn}\n"
+                        f"• 권장 수량: {plan['product']} 1계약 고정\n"
                         f"• 진입가 (HTS 기준): {to_hts(sig['entry'], state)}\n"
                         f"• 손절가 (-30pt): {to_hts(sig['sl'], state)}\n"
                         f"• 1차 본절 (+20pt): {to_hts(sig['be_trigger'], state)} 도달 시 +2pt 이동\n"
