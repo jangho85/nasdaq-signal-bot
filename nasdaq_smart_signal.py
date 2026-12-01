@@ -113,7 +113,7 @@ TV_SYMBOL = "OANDA:NAS100USD"
 USD_KRW = 1340
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state.json")
 
-SL_POINTS = 30.0
+SL_POINTS = 25.0
 BREAKEVEN_TRIGGER_PTS = 20.0
 BREAKEVEN_LOCK_PTS = 2.0
 TRAIL_START_PTS = 40.0
