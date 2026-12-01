@@ -1670,7 +1670,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     limit_override = None
     signal_style = "🛡️ 안전한 시그널"
     if direction is None:
-        # 3갈래(공격적): 밤 본장(23:35~01:30) 음봉/양봉 직후 강한 반전 장악 + VWAP 방향 (몸통 60%↑, 종가 0.70/0.30)
+        # 3갈래(공격적): 밤 본장(23:35~01:00) 음봉/양봉 직후 강한 반전 장악 + VWAP 방향 (몸통 60%↑, 종가 0.70/0.30)
         bar_rng_early = max(0.001, high_p - low_p)
         b_ratio_early = abs(price - open_p) / bar_rng_early
         c_pos_early = (price - low_p) / bar_rng_early
@@ -1678,11 +1678,11 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         if b_ratio_early >= 0.60:
             if prev_c < prev_o and price > float(prev["high"]) and price > vwap and c_pos_early >= 0.70:
                 regime = "음봉 후 강한 반등 장악 (공격적)"
-                direction, strategy = "LONG", "23:35~01:30 반전 + VWAP 위"
+                direction, strategy = "LONG", "23:35~01:00 반전 + VWAP 위"
                 signal_style = "🔥 공격적 시그널"
             elif prev_c > prev_o and price < float(prev["low"]) and price < vwap and c_pos_early <= 0.30:
                 regime = "양봉 후 강한 하락 장악 (공격적)"
-                direction, strategy = "SHORT", "23:35~01:30 반전 + VWAP 아래"
+                direction, strategy = "SHORT", "23:35~01:00 반전 + VWAP 아래"
                 signal_style = "🔥 공격적 시그널"
 
     if direction is None and len(bars) >= 3:
@@ -1756,9 +1756,9 @@ def in_trading_window(now_kst: datetime) -> bool:
     day = et.strftime("%Y-%m-%d")
     if et.weekday() >= 5 or day in US_MARKET_HOLIDAYS:
         return False
-    # 재호님 실전 시간 고정: 23:35 ~ 01:30 KST
+    # 재호님 실전 시간 고정: 23:35 ~ 01:00 KST (런던 마감 후 추격 차단)
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
-    return kst_hhmm >= 2335 or kst_hhmm <= 130
+    return kst_hhmm >= 2335 or kst_hhmm <= 100
 
 
 def score_signal_with_jev(sig: dict, h1_ok: bool, h4_ok: bool) -> str:
