@@ -23,6 +23,18 @@ import re
 import shutil
 import subprocess
 import socket
+
+# Termux/일부 Wi-Fi에서 IPv6 우선 접속 시 Errno 101(Network is unreachable) 방지: IPv4 강제
+_ORIG_GETADDRINFO = socket.getaddrinfo
+def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    try:
+        res = _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
+        if res:
+            return res
+    except Exception:
+        pass
+    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+socket.getaddrinfo = _ipv4_getaddrinfo
 import ssl
 import string
 import struct
@@ -1743,12 +1755,7 @@ def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = Non
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         res = data["chart"]["result"][0]
-        bars_tv = fetch_tv_bars(timeframe="1", count=10)
-        nq_meta = res["meta"].get("regularMarketPrice")
-        if nq_meta is not None and bars_tv:
-            diff_m = round_tick(float(nq_meta) - float(bars_tv[-1]["close"]))
-            if -100.0 <= diff_m <= 250.0:
-                return diff_m
+        bars_tv = fetch_tv_bars(timeframe="1", count=30)
         ts_list = res.get("timestamp") or []
         closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
         nq_ts, nq_price = None, None
@@ -1756,16 +1763,18 @@ def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = Non
             if c is not None:
                 nq_ts, nq_price = t, float(c)
                 break
+        # 1순위: 야후 완료 1분봉과 정확히 같은 시각(90초 이내)의 OANDA 1분봉 비교 (10분 지연에도 오차 0!)
         if nq_price is not None and bars_tv:
             matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - nq_ts))
-            if abs(matched["dt"].timestamp() - nq_ts) <= 300:
+            if abs(matched["dt"].timestamp() - nq_ts) <= 90:
                 diff = round_tick(nq_price - matched["close"])
-                if -100.0 <= diff <= 250.0:
+                if 0.0 <= diff <= 110.0:
                     return diff
+        nq_meta = res["meta"].get("regularMarketPrice")
         tv_price = bars_tv[-1]["close"] if bars_tv else fetch_latest_price(prefer_source="oanda")
         if nq_meta is not None and tv_price is not None:
             diff = round_tick(float(nq_meta) - float(tv_price))
-            if -100.0 <= diff <= 200.0:
+            if 0.0 <= diff <= 110.0:
                 return diff
     except Exception:
         pass
