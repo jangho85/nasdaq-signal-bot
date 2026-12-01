@@ -319,6 +319,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "• /업데이트 : 최신 코드 확인 및 자동 백업·적용\n"
                     "• /백업 : 저장된 백업 파일 목록 보기\n"
                     "• /고수탑 이메일 비밀번호 : 고수탑 실시간 NQ 시세 연동 (해제: /고수탑 해제)\n"
+                    "• /jev API키 : Jev AI 실시간 진입 확률 채점 연동 (해제: /jev 해제)\n"
                     "• /고수탑테스트 : 고수탑 원본 5분봉·1시간봉으로 즉시 백테스트\n"
                     "• 증거금 300 (또는 500만원) : 내 증거금에 맞춰 MNQ/NQ 및 계약 수 자동 계산\n"
                     "• 오프셋 43.5 : 봇 가격과 HTS 선물 가격 차이 수동 보정\n"
@@ -343,6 +344,26 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     send_telegram("🧪 고수탑 원본 5분봉·1시간봉 데이터를 불러와 테스트 중입니다...")
                     msg_bt = run_gosutop_backtest(state)
                     send_telegram(msg_bt)
+            elif text.startswith(("/jev", "/JEV", "jev")):
+                parts = text.split(maxsplit=1)
+                if len(parts) >= 2 and parts[1].strip() in ("해제", "끄기", "off", "OFF"):
+                    _CFG["JEV_API_KEY"] = ""
+                    try:
+                        with open(CONFIG_FILE, "w", encoding="utf-8") as cf:
+                            json.dump(_CFG, cf, ensure_ascii=False, indent=2)
+                    except Exception:
+                        pass
+                    send_telegram("🔌 Jev AI 연동을 해제했습니다.")
+                elif len(parts) >= 2 and parts[1].strip():
+                    _CFG["JEV_API_KEY"] = parts[1].strip()
+                    try:
+                        with open(CONFIG_FILE, "w", encoding="utf-8") as cf:
+                            json.dump(_CFG, cf, ensure_ascii=False, indent=2)
+                    except Exception:
+                        pass
+                    send_telegram("✅ Jev AI 연동 완료! 이제 단타 신호마다 Jev 진입 확률과 점수가 함께 표시됩니다.")
+                else:
+                    send_telegram("❓ 사용법: `/jev 발급받은API키` (해제: `/jev 해제`)")
             elif text.startswith(("/고수탑", "고수탑")):
                 parts = text.split()
                 if len(parts) >= 2 and parts[1] in ("해제", "끄기", "off", "OFF"):
@@ -1491,6 +1512,48 @@ def in_trading_window(now_kst: datetime) -> bool:
     return in_golden or in_post_news
 
 
+def score_signal_with_jev(sig: dict, h1_ok: bool, h4_ok: bool) -> str:
+    """Jev AI(SystemOne)로 진입 신호 품질을 0.3초 만에 채점해 한 줄 요약을 반환한다."""
+    jev_key = str(_CFG.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY", "")).strip()
+    if not jev_key:
+        return ""
+    try:
+        state_txt = (
+            f"NQ 5m {sig['raw_dir']} setup: regime={sig['regime']}, strategy={sig['strategy']}, "
+            f"ADX={sig.get('adx', 20)}, body_ratio={sig.get('body_ratio', 0.5)}, "
+            f"4H_aligned={h4_ok}, 1H_aligned={h1_ok}, bias={sig.get('bias', '')}."
+        )
+        payload = json.dumps({
+            "state": state_txt,
+            "model": "jev-latest",
+            "questions": {
+                "entry_prob": {
+                    "type": "noul",
+                    "instructions": "Is this a high-probability futures entry?",
+                    "criteria": {"true": "Strong trend, volume, and timeframe alignment", "false": "Weak or choppy setup"}
+                },
+                "quality": {
+                    "type": "score",
+                    "instructions": "Rate setup quality from 0 to 3",
+                    "criteria": ["Poor", "Fair", "Good", "Excellent"]
+                }
+            }
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.typesafe.ai/v1/systemone",
+            data=payload,
+            headers={"Authorization": f"Bearer {jev_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            ans = json.loads(resp.read().decode("utf-8")).get("answers", {})
+            prob = float(ans.get("entry_prob", {}).get("noul", 0.0)) * 100.0
+            sc = float(ans.get("quality", {}).get("score", 0.0))
+            return f"• 🤖 Jev 판정: 진입확률 {prob:.0f}% · {sc:.2f}/3.0점\n"
+    except Exception:
+        return ""
+
+
 def get_htf_alignment(raw_dir: str) -> tuple[bool, bool]:
     """1시간봉(최근 ~7일)과 4시간봉(최근 ~30일)의 20/60EMA 방향이 진입 방향과 일치하는지 반환"""
     want = 1 if raw_dir == "LONG" else -1
@@ -1888,9 +1951,11 @@ def main() -> None:
                         grade_tag = f"🥇 우량 ({' · '.join(tags)})"
                     else:
                         grade_tag = f"⚡ 일반 ({' · '.join(tags)})"
+                    jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
                     msg = (
                         f"🚨 [나스닥100 신호 #{trades_today}] {sig['direction']}\n"
                         f"• 신호 등급: {grade_tag}\n"
+                        f"{jev_line}"
                         f"━━━━━━━━━━━━━━\n"
                         f"• 기법 모드: {plan['mode_name']}\n"
                         f"• 권장 수량: {plan['product']} 1계약 고정\n"
