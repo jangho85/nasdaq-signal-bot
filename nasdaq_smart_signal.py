@@ -1484,6 +1484,46 @@ def in_trading_window(now_kst: datetime) -> bool:
     return in_golden or in_post_news
 
 
+def get_htf_alignment(raw_dir: str) -> tuple[bool, bool]:
+    """1시간봉(최근 ~7일)과 4시간봉(최근 ~30일)의 20/60EMA 방향이 진입 방향과 일치하는지 반환"""
+    want = 1 if raw_dir == "LONG" else -1
+    h1_ok = h4_ok = False
+    try:
+        b1h, _ = fetch_1h_bars()
+        if len(b1h) >= 65:
+            e20 = e60 = None
+            for b in b1h:
+                c = b["close"]
+                e20 = c if e20 is None else c * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
+                e60 = c if e60 is None else c * (2.0 / 61.0) + e60 * (1.0 - 2.0 / 61.0)
+            h1_ok = (1 if e20 > e60 else -1) == want
+    except Exception:
+        pass
+    try:
+        b30 = fetch_yahoo_bars("60m", 30)
+        if len(b30) >= 100:
+            buckets = {}
+            for b in b30:
+                dt = b["dt"]
+                bm = ((dt.hour * 60 + dt.minute) // 240) * 240
+                k = dt.replace(hour=bm // 60, minute=bm % 60, second=0, microsecond=0)
+                if k not in buckets:
+                    buckets[k] = {"dt": k, "close": b["close"]}
+                else:
+                    buckets[k]["close"] = b["close"]
+            b4h = sorted(buckets.values(), key=lambda x: x["dt"])
+            if len(b4h) >= 62:
+                e20 = e60 = None
+                for b in b4h:
+                    c = b["close"]
+                    e20 = c if e20 is None else c * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
+                    e60 = c if e60 is None else c * (2.0 / 61.0) + e60 * (1.0 - 2.0 / 61.0)
+                h4_ok = (1 if e20 > e60 else -1) == want
+    except Exception:
+        pass
+    return h1_ok, h4_ok
+
+
 def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = None) -> float:
     """고수탑 실시간 NQ 사용 시 0.0, OANDA 사용 시 같은 시각 봉 매칭으로 CME 선물 차이 계산"""
     if price_source == "gosutop":
@@ -1826,10 +1866,22 @@ def main() -> None:
                     state["trades_today"] = trades_today
                     state["last_signal_bar"] = sig.get("bar_time", "")
                     adx_val = float(sig.get("adx", 20.0))
-                    grade_tag = "🛡️ 초안전 등급 (ADX 25↑)" if adx_val >= 25.0 else "⚡ 일반 등급 (ADX 20~24)"
+                    h1_ok, h4_ok = get_htf_alignment(sig["raw_dir"])
+                    tags = []
+                    if h4_ok:
+                        tags.append("4H일치")
+                    if h1_ok:
+                        tags.append("1H일치")
+                    tags.append(f"ADX {adx_val:.1f}")
+                    if h4_ok and h1_ok:
+                        grade_tag = f"💎 특급 ({' · '.join(tags)})"
+                    elif h4_ok or adx_val >= 25.0:
+                        grade_tag = f"🥇 우량 ({' · '.join(tags)})"
+                    else:
+                        grade_tag = f"⚡ 일반 ({' · '.join(tags)})"
                     msg = (
                         f"🚨 [나스닥100 신호 #{trades_today}] {sig['direction']}\n"
-                        f"• 신호 등급: {grade_tag} (ADX {adx_val:.1f})\n"
+                        f"• 신호 등급: {grade_tag}\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"• 기법 모드: {plan['mode_name']}\n"
                         f"• 권장 수량: {plan['product']} 1계약 고정\n"
