@@ -1450,11 +1450,13 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         return None
 
     entry = round_tick(price)
+    candle_rng = max(0.0, high_p - low_p)
+    body_ratio = (abs(price - open_p) / candle_rng) if candle_rng > 0 else 0.0
     if direction == "LONG":
         return {
             "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
             "strategy": strategy, "raw_dir": "LONG", "direction": "🟢 롱 진입 (매수)", "entry": entry,
-            "adx": round(adx, 1),
+            "adx": round(adx, 1), "body_ratio": round(body_ratio, 2),
             "bar_time": last["dt"].isoformat(),
             "be_trigger": round_tick(entry + BREAKEVEN_TRIGGER_PTS),
             "be_stop": round_tick(entry + BREAKEVEN_LOCK_PTS),
@@ -1464,7 +1466,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     return {
         "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
         "strategy": strategy, "raw_dir": "SHORT", "direction": "🔴 숏 진입 (매도)", "entry": entry,
-        "adx": round(adx, 1),
+        "adx": round(adx, 1), "body_ratio": round(body_ratio, 2),
         "bar_time": last["dt"].isoformat(),
         "be_trigger": round_tick(entry - BREAKEVEN_TRIGGER_PTS),
         "be_stop": round_tick(entry - BREAKEVEN_LOCK_PTS),
@@ -1878,6 +1880,8 @@ def main() -> None:
                     if h1_ok:
                         tags.append("1H일치")
                     tags.append(f"ADX {adx_val:.1f}")
+                    if float(sig.get("body_ratio", 0.0)) >= 0.6:
+                        tags.append("🔥 강한 몸통")
                     if h4_ok and h1_ok:
                         grade_tag = f"💎 특급 ({' · '.join(tags)})"
                     elif h4_ok or adx_val >= 25.0:
