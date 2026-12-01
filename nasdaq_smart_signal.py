@@ -89,6 +89,8 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", _CFG.get("TELEGRAM_CHAT_ID", ""
 DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW", _CFG.get("DEFAULT_MARGIN_KRW", 400000)))
 GOSUTOP_EMAIL = os.getenv("GOSUTOP_EMAIL", _CFG.get("GOSUTOP_EMAIL", ""))
 GOSUTOP_PASSWORD = os.getenv("GOSUTOP_PASSWORD", _CFG.get("GOSUTOP_PASSWORD", ""))
+KIS_APP_KEY = os.getenv("KIS_APP_KEY", _CFG.get("KIS_APP_KEY", ""))
+KIS_APP_SECRET = os.getenv("KIS_APP_SECRET", _CFG.get("KIS_APP_SECRET", ""))
 # ==============================================================================
 
 KST = timezone(timedelta(hours=9))
@@ -342,6 +344,47 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     send_telegram("🧪 고수탑 원본 5분봉·1시간봉 데이터를 불러와 테스트 중입니다...")
                     msg_bt = run_gosutop_backtest(state)
                     send_telegram(msg_bt)
+            elif text.startswith(("/한투", "한투")):
+                parts = text.split()
+                if len(parts) >= 2 and parts[1] in ("해제", "끄기", "off", "OFF"):
+                    _CFG["KIS_APP_KEY"] = ""
+                    _CFG["KIS_APP_SECRET"] = ""
+                    _CFG["KIS_ACCESS_TOKEN"] = ""
+                    _CFG["KIS_TOKEN_EXPIRES_TS"] = 0
+                    _save_config(_CFG)
+                    KIS_FEED.set_credentials("", "")
+                    if GOSUTOP_FEED.configured():
+                        state["price_source"] = "gosutop"
+                        state["basis_offset"] = 0.0
+                    else:
+                        state["price_source"] = "oanda"
+                        state["basis_offset"] = fetch_nq_basis_offset(43.5)
+                    save_bot_state(state)
+                    send_telegram("🔌 한국투자증권 OpenAPI 연동을 해제하고 기존 백업 시세로 전환했습니다.")
+                elif len(parts) >= 3:
+                    k_key, k_sec = parts[1].strip(), parts[2].strip()
+                    KIS_FEED.set_credentials(k_key, k_sec)
+                    if KIS_FEED.ensure_token(force=True):
+                        bars_chk = KIS_FEED.fetch_bars(qry_gap="5", target_count=150)
+                        p_now = bars_chk[-1]["close"] if bars_chk else KIS_FEED.fetch_latest_price()
+                        _CFG["KIS_APP_KEY"] = k_key
+                        _CFG["KIS_APP_SECRET"] = k_sec
+                        _CFG["KIS_ACCESS_TOKEN"] = KIS_FEED.access_token
+                        _CFG["KIS_TOKEN_EXPIRES_TS"] = KIS_FEED.token_expires_ts
+                        _save_config(_CFG)
+                        if state.get("active_signal") is None and len(bars_chk) >= 70:
+                            state["price_source"] = "kis"
+                            state["basis_offset"] = 0.0
+                            state["manual_offset"] = False
+                            save_bot_state(state)
+                        p_str = f"{p_now:,.2f}" if p_now else "확인 중"
+                        bar_msg = f"5분봉 {len(bars_chk)}개 정상" if len(bars_chk) >= 70 else f"⚠️ 5분봉 {len(bars_chk)}개 (70개 미만이라 백업 시세 대기)"
+                        send_telegram(f"✅ [한투 OpenAPI 실시간 NQ 연동 완료]\n• 종목: {KIS_FEED.current_srs_cd()}\n• 실시간 현재가: {p_str} (오프셋 0.00pt 직결)\n• 차트 검증: {bar_msg}")
+                    else:
+                        KIS_FEED.set_credentials(KIS_APP_KEY, KIS_APP_SECRET)
+                        send_telegram("❌ 한투 토큰 발급/연결에 실패했습니다. APP Key·Secret과 실전투자 신청 여부를 확인해 주세요!")
+                else:
+                    send_telegram("❓ 사용법: `/한투 APP_KEY APP_SECRET` 또는 `/한투 해제`")
             elif text.startswith(("/고수탑", "고수탑")):
                 parts = text.split()
                 if len(parts) >= 2 and parts[1] in ("해제", "끄기", "off", "OFF"):
@@ -377,7 +420,13 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     send_telegram("❓ 사용법: `/고수탑 이메일 비밀번호` 또는 `/고수탑 해제`")
             elif text in ("/상태", "상태", "/status"):
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
-                src_label = "고수탑 실시간 (NQ 직결)" if state.get("price_source") == "gosutop" else f"TradingView ({TV_SYMBOL})"
+                psrc = state.get("price_source")
+                if psrc == "kis":
+                    src_label = f"한투 OpenAPI ({KIS_FEED.current_srs_cd()})"
+                elif psrc == "gosutop":
+                    src_label = "고수탑 실시간 (NQ 직결)"
+                else:
+                    src_label = f"TradingView ({TV_SYMBOL})"
                 send_telegram(
                     f"📊 [현재 봇 상태]\n"
                     f"• 시세 출처: {src_label}\n"
@@ -699,6 +748,188 @@ class GosutopClient:
 GOSUTOP_FEED = GosutopClient(GOSUTOP_EMAIL, GOSUTOP_PASSWORD)
 
 
+class KisClient:
+    BASE_URL = "https://openapi.koreainvestment.com:9443"
+
+    def __init__(self, app_key: str = "", app_secret: str = "") -> None:
+        self.app_key = app_key.strip()
+        self.app_secret = app_secret.strip()
+        self.access_token = str(_CFG.get("KIS_ACCESS_TOKEN", ""))
+        self.token_expires_ts = float(_CFG.get("KIS_TOKEN_EXPIRES_TS", 0.0) or 0.0)
+
+    def set_credentials(self, app_key: str, app_secret: str) -> None:
+        self.app_key = app_key.strip()
+        self.app_secret = app_secret.strip()
+        self.access_token = ""
+        self.token_expires_ts = 0.0
+
+    def configured(self) -> bool:
+        return bool(self.app_key and self.app_secret)
+
+    @staticmethod
+    def current_srs_cd(now_kst: datetime | None = None) -> str:
+        d = (now_kst or datetime.now(KST)).date()
+        # CME 분기물: H(3), M(6), U(9), Z(12). 만기 주간(셋째 금요일 직전 월요일) 이후 차근월물 전환
+        months = [(3, "H"), (6, "M"), (9, "U"), (12, "Z")]
+        for m, code in months:
+            if d.month < m or (d.month == m and d.day <= 14):
+                return f"NQ{code}{d.year % 100:02d}"
+        return f"NQH{(d.year + 1) % 100:02d}"
+
+    def ensure_token(self, force: bool = False) -> bool:
+        if not self.configured():
+            return False
+        if not force and self.access_token and time.time() < (self.token_expires_ts - 600):
+            return True
+        try:
+            body = json.dumps(
+                {
+                    "grant_type": "client_credentials",
+                    "appkey": self.app_key,
+                    "appsecret": self.app_secret,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.BASE_URL}/oauth2/tokenP",
+                data=body,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                tok = json.loads(resp.read().decode("utf-8"))
+            if tok.get("access_token"):
+                self.access_token = tok["access_token"]
+                self.token_expires_ts = time.time() + float(tok.get("expires_in", 86400))
+                _CFG["KIS_ACCESS_TOKEN"] = self.access_token
+                _CFG["KIS_TOKEN_EXPIRES_TS"] = self.token_expires_ts
+                _save_config(_CFG)
+                return True
+        except Exception:
+            self.access_token = ""
+            self.token_expires_ts = 0.0
+        return False
+
+    def _get(self, path: str, tr_id: str, params: dict) -> dict | None:
+        if not self.ensure_token():
+            return None
+        qs = urllib.parse.urlencode(params)
+        url = f"{self.BASE_URL}{path}?{qs}"
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "Content-Type": "application/json; charset=utf-8",
+                        "authorization": f"Bearer {self.access_token}",
+                        "appkey": self.app_key,
+                        "appsecret": self.app_secret,
+                        "tr_id": tr_id,
+                        "custtype": "P",
+                    },
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if data.get("rt_cd") == "0":
+                    return data
+                if attempt == 0 and ("토큰" in str(data.get("msg1", "")) or data.get("msg_cd") in ("EGW00123", "EGW00121")):
+                    if self.ensure_token(force=True):
+                        continue
+                return None
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403) and attempt == 0 and self.ensure_token(force=True):
+                    continue
+                return None
+            except Exception:
+                return None
+        return None
+
+    def fetch_latest_price(self) -> float | None:
+        data = self._get(
+            "/uapi/overseas-futureoption/v1/quotations/inquire-price",
+            "HHDFC55010000",
+            {"SRS_CD": self.current_srs_cd()},
+        )
+        if not data:
+            return None
+        out = data.get("output1") or {}
+        for k in ("last_price", "ovrs_futr_prpr", "last", "prpr", "close"):
+            val = out.get(k)
+            if val not in (None, ""):
+                try:
+                    return float(val)
+                except Exception:
+                    pass
+        return None
+
+    def fetch_bars(self, qry_gap: str = "5", target_count: int = 150) -> list[dict]:
+        if not self.configured():
+            return []
+        srs_cd = self.current_srs_cd()
+        now_kst = datetime.now(KST)
+        start_dt = (now_kst - timedelta(days=10 if qry_gap == "60" else 4)).strftime("%Y%m%d")
+        close_dt = now_kst.strftime("%Y%m%d")
+        bars_map: dict[datetime, dict] = {}
+        index_key = ""
+        qry_tp = "Q"
+        for _ in range(5):
+            data = self._get(
+                "/uapi/overseas-futureoption/v1/quotations/inquire-time-futurechartprice",
+                "HHDFC55020400",
+                {
+                    "SRS_CD": srs_cd,
+                    "EXCH_CD": "CME",
+                    "START_DATE_TIME": start_dt,
+                    "CLOSE_DATE_TIME": close_dt,
+                    "QRY_TP": qry_tp,
+                    "QRY_CNT": "40",
+                    "QRY_GAP": str(qry_gap),
+                    "INDEX_KEY": index_key,
+                },
+            )
+            if not data:
+                break
+            rows = data.get("output1") if isinstance(data.get("output1"), list) else data.get("output2")
+            if not isinstance(rows, list) or not rows:
+                break
+            for r in rows:
+                d_str = str(r.get("data_date") or r.get("bsop_date") or r.get("kymd") or "").strip()
+                t_str = str(r.get("data_time") or r.get("cntg_time") or r.get("khms") or "").strip()
+                o = r.get("open_price") or r.get("ovrs_futr_oprc") or r.get("open")
+                h = r.get("high_price") or r.get("ovrs_futr_hgpr") or r.get("high")
+                l = r.get("low_price") or r.get("ovrs_futr_lwpr") or r.get("low")
+                c = r.get("last_price") or r.get("ovrs_futr_prpr") or r.get("close")
+                v = r.get("vol") or r.get("acml_vol") or r.get("cntg_vol") or r.get("volume") or 1
+                if not d_str or not t_str or None in (o, h, l, c):
+                    continue
+                try:
+                    t_pad = t_str.zfill(6)[:6]
+                    dt = datetime.strptime(f"{d_str}{t_pad}", "%Y%m%d%H%M%S").replace(tzinfo=KST)
+                    bars_map[dt] = {
+                        "dt": dt,
+                        "open": float(o),
+                        "high": float(h),
+                        "low": float(l),
+                        "close": float(c),
+                        "volume": float(v) if float(v) > 0 else 1.0,
+                    }
+                except Exception:
+                    continue
+            meta = data.get("output2") if isinstance(data.get("output2"), dict) else data.get("output1")
+            next_key = meta.get("index_key", "") if isinstance(meta, dict) else ""
+            more = meta.get("more", "") if isinstance(meta, dict) else ""
+            if len(bars_map) >= target_count or not next_key or more == "N":
+                break
+            index_key = next_key
+            qry_tp = "P"
+            time.sleep(0.15)
+        bars = sorted(bars_map.values(), key=lambda x: x["dt"])
+        return bars[-target_count:] if len(bars) > target_count else bars
+
+
+KIS_FEED = KisClient(KIS_APP_KEY, KIS_APP_SECRET)
+
+
 def run_gosutop_backtest(state: dict) -> str:
     b5 = GOSUTOP_FEED.fetch_bars(interval="5m", limit=300)
     b1h = GOSUTOP_FEED.fetch_bars(interval="1h", limit=300)
@@ -878,6 +1109,10 @@ def run_gosutop_backtest(state: dict) -> str:
 
 
 def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
+    if prefer_source in (None, "kis") and KIS_FEED.configured():
+        bars_k = KIS_FEED.fetch_bars(qry_gap="5", target_count=150)
+        if bars_k and len(bars_k) >= 70:
+            return bars_k, f"한투 OpenAPI ({KIS_FEED.current_srs_cd()})"
     if prefer_source != "oanda" and GOSUTOP_FEED.configured():
         bars_g = GOSUTOP_FEED.fetch_bars(interval="5m", limit=150)
         if bars_g and len(bars_g) >= 70:
@@ -889,6 +1124,10 @@ def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
 
 
 def fetch_1h_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
+    if prefer_source in (None, "kis") and KIS_FEED.configured():
+        bars_k = KIS_FEED.fetch_bars(qry_gap="60", target_count=150)
+        if bars_k and len(bars_k) >= 70:
+            return bars_k, f"한투 OpenAPI ({KIS_FEED.current_srs_cd()})"
     if prefer_source != "oanda" and GOSUTOP_FEED.configured():
         bars_g = GOSUTOP_FEED.fetch_bars(interval="1h", limit=150)
         if bars_g and len(bars_g) >= 70:
@@ -1093,11 +1332,17 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
 
 def fetch_latest_price(prefer_source: str | None = None) -> float | None:
+    if prefer_source == "kis":
+        return KIS_FEED.fetch_latest_price() if KIS_FEED.configured() else None
     if prefer_source == "gosutop":
         return GOSUTOP_FEED.fetch_latest_price() if GOSUTOP_FEED.configured() else None
     if prefer_source == "oanda":
         bars_tv = fetch_tv_bars(timeframe="1", count=2)
         return bars_tv[-1]["close"] if bars_tv else None
+    if KIS_FEED.configured():
+        p_k = KIS_FEED.fetch_latest_price()
+        if p_k is not None:
+            return p_k
     if GOSUTOP_FEED.configured():
         p_g = GOSUTOP_FEED.fetch_latest_price()
         if p_g is not None:
