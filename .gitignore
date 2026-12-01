@@ -1,5 +1,6 @@
 config.json
 bot_state.json
+trade_log.csv
 backups/
 __pycache__/
 *.pyc
