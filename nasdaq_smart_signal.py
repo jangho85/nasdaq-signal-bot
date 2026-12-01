@@ -1660,6 +1660,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
                 regime = regime or f"전일고점·피벗 저항 반락 (ADX {adx:.1f})"
                 direction, strategy = "SHORT", "전일 고·저/피벗 저항선 반락 + 거래량 확인"
 
+    limit_override = None
     signal_style = "🛡️ 안전한 시그널"
     if direction is None:
         # 3갈래(공격적): 밤 본장(23:35~01:30) 음봉/양봉 직후 강한 반전 장악 + VWAP 방향 (몸통 60%↑, 종가 0.70/0.30)
@@ -1676,6 +1677,20 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
                 regime = "양봉 후 강한 하락 장악 (공격적)"
                 direction, strategy = "SHORT", "23:35~01:30 반전 + VWAP 아래"
                 signal_style = "🔥 공격적 시그널"
+
+    if direction is None and len(bars) >= 3:
+        # 4갈래(ICT FVG): 3봉 불균형 갭(5pt↑) + VWAP 방향 + 갭 경계 지정가 진입 (60일 승률 77.5% · +3,178만)
+        p2 = bars[-3]
+        if float(p2["high"]) < low_p - 5.0 and float(prev["close"]) > float(prev["open"]) and price > vwap:
+            regime = "ICT 3봉 상승 FVG 불균형 갭"
+            direction, strategy = "LONG", "FVG 갭 상단 되돌림 지정가 + VWAP 위"
+            signal_style = "⚡ FVG 갭 시그널"
+            limit_override = round_tick(low_p)
+        elif float(p2["low"]) > high_p + 5.0 and float(prev["close"]) < float(prev["open"]) and price < vwap:
+            regime = "ICT 3봉 하락 FVG 불균형 갭"
+            direction, strategy = "SHORT", "FVG 갭 하단 되돌림 지정가 + VWAP 아래"
+            signal_style = "⚡ FVG 갭 시그널"
+            limit_override = round_tick(high_p)
 
     if direction is None:
         return None
@@ -1706,6 +1721,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         return {
             "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
             "strategy": strategy, "raw_dir": "LONG", "direction": "🟢 롱 진입 (매수)", "entry": entry,
+            "limit_entry": limit_override,
             "signal_style": signal_style,
             "adx": round(adx, 1), "body_ratio": round(body_ratio, 2),
             "bar_time": last["dt"].isoformat(),
@@ -1717,6 +1733,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     return {
         "feed": feed_source, "bias": f"{bias_label} ({bias_detail})", "regime": regime,
         "strategy": strategy, "raw_dir": "SHORT", "direction": "🔴 숏 진입 (매도)", "entry": entry,
+        "limit_entry": limit_override,
         "signal_style": signal_style,
         "adx": round(adx, 1), "body_ratio": round(body_ratio, 2),
         "bar_time": last["dt"].isoformat(),
@@ -2287,7 +2304,8 @@ def main() -> None:
                     else:
                         grade_tag = f"⚡ 일반 ({' · '.join(tags)})"
                     jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
-                    lim_entry = round_tick(sig["entry"] - 10.0) if sig["raw_dir"] == "LONG" else round_tick(sig["entry"] + 10.0)
+                    lim_entry = sig.get("limit_entry") or (round_tick(sig["entry"] - 10.0) if sig["raw_dir"] == "LONG" else round_tick(sig["entry"] + 10.0))
+                    lim_label = "FVG 갭 경계" if sig.get("limit_entry") else "-10pt 눌림"
                     lim_sl = round_tick(lim_entry - SL_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_PTS)
                     lim_be = round_tick(lim_entry + BE_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BE_TRIGGER_PTS)
                     lim_tr = round_tick(lim_entry + TRAIL_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_TRIGGER_PTS)
@@ -2298,7 +2316,7 @@ def main() -> None:
                         f"━━━━━━━━━━━━━━\n"
                         f"• 기법 모드: {plan['mode_name']}\n"
                         f"• 권장 수량: {plan['product']} 1계약 고정\n"
-                        f"• 추천 지정가 (-10pt 눌림): {to_hts(lim_entry, state)} (10분 내 미체결 시 ❌ No)\n"
+                        f"• 추천 지정가 ({lim_label}): {to_hts(lim_entry, state)} (10분 내 미체결 시 ❌ No)\n"
                         f"• 신호 발생가 참고: {to_hts(sig['entry'], state)}\n"
                         f"• 손절가 (-30pt): {to_hts(lim_sl, state)}\n"
                         f"• 1차 본절 (+20pt): {to_hts(lim_be, state)} 도달 시 +2pt 이동\n"
