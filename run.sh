@@ -1,5 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 cd "$(dirname "$0")"
+termux-wake-lock 2>/dev/null || true
 echo "🔄 최신 코드 확인 중..."
 while true; do
   git fetch origin main >/dev/null 2>&1
@@ -10,7 +11,7 @@ while true; do
     TS=$(date +%Y%m%d_%H%M%S)
     cp nasdaq_smart_signal.py "backups/nasdaq_smart_signal_${TS}.py"
     echo "💾 기존 파일 백업 완료: backups/nasdaq_smart_signal_${TS}.py"
-    git pull --ff-only origin main || echo "⚠️ 업데이트 실패 (기존 코드로 실행)"
+    git reset --hard origin/main >/dev/null 2>&1 || echo "⚠️ 업데이트 실패 (기존 코드로 실행)"
   fi
   python nasdaq_smart_signal.py
   echo "⚠️ 봇이 종료되어 5초 후 자동 재시작합니다..."
