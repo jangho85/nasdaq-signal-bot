@@ -332,6 +332,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
             elif text in ("/업데이트", "업데이트", "/update"):
                 check_and_auto_update(force=True, active_signal=None)
             elif text in ("/로그동기화", "로그동기화", "/sync"):
+                send_telegram("⏳ trade_log.csv 동기화 확인 중...")
                 ok, msg_s = sync_trade_log_to_github()
                 send_telegram(msg_s)
             elif text in ("/백업", "백업", "/backup"):
@@ -1667,20 +1668,21 @@ def sync_trade_log_to_github() -> tuple[bool, str]:
     if not os.path.isdir(os.path.join(BASE_DIR, ".git")):
         return False, "⚠️ GitHub 저장소 폴더가 아닙니다."
     try:
-        subprocess.run(["git", "-C", BASE_DIR, "pull", "--rebase", "origin", "main"], capture_output=True, text=True, timeout=20)
-        st = subprocess.run(["git", "-C", BASE_DIR, "status", "--porcelain", "trade_log.csv"], capture_output=True, text=True, timeout=10)
+        git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        subprocess.run(["git", "-C", BASE_DIR, "pull", "--rebase", "origin", "main"], capture_output=True, text=True, timeout=20, env=git_env)
+        st = subprocess.run(["git", "-C", BASE_DIR, "status", "--porcelain", "trade_log.csv"], capture_output=True, text=True, timeout=10, env=git_env)
         if not st.stdout.strip():
             return True, "✅ trade_log.csv는 이미 최신 상태입니다."
-        subprocess.run(["git", "-C", BASE_DIR, "add", "trade_log.csv"], check=True, timeout=10)
+        subprocess.run(["git", "-C", BASE_DIR, "add", "trade_log.csv"], check=True, timeout=10, env=git_env)
         ts_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
         cm = subprocess.run(
             ["git", "-C", BASE_DIR, "-c", "user.name=NasBot", "-c", "user.email=bot@nasdaq.local",
              "commit", "-m", f"Sync trade_log.csv ({ts_str} KST)"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=10, env=git_env,
         )
         if cm.returncode != 0:
             return False, f"⚠️ commit 실패: {(cm.stderr or cm.stdout).strip()}"
-        ps = subprocess.run(["git", "-C", BASE_DIR, "push", "origin", "main"], capture_output=True, text=True, timeout=25)
+        ps = subprocess.run(["git", "-C", BASE_DIR, "push", "origin", "main"], capture_output=True, text=True, timeout=25, env=git_env)
         if ps.returncode != 0:
             return False, f"⚠️ push 실패 (GitHub 로그인/토큰 확인 필요): {(ps.stderr or ps.stdout).strip()}"
         return True, f"📤 trade_log.csv GitHub 자동 동기화 완료! ({ts_str})"
