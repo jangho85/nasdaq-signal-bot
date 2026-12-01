@@ -186,7 +186,7 @@ def load_bot_state() -> dict:
         "kill_switch_notified": False,
         "swing_notified_date": "",
         "rollover_notified_date": "",
-        "trade_date": datetime.now(KST).date().isoformat(),
+        "trade_date": (datetime.now(KST) - timedelta(hours=6)).date().isoformat(),
         "last_signal_bar": "",
     }
     try:
@@ -344,19 +344,11 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 parts = text.split(maxsplit=1)
                 if len(parts) >= 2 and parts[1].strip() in ("해제", "끄기", "off", "OFF"):
                     _CFG["JEV_API_KEY"] = ""
-                    try:
-                        with open(CONFIG_FILE, "w", encoding="utf-8") as cf:
-                            json.dump(_CFG, cf, ensure_ascii=False, indent=2)
-                    except Exception:
-                        pass
+                    _save_config(_CFG)
                     send_telegram("🔌 Jev AI 연동을 해제했습니다.")
                 elif len(parts) >= 2 and parts[1].strip():
                     _CFG["JEV_API_KEY"] = parts[1].strip()
-                    try:
-                        with open(CONFIG_FILE, "w", encoding="utf-8") as cf:
-                            json.dump(_CFG, cf, ensure_ascii=False, indent=2)
-                    except Exception:
-                        pass
+                    _save_config(_CFG)
                     send_telegram("✅ Jev AI 연동 완료! 이제 단타 신호마다 Jev 진입 확률과 점수가 함께 표시됩니다.")
                 else:
                     send_telegram("❓ 사용법: `/jev 발급받은API키` (해제: `/jev 해제`)")
@@ -1130,7 +1122,21 @@ def _notify_gosutop_drop(reason: str) -> None:
         send_telegram(f"⚠️ [고수탑 시세 연결 주의] {reason}\n자동 재로그인 실패로 임시 백업 시세로 전환했습니다. 계속되면 `/고수탑 이메일 비밀번호`로 재연동해 주세요.")
 
 
+def classify_feed_source(feed_name: str) -> str:
+    if feed_name.startswith("고수탑"):
+        return "gosutop"
+    if feed_name.startswith("Yahoo"):
+        return "yahoo"
+    return "oanda"
+
+
 def fetch_latest_price(prefer_source: str | None = None) -> float | None:
+    if prefer_source == "yahoo":
+        try:
+            yb = fetch_yahoo_bars("1m", 1)
+            return yb[-1]["close"] if yb else None
+        except Exception:
+            return None
     if prefer_source == "gosutop":
         if not GOSUTOP_FEED.configured():
             return None
@@ -1325,7 +1331,6 @@ def refresh_macro_calendar(et_now: datetime) -> None:
     today_s = et_now.strftime("%Y-%m-%d")
     if _MACRO_LAST_FETCH_DATE == today_s:
         return
-    _MACRO_LAST_FETCH_DATE = today_s
     merged: dict[str, list[dict]] = {}
     for url in (
         "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
@@ -1340,7 +1345,7 @@ def refresh_macro_calendar(et_now: datetime) -> None:
                 raw_dt = item.get("date", "")
                 title = item.get("title", "미국 주요 경제지표")
                 try:
-                    dt_et = datetime.fromisoformat(raw_dt).astimezone(ET)
+                    dt_et = to_et(datetime.fromisoformat(raw_dt))
                 except Exception:
                     continue
                 d_key = dt_et.strftime("%Y-%m-%d")
@@ -1349,6 +1354,8 @@ def refresh_macro_calendar(et_now: datetime) -> None:
                 merged.setdefault(d_key, []).append({"name": title, "type": ev_type, "hhmm": hhmm})
         except Exception:
             continue
+    if merged:
+        _MACRO_LAST_FETCH_DATE = today_s
     if merged:
         _DYNAMIC_MACRO_EVENTS.clear()
         _DYNAMIC_MACRO_EVENTS.update(merged)
@@ -1739,14 +1746,17 @@ def main() -> None:
     print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
     state = load_bot_state()
     if state.get("active_signal") is None:
-        _, init_feed = fetch_5m_bars()
-        init_src = "gosutop" if init_feed.startswith("고수탑") else "oanda"
-        state["price_source"] = init_src
-        if init_src == "gosutop":
-            state["basis_offset"] = 0.0
-        elif not state.get("manual_offset", False):
-            state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
-        save_bot_state(state)
+        try:
+            _, init_feed = fetch_5m_bars()
+            init_src = classify_feed_source(init_feed)
+            state["price_source"] = init_src
+            if init_src in ("gosutop", "yahoo"):
+                state["basis_offset"] = 0.0
+            elif not state.get("manual_offset", False):
+                state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+            save_bot_state(state)
+        except Exception as exc:
+            print(f"[부팅 시세 초기화 오류] {exc}")
     cached_bias = get_global_bias()
     last_bias_refresh = datetime.now(KST)
     last_heartbeat_ts = time.time()
@@ -1762,19 +1772,11 @@ def main() -> None:
 
     while True:
         now = datetime.now(KST)
-        today_s = now.strftime('%Y-%m-%d')
-        if nasdaq_swing_long is not None and now.hour == 7 and 5 <= now.minute <= 15 and state.get('last_swing_check_date') != today_s:
-            try:
-                nasdaq_swing_long.check_and_notify()
-                state['last_swing_check_date'] = today_s
-                save_bot_state(state)
-            except Exception as exc:
-                print(f'[스윙/장기 체크 오류] {exc}')
         poll_telegram_commands(state, cached_bias)
         flush_tg_queue(state)
-        check_and_auto_update(force=False, active_signal=state.get('active_signal'))
+        check_and_auto_update(force=False, active_signal=(state.get('active_signal') or state.get('active_1h_signal')))
 
-        today = now.date().isoformat()
+        today = (now - timedelta(hours=6)).date().isoformat()
         if state.get("trade_date") != today and now.hour >= 6:
             state["trades_today"] = 0
             state["daily_losses"] = 0
@@ -1784,12 +1786,12 @@ def main() -> None:
 
         if (now - last_bias_refresh).total_seconds() >= 1800:
             cached_bias = get_global_bias()
-            if state.get("active_signal") is None:
+            if state.get("active_signal") is None and state.get("active_1h_signal") is None:
                 try:
                     _, cur_feed = fetch_5m_bars()
-                    cur_src = "gosutop" if cur_feed.startswith("고수탑") else "oanda"
+                    cur_src = classify_feed_source(cur_feed)
                     state["price_source"] = cur_src
-                    if cur_src == "gosutop":
+                    if cur_src in ("gosutop", "yahoo"):
                         state["basis_offset"] = 0.0
                     elif not state.get("manual_offset", False):
                         state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
@@ -1988,9 +1990,9 @@ def main() -> None:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
                 if sig and sig.get("bar_time") != state.get("last_signal_bar", ""):
-                    sig_src = "gosutop" if sig.get("feed", "").startswith("고수탑") else "oanda"
+                    sig_src = classify_feed_source(sig.get("feed", ""))
                     state["price_source"] = sig_src
-                    if sig_src == "gosutop":
+                    if sig_src in ("gosutop", "yahoo"):
                         state["basis_offset"] = 0.0
                     elif not state.get("manual_offset", False) and state.get("basis_offset", 0.0) == 0.0:
                         state["basis_offset"] = fetch_nq_basis_offset(43.5, price_source="oanda")
