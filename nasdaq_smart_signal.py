@@ -340,9 +340,14 @@ def _parse_margin_krw(text: str) -> int | None:
 
 
 _POLL_NET_ERR_COUNT = 0
+_LAST_TG_POLL_TS = 0.0
 
 def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
-    global _POLL_NET_ERR_COUNT
+    global _POLL_NET_ERR_COUNT, _LAST_TG_POLL_TS
+    now_ts = time.time()
+    if now_ts - _LAST_TG_POLL_TS < 2.0:
+        return
+    _LAST_TG_POLL_TS = now_ts
     token = TELEGRAM_BOT_TOKEN.strip()
     chat_id = TELEGRAM_CHAT_ID.strip()
     if not token or not chat_id:
@@ -350,7 +355,8 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
     offset = state.get("last_update_id", 0) + 1
     url = f"https://api.telegram.org/bot{token}/getUpdates?offset={offset}&timeout=1"
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        req = urllib.request.Request(url, headers={"Connection": "close", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         updates = data.get("result", [])
         for upd in updates:
