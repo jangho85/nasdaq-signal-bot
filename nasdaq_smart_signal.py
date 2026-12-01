@@ -462,8 +462,25 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 check_and_auto_update(force=True, active_signal=None)
             elif text in ("/로그동기화", "로그동기화", "/sync"):
                 ok, msg_s = send_trade_log_telegram()
-                if not ok:
+                if _CFG.get("GITHUB_TOKEN"):
+                    ok_g, msg_g = upload_trade_log_github()
+                    msg_s = f"{msg_s}\n{msg_g}"
                     send_telegram(msg_s)
+                elif not ok:
+                    send_telegram(msg_s)
+            elif text.startswith(("/깃허브토큰", "깃허브토큰")):
+                parts = text.split(maxsplit=1)
+                if len(parts) >= 2 and parts[1].strip() in ("해제", "끄기", "off", "OFF"):
+                    _CFG["GITHUB_TOKEN"] = ""
+                    _save_config(_CFG)
+                    send_telegram("🔌 GitHub 로그 자동 업로드를 해제했습니다.")
+                elif len(parts) >= 2 and parts[1].strip():
+                    _CFG["GITHUB_TOKEN"] = parts[1].strip()
+                    _save_config(_CFG)
+                    ok_g, msg_g = upload_trade_log_github()
+                    send_telegram(f"🔑 GitHub 토큰 저장 완료!\n{msg_g}\n(이제 매일 06:05 자동으로 올라갑니다!)")
+                else:
+                    send_telegram("❓ 사용법: `/깃허브토큰 발급받은토큰` (해제: `/깃허브토큰 해제`)")
             elif text in ("/백업", "백업", "/backup"):
                 files = sorted(os.listdir(BACKUP_DIR), reverse=True) if os.path.isdir(BACKUP_DIR) else []
                 if not files:
@@ -1858,6 +1875,52 @@ def send_trade_log_telegram(caption: str = "📄 오늘 매매 로그 (trade_log
         return False, f"⚠️ trade_log.csv 전송 오류: {e}"
 
 
+def upload_trade_log_github() -> tuple[bool, str]:
+    """GitHub Contents API로 logs/trade_log.csv 업로드 (로컬 git 커밋 없이 충돌 0%)"""
+    gh_tok = str(_CFG.get("GITHUB_TOKEN", "")).strip()
+    if not gh_tok:
+        return False, "🔑 GITHUB_TOKEN이 아직 등록되지 않았습니다."
+    if not os.path.exists(TRADE_LOG_FILE):
+        return True, "📄 토큰 확인 완료 (아직 첫 매매 로그가 없어 첫 신호 후 자동 업로드됩니다.)"
+    try:
+        api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/trade_log.csv"
+        headers = {
+            "Authorization": f"Bearer {gh_tok}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "nasdaq-signal-bot",
+            "Content-Type": "application/json",
+        }
+        sha = None
+        try:
+            req_get = urllib.request.Request(api_url, headers=headers, method="GET")
+            with urllib.request.urlopen(req_get, timeout=15) as r:
+                sha = json.loads(r.read().decode("utf-8")).get("sha")
+        except urllib.error.HTTPError as he:
+            if he.code != 404:
+                return False, f"⚠️ GitHub 조회 오류 ({he.code})"
+        with open(TRADE_LOG_FILE, "rb") as f:
+            b64_content = base64.b64encode(f.read()).decode("ascii")
+        payload = {
+            "message": f"Auto-sync trade_log.csv ({datetime.now(KST).strftime('%Y-%m-%d %H:%M')})",
+            "content": b64_content,
+            "branch": "main",
+        }
+        if sha:
+            payload["sha"] = sha
+        req_put = urllib.request.Request(
+            api_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="PUT",
+        )
+        with urllib.request.urlopen(req_put, timeout=20) as resp:
+            if resp.status in (200, 201):
+                return True, "☁️ GitHub(logs/trade_log.csv) 자동 업로드 완료!"
+        return False, "⚠️ GitHub 업로드 실패"
+    except Exception as e:
+        return False, f"⚠️ GitHub 업로드 오류: {e}"
+
+
 def backup_current_script() -> str | None:
     try:
         os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -1977,6 +2040,8 @@ def main() -> None:
 
         if now.hour == 6 and 5 <= now.minute <= 20 and state.get("last_log_sync_date") != today:
             ok_log, _ = send_trade_log_telegram(f"📄 [{today}] 간밤 매매 로그 (trade_log.csv)")
+            if _CFG.get("GITHUB_TOKEN"):
+                upload_trade_log_github()
             if ok_log:
                 state["last_log_sync_date"] = today
                 save_bot_state(state)
