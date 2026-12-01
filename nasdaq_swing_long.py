@@ -154,7 +154,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
         touched = prev["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005
         if touched and b["c"] > ema20[i] and b["c"] > b["o"]:
             limit_p = round(min(b["c"], ema20[i]), 2)
-            sl_p = round(limit_p - 1.5 * a, 2)
+            sl_p = round(limit_p - 2.0 * a, 2)
             be_trigger = round(limit_p + 2.0 * a, 2)
             trail_trigger = round(limit_p + 3.0 * a, 2)
             return {
@@ -175,7 +175,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
         touched = prev["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995
         if touched and b["c"] < ema20[i] and b["c"] < b["o"]:
             limit_p = round(max(b["c"], ema20[i]), 2)
-            sl_p = round(limit_p + 1.5 * a, 2)
+            sl_p = round(limit_p + 2.0 * a, 2)
             be_trigger = round(limit_p - 2.0 * a, 2)
             trail_trigger = round(limit_p - 3.0 * a, 2)
             return {
