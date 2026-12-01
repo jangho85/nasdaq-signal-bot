@@ -179,6 +179,7 @@ def load_bot_state() -> dict:
         "trades_today": 0,
         "daily_losses": 0,
         "kill_switch_notified": False,
+        "swing_notified_date": "",
         "trade_date": datetime.now(KST).date().isoformat(),
         "last_signal_bar": "",
     }
@@ -1467,8 +1468,12 @@ def in_trading_window(now_kst: datetime) -> bool:
     day = et.strftime("%Y-%m-%d")
     if et.weekday() >= 5 or day in US_MARKET_HOLIDAYS:
         return False
+    # 재호님 실전 시간: 본장 개장(23:35 KST) ~ 새벽 01:00 KST (ET 09:35~11:00)
+    kst_hhmm = now_kst.hour * 100 + now_kst.minute
+    if not (kst_hhmm >= 2230 or kst_hhmm <= 100):
+        return False
     hhmm = et.hour * 100 + et.minute
-    in_golden = 935 <= hhmm <= 1230
+    in_golden = 935 <= hhmm <= 1100
     ev = MACRO_EVENTS_ET.get(day)
     in_post_news = 845 <= hhmm <= 930 and ev is not None and ev["type"] == "DATA_0830"
     return in_golden or in_post_news
@@ -1626,6 +1631,23 @@ def main() -> None:
             process_1h_dayswing(now, state)
         except Exception as exc:
             print(f"[1시간봉 데이스윙 오류] {exc}")
+
+        if now.hour == 23 and now.minute >= 30 and state.get("swing_notified_date") != today:
+            state["swing_notified_date"] = today
+            save_bot_state(state)
+            try:
+                import nasdaq_swing_long as sl_mod
+                sw_msg = sl_mod.evaluate_swing_signal()
+                lg_msg = sl_mod.evaluate_long_signal()
+                if sw_msg or lg_msg:
+                    parts_sl = ["📌 [23:30 스윙·장기 지정가 주문 안내] (새벽 1시 전 주문용)"]
+                    if sw_msg:
+                        parts_sl.append(sw_msg)
+                    if lg_msg:
+                        parts_sl.append(lg_msg)
+                    send_reliable("\n\n".join(parts_sl), state)
+            except Exception as exc:
+                print(f"[스윙·장기 알림 오류] {exc}")
 
         active_signal = state.get("active_signal")
         trades_today = int(state.get("trades_today", 0))
