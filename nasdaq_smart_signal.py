@@ -150,7 +150,48 @@ def round_tick(price: float, tick: float = 0.25) -> float:
     return round(round(price / tick) * tick, 2)
 
 
-def send_telegram(message: str) -> bool:
+def entry_confirm_markup(kind: str) -> dict:
+    return {
+        "inline_keyboard": [[
+            {"text": "✅ Yes (진입했어요)", "callback_data": f"entry_yes:{kind}"},
+            {"text": "❌ No (패스)", "callback_data": f"entry_no:{kind}"},
+        ]]
+    }
+
+
+def _answer_callback(cb_id: str, text: str = "") -> None:
+    token = TELEGRAM_BOT_TOKEN.strip()
+    if not token or not cb_id:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+            data=json.dumps({"callback_query_id": cb_id, "text": text}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=5).read()
+    except Exception:
+        pass
+
+
+def _clear_inline_buttons(chat_id: str, message_id: int) -> None:
+    token = TELEGRAM_BOT_TOKEN.strip()
+    if not token or not chat_id or not message_id:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/editMessageReplyMarkup",
+            data=json.dumps({"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=5).read()
+    except Exception:
+        pass
+
+
+def send_telegram(message: str, reply_markup: dict | None = None) -> bool:
     token = TELEGRAM_BOT_TOKEN.strip()
     chat_id = TELEGRAM_CHAT_ID.strip()
     if not token or not chat_id:
@@ -158,7 +199,10 @@ def send_telegram(message: str) -> bool:
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({"chat_id": chat_id, "text": message}).encode("utf-8")
+    body = {"chat_id": chat_id, "text": message}
+    if reply_markup is not None:
+        body["reply_markup"] = reply_markup
+    payload = json.dumps(body).encode("utf-8")
     for attempt in range(3):
         req = urllib.request.Request(
             url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
@@ -200,8 +244,8 @@ def load_bot_state() -> dict:
     return defaults
 
 
-def send_reliable(message: str, state: dict) -> bool:
-    ok = send_telegram(message)
+def send_reliable(message: str, state: dict, reply_markup: dict | None = None) -> bool:
+    ok = send_telegram(message, reply_markup=reply_markup)
     if not ok:
         q = list(state.get("pending_tg_queue", []))
         ts = datetime.now(KST).strftime("%H:%M:%S")
@@ -296,6 +340,32 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
         updates = data.get("result", [])
         for upd in updates:
             state["last_update_id"] = max(state.get("last_update_id", 0), upd.get("update_id", 0))
+            cb = upd.get("callback_query")
+            if cb:
+                cb_msg = cb.get("message") or {}
+                if str(cb_msg.get("chat", {}).get("id", "")) == chat_id:
+                    cb_data = cb.get("data", "")
+                    cb_id = cb.get("id", "")
+                    mid = int(cb_msg.get("message_id", 0) or 0)
+                    if cb_data == "entry_yes:5m":
+                        _answer_callback(cb_id, "진입 확인됨!")
+                        _clear_inline_buttons(chat_id, mid)
+                        send_telegram("✅ [5분봉 단타 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
+                    elif cb_data == "entry_no:5m":
+                        state["active_signal"] = None
+                        _answer_callback(cb_id, "패스 처리됨!")
+                        _clear_inline_buttons(chat_id, mid)
+                        send_telegram("❌ [5분봉 패스 처리] 포지션 잠금을 풀었어요. 다음 새 신호를 기다립니다.")
+                    elif cb_data == "entry_yes:1h":
+                        _answer_callback(cb_id, "1시간봉 진입 확인됨!")
+                        _clear_inline_buttons(chat_id, mid)
+                        send_telegram("✅ [1시간봉 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
+                    elif cb_data == "entry_no:1h":
+                        state["active_1h_signal"] = None
+                        _answer_callback(cb_id, "1시간봉 패스 처리됨!")
+                        _clear_inline_buttons(chat_id, mid)
+                        send_telegram("❌ [1시간봉 패스 처리] 포지션 잠금을 풀었어요. 5분봉·1시간봉 다음 신호를 정상 수신합니다.")
+                continue
             msg = upd.get("message") or {}
             if str(msg.get("chat", {}).get("id", "")) != chat_id:
                 continue
@@ -1098,9 +1168,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         f"• 2차 추적 (+80pt): {to_hts(tr_t, state)} 이후 고/저점 -35pt\n"
         f"• 손절 시 반대 방향 즉시 스위칭 적용\n"
         f"━━━━━━━━━━━━━━\n"
-        f"근거: {reason_1h}"
+        f"근거: {reason_1h}\n\n"
+        f"❓ 진입하셨나요?"
     )
-    ok = send_reliable(msg, state)
+    ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("1h"))
     log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok)
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
@@ -2029,10 +2100,11 @@ def main() -> None:
                         f"• 2차 추적 (+40pt): {to_hts(sig['trail_start'], state)} 이후 고/저점 -15pt\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"근거: {sig['regime']} · {sig['strategy']}\n"
-                        f"흐름: {sig['bias']}"
+                        f"흐름: {sig['bias']}\n\n"
+                        f"❓ 진입하셨나요?"
                     )
                     print("\n" + msg)
-                    ok = send_reliable(msg, state)
+                    ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("5m"))
                     log_trade_event("ENTRY", sig["raw_dir"], sig["entry"], state, sl_oanda=sig["sl"], telegram_ok=ok, note=f"{sig['regime']} | {sig['strategy']}")
                     last_heartbeat_ts = time.time()
                     state["active_signal"] = {
