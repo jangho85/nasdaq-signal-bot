@@ -1796,11 +1796,12 @@ def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = Non
         ts_list = res.get("timestamp") or []
         closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
         nq_ts, nq_price = None, None
+        # 맨 끝 봉이 :33초 같은 미완성 틱일 수 있으므로 정각(t % 60 == 0) 완료된 1분봉만 사용
         for t, c in zip(reversed(ts_list), reversed(closes)):
-            if c is not None:
-                nq_ts, nq_price = t, float(c)
+            if c is not None and (int(t) % 60 == 0):
+                nq_ts, nq_price = int(t), float(c)
                 break
-        # 1순위: 야후 완료 1분봉과 정확히 같은 시각(15초 이내)의 OANDA 1분봉 비교
+        # 1순위: 야후 정각 완료 1분봉과 정확히 같은 시각(15초 이내)의 OANDA 1분봉 비교
         if nq_price is not None and bars_tv:
             matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - nq_ts))
             if abs(matched["dt"].timestamp() - nq_ts) <= 15:
