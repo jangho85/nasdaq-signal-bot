@@ -1122,9 +1122,28 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     save_bot_state(state)
 
 
+_LAST_GOSUTOP_ALERT_TS = 0.0
+
+
+def _notify_gosutop_drop(reason: str) -> None:
+    global _LAST_GOSUTOP_ALERT_TS
+    now_ts = time.time()
+    if now_ts - _LAST_GOSUTOP_ALERT_TS >= 3600:
+        _LAST_GOSUTOP_ALERT_TS = now_ts
+        send_telegram(f"⚠️ [고수탑 시세 연결 주의] {reason}\n자동 재로그인 실패로 임시 백업 시세로 전환했습니다. 계속되면 `/고수탑 이메일 비밀번호`로 재연동해 주세요.")
+
+
 def fetch_latest_price(prefer_source: str | None = None) -> float | None:
     if prefer_source == "gosutop":
-        return GOSUTOP_FEED.fetch_latest_price() if GOSUTOP_FEED.configured() else None
+        if not GOSUTOP_FEED.configured():
+            return None
+        p_g = GOSUTOP_FEED.fetch_latest_price()
+        if p_g is None:
+            GOSUTOP_FEED.token = None
+            p_g = GOSUTOP_FEED.fetch_latest_price()
+            if p_g is None:
+                _notify_gosutop_drop("실시간 포지션 감시 중 시세 응답 없음")
+        return p_g
     if prefer_source == "oanda":
         bars_tv = fetch_tv_bars(timeframe="1", count=2)
         return bars_tv[-1]["close"] if bars_tv else None
@@ -1132,6 +1151,11 @@ def fetch_latest_price(prefer_source: str | None = None) -> float | None:
         p_g = GOSUTOP_FEED.fetch_latest_price()
         if p_g is not None:
             return p_g
+        GOSUTOP_FEED.token = None
+        p_g = GOSUTOP_FEED.fetch_latest_price()
+        if p_g is not None:
+            return p_g
+        _notify_gosutop_drop("고수탑 세션 만료 또는 응답 지연")
     bars_tv = fetch_tv_bars(timeframe="1", count=2)
     if bars_tv:
         return bars_tv[-1]["close"]
@@ -1451,21 +1475,6 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
             elif allow_short and price < open_p and ((open_p - price) >= 6 and any(price <= lv <= high_p for lv in [pv["r2"], pv["r1"], pv["pp"], pv["pdh"]]) or (high_p >= pv["pdh"] - 8 and price < pv["pdh"])):
                 regime = regime or f"전일고점·피벗 저항 반락 (ADX {adx:.1f})"
                 direction, strategy = "SHORT", "전일 고·저/피벗 저항선 반락 + 거래량 확인"
-        if direction is None:
-            if allow_long and sw_l and price > open_p and (price - open_p) >= 6 and any(low_p <= lv + 10 and price > lv for lv in sw_l):
-                regime = regime or f"프리장·당일 지지 반등 (ADX {adx:.1f})"
-                direction, strategy = "LONG", "프리장·당일 직전 저점 지지 반등 + 거래량 확인"
-            elif allow_short and sw_h and price < open_p and (open_p - price) >= 6 and any(high_p >= lv - 10 and price < lv for lv in sw_h):
-                regime = regime or f"프리장·당일 저항 반락 (ADX {adx:.1f})"
-                direction, strategy = "SHORT", "프리장·당일 직전 고점 저항 반락 + 거래량 확인"
-        if direction is None:
-            ichi_dir = get_ichimoku_signal(bars)
-            if ichi_dir == "LONG" and allow_long:
-                regime = regime or f"일목 구름대 지지 반등 (ADX {adx:.1f})"
-                direction, strategy = "LONG", "일목균형표 구름대·기준선 지지 반등 + 거래량 확인"
-            elif ichi_dir == "SHORT" and allow_short:
-                regime = regime or f"일목 구름대 저항 반락 (ADX {adx:.1f})"
-                direction, strategy = "SHORT", "일목균형표 구름대·기준선 저항 반락 + 거래량 확인"
 
     if direction is None:
         return None
