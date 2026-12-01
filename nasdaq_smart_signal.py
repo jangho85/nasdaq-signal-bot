@@ -1030,13 +1030,13 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     if new_sl - last_notified_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(f"📈 [1시간봉 추적 익절] 롱 손절선 {to_hts(new_sl, state)}로 상향 (고점 {to_hts(sig1h['peak'], state)})", state)
-            elif gain >= 40.0:
+            elif gain >= 35.0:
                 be_sl = round_tick(entry + 5.0)
                 if be_sl > old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(f"🛡️ [1시간봉 본절 이동] +40pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+                        send_reliable(f"🛡️ [1시간봉 본절 이동] +35pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
             hit = cur_p <= float(sig1h["sl"])
         else:
             sig1h["peak"] = min(old_peak, cur_p)
@@ -1048,13 +1048,13 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     if last_notified_sl - new_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(f"📉 [1시간봉 추적 익절] 숏 손절선 {to_hts(new_sl, state)}로 하향 (저점 {to_hts(sig1h['peak'], state)})", state)
-            elif gain >= 40.0:
+            elif gain >= 35.0:
                 be_sl = round_tick(entry - 5.0)
                 if be_sl < old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(f"🛡️ [1시간봉 본절 이동] +40pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+                        send_reliable(f"🛡️ [1시간봉 본절 이동] +35pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
             hit = cur_p >= float(sig1h["sl"])
 
         if hit:
@@ -1063,19 +1063,19 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             if pnl_pts < 0 and not sig1h.get("is_switch", False) and not (1 <= now_kst.hour < 8):
                 sw_dir = "SHORT" if dr == "LONG" else "LONG"
                 sw_entry = round_tick(cur_p)
-                sw_sl = round_tick(sw_entry + 50.0) if sw_dir == "SHORT" else round_tick(sw_entry - 50.0)
-                sw_be = round_tick(sw_entry - 40.0) if sw_dir == "SHORT" else round_tick(sw_entry + 40.0)
+                sw_sl = round_tick(sw_entry + 60.0) if sw_dir == "SHORT" else round_tick(sw_entry - 60.0)
+                sw_be = round_tick(sw_entry - 35.0) if sw_dir == "SHORT" else round_tick(sw_entry + 35.0)
                 sw_tr = round_tick(sw_entry - 80.0) if sw_dir == "SHORT" else round_tick(sw_entry + 80.0)
                 badge = "🔴 숏 진입 (매도)" if sw_dir == "SHORT" else "🟢 롱 진입 (매수)"
-                risk_1h = int(round(50.0 * 20.0 * USD_KRW))
+                risk_1h = int(round(60.0 * 20.0 * USD_KRW))
                 msg_sw = (
                     f"🔄 [1시간봉 즉시 스위칭] {badge}\n"
-                    f"사유: 직전(-50pt) 가짜 돌파 손절 → 반대 추세 전환\n"
+                    f"사유: 직전(-60pt) 가짜 돌파 손절 → 반대 추세 전환\n"
                     f"━━━━━━━━━━━━━━\n"
                     f"• 권장 수량: NQ (일반 나스닥) 1계약 고정 (손절 약 {risk_1h:,}원)\n"
                     f"• 진입가 (HTS 기준): {to_hts(sw_entry, state)}\n"
-                    f"• 손절가 (-50pt): {to_hts(sw_sl, state)}\n"
-                    f"• 1차 본절 (+40pt): {to_hts(sw_be, state)} 도달 시 +5pt 이동\n"
+                    f"• 손절가 (-60pt): {to_hts(sw_sl, state)}\n"
+                    f"• 1차 본절 (+35pt): {to_hts(sw_be, state)} 도달 시 +5pt 이동\n"
                     f"• 2차 추적 (+80pt): {to_hts(sw_tr, state)} 이후 고/저점 -35pt"
                 )
                 ok = send_reliable(msg_sw, state)
@@ -1153,18 +1153,18 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if src_tag == "gosutop":
             state["basis_offset"] = 0.0
     entry = round_tick(c)
-    sl = round_tick(entry - 50.0) if sig_dir == "LONG" else round_tick(entry + 50.0)
-    be_t = round_tick(entry + 40.0) if sig_dir == "LONG" else round_tick(entry - 40.0)
+    sl = round_tick(entry - 60.0) if sig_dir == "LONG" else round_tick(entry + 60.0)
+    be_t = round_tick(entry + 35.0) if sig_dir == "LONG" else round_tick(entry - 35.0)
     tr_t = round_tick(entry + 80.0) if sig_dir == "LONG" else round_tick(entry - 80.0)
     badge = "🟢 롱 진입 (매수)" if sig_dir == "LONG" else "🔴 숏 진입 (매도)"
-    risk_1h = int(round(50.0 * 20.0 * USD_KRW))
+    risk_1h = int(round(60.0 * 20.0 * USD_KRW))
     msg = (
         f"⏱️ [1시간봉 데이스윙 신호] {badge}\n"
         f"━━━━━━━━━━━━━━\n"
         f"• 권장 수량: NQ (일반 나스닥) 1계약 고정 (손절 약 {risk_1h:,}원)\n"
         f"• 진입가 (HTS 기준): {to_hts(entry, state)}\n"
-        f"• 손절가 (-50pt): {to_hts(sl, state)}\n"
-        f"• 1차 본절 (+40pt): {to_hts(be_t, state)} 도달 시 +5pt 이동\n"
+        f"• 손절가 (-60pt): {to_hts(sl, state)}\n"
+        f"• 1차 본절 (+35pt): {to_hts(be_t, state)} 도달 시 +5pt 이동\n"
         f"• 2차 추적 (+80pt): {to_hts(tr_t, state)} 이후 고/저점 -35pt\n"
         f"• 손절 시 반대 방향 즉시 스위칭 적용\n"
         f"━━━━━━━━━━━━━━\n"
