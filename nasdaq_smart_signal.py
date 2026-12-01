@@ -327,7 +327,10 @@ def _parse_margin_krw(text: str) -> int | None:
     return int(num)
 
 
+_POLL_NET_ERR_COUNT = 0
+
 def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
+    global _POLL_NET_ERR_COUNT
     token = TELEGRAM_BOT_TOKEN.strip()
     chat_id = TELEGRAM_CHAT_ID.strip()
     if not token or not chat_id:
@@ -519,8 +522,13 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     send_telegram("❓ 최소 10만원 이상으로 입력해 주세요. (예: 증거금 40 또는 300만원)")
         if updates:
             save_bot_state(state)
+        _POLL_NET_ERR_COUNT = 0
     except Exception as exc:
         print(f"[명령 처리 오류] {exc}")
+        _POLL_NET_ERR_COUNT += 1
+        if _POLL_NET_ERR_COUNT >= 5:
+            print("♻️ [자가 복구] 네트워크 오류 5회 연속 발생 -> 5초 후 자동 재시작합니다.")
+            sys.exit(1)
 
 
 # ---------------- TradingView 무료 0초 실시간 WebSocket ----------------
@@ -1833,7 +1841,7 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
                 send_telegram("✅ 현재 이미 최신 버전입니다.")
             return
         bname = backup_current_script()
-        subprocess.run(["git", "-C", BASE_DIR, "pull", "--ff-only", "origin", "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", "origin/main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
         if force:
             msg = "🔄 봇 코드 자동 업데이트 완료\n"
             if bname:
