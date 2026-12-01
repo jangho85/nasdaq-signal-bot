@@ -293,7 +293,8 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
     try:
         with urllib.request.urlopen(url, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        for upd in data.get("result", []):
+        updates = data.get("result", [])
+        for upd in updates:
             state["last_update_id"] = max(state.get("last_update_id", 0), upd.get("update_id", 0))
             msg = upd.get("message") or {}
             if str(msg.get("chat", {}).get("id", "")) != chat_id:
@@ -316,7 +317,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "• 오프셋 43.5 : 봇 가격과 HTS 선물 가격 차이 수동 보정\n"
                     "• /도움 : 이 명령어 설명서 다시 보기\n"
                     "━━━━━━━━━━━━━━\n"
-                    "💡 매매 시간: 평일 밤 23:35 ~ 새벽 02:30 (지표발표일 22:45~)\n"
+                    "💡 매매 시간: 평일 밤 23:35 ~ 새벽 01:00 KST 고정\n"
                     "💡 손절 -30pt · +20pt 본절 이동 · +40pt부터 -15pt 추적"
                 )
             elif text in ("/업데이트", "업데이트", "/update"):
@@ -436,7 +437,8 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     )
                 else:
                     send_telegram("❓ 최소 10만원 이상으로 입력해 주세요. (예: 증거금 40 또는 300만원)")
-        save_bot_state(state)
+        if updates:
+            save_bot_state(state)
     except Exception as exc:
         print(f"[명령 처리 오류] {exc}")
 
@@ -996,19 +998,19 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if hit:
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
             log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True)
-            if pnl_pts < 0 and not sig1h.get("is_switch", False):
+            if pnl_pts < 0 and not sig1h.get("is_switch", False) and not (1 <= now_kst.hour < 8):
                 sw_dir = "SHORT" if dr == "LONG" else "LONG"
                 sw_entry = round_tick(cur_p)
                 sw_sl = round_tick(sw_entry + 50.0) if sw_dir == "SHORT" else round_tick(sw_entry - 50.0)
                 sw_be = round_tick(sw_entry - 40.0) if sw_dir == "SHORT" else round_tick(sw_entry + 40.0)
                 sw_tr = round_tick(sw_entry - 80.0) if sw_dir == "SHORT" else round_tick(sw_entry + 80.0)
                 badge = "🔴 숏 진입 (매도)" if sw_dir == "SHORT" else "🟢 롱 진입 (매수)"
-                risk_1h = int(round(50.0 * 2.0 * USD_KRW))
+                risk_1h = int(round(50.0 * 20.0 * USD_KRW))
                 msg_sw = (
                     f"🔄 [1시간봉 즉시 스위칭] {badge}\n"
                     f"사유: 직전(-50pt) 가짜 돌파 손절 → 반대 추세 전환\n"
                     f"━━━━━━━━━━━━━━\n"
-                    f"• 권장 수량: MNQ 1계약 고정 (손절 약 {risk_1h:,}원)\n"
+                    f"• 권장 수량: NQ (일반 나스닥) 1계약 고정 (손절 약 {risk_1h:,}원)\n"
                     f"• 진입가 (HTS 기준): {to_hts(sw_entry, state)}\n"
                     f"• 손절가 (-50pt): {to_hts(sw_sl, state)}\n"
                     f"• 1차 본절 (+40pt): {to_hts(sw_be, state)} 도달 시 +5pt 이동\n"
@@ -1029,8 +1031,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         save_bot_state(state)
         return
 
-    # 새벽 01:00 ~ 08:00 KST 사이에는 1시간봉 신규 진입 신호 차단
-    if 1 <= now_kst.hour < 8:
+    # 새벽 01:00 ~ 08:00 KST 차단 + 5분봉 활성 포지션 보유 시 1계약 고정 원칙으로 신규 진입 차단
+    if (1 <= now_kst.hour < 8) or state.get("active_signal") is not None:
         return
 
     s_date = (now_kst - timedelta(hours=8)).date().isoformat()
@@ -1093,11 +1095,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     be_t = round_tick(entry + 40.0) if sig_dir == "LONG" else round_tick(entry - 40.0)
     tr_t = round_tick(entry + 80.0) if sig_dir == "LONG" else round_tick(entry - 80.0)
     badge = "🟢 롱 진입 (매수)" if sig_dir == "LONG" else "🔴 숏 진입 (매도)"
-    risk_1h = int(round(50.0 * 2.0 * USD_KRW))
+    risk_1h = int(round(50.0 * 20.0 * USD_KRW))
     msg = (
         f"⏱️ [1시간봉 데이스윙 신호] {badge}\n"
         f"━━━━━━━━━━━━━━\n"
-        f"• 권장 수량: MNQ 1계약 고정 (손절 약 {risk_1h:,}원)\n"
+        f"• 권장 수량: NQ (일반 나스닥) 1계약 고정 (손절 약 {risk_1h:,}원)\n"
         f"• 진입가 (HTS 기준): {to_hts(entry, state)}\n"
         f"• 손절가 (-50pt): {to_hts(sl, state)}\n"
         f"• 1차 본절 (+40pt): {to_hts(be_t, state)} 도달 시 +5pt 이동\n"
@@ -1134,7 +1136,8 @@ def fetch_latest_price(prefer_source: str | None = None) -> float | None:
             return None
         p_g = GOSUTOP_FEED.fetch_latest_price()
         if p_g is None:
-            GOSUTOP_FEED.token = None
+            GOSUTOP_FEED.logged_in = False
+            GOSUTOP_FEED.login(force=True)
             p_g = GOSUTOP_FEED.fetch_latest_price()
             if p_g is None:
                 _notify_gosutop_drop("실시간 포지션 감시 중 시세 응답 없음")
@@ -1146,7 +1149,8 @@ def fetch_latest_price(prefer_source: str | None = None) -> float | None:
         p_g = GOSUTOP_FEED.fetch_latest_price()
         if p_g is not None:
             return p_g
-        GOSUTOP_FEED.token = None
+        GOSUTOP_FEED.logged_in = False
+        GOSUTOP_FEED.login(force=True)
         p_g = GOSUTOP_FEED.fetch_latest_price()
         if p_g is not None:
             return p_g
@@ -1675,7 +1679,7 @@ def send_trade_log_telegram(caption: str = "📄 오늘 매매 로그 (trade_log
         ]
         body = b"".join(parts)
         req = urllib.request.Request(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument",
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
             data=body,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST",
@@ -1795,9 +1799,10 @@ def main() -> None:
             last_bias_refresh = now
 
         if now.hour == 6 and 5 <= now.minute <= 20 and state.get("last_log_sync_date") != today:
-            state["last_log_sync_date"] = today
-            save_bot_state(state)
-            send_trade_log_telegram(f"📄 [{today}] 간밤 매매 로그 (trade_log.csv)")
+            ok_log, _ = send_trade_log_telegram(f"📄 [{today}] 간밤 매매 로그 (trade_log.csv)")
+            if ok_log:
+                state["last_log_sync_date"] = today
+                save_bot_state(state)
 
         try:
             process_1h_dayswing(now, state)
@@ -1978,7 +1983,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
 
-        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2:
+        elif in_trading_window(now) and state.get("active_1h_signal") is None and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2:
             try:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])

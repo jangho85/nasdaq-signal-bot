@@ -127,9 +127,12 @@ def adx_series(bars: list[dict], n: int = 14) -> list[float]:
 
 
 def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
-    """일봉 마감 기준 ADX >= 20 추세장 내 20일선 지정가 대기 신호 산출."""
-    if len(dbars) < 70:
+    """일봉 마감 기준 ADX >= 20 추세장 내 20일선 지정가 대기 신호 산출 (미마감 오늘 일봉 제외)."""
+    if len(dbars) < 71:
         return None
+    # 마지막 봉이 오늘(진행 중) 일봉이면 제외해 데이터 누수·리페인트 방지
+    if dbars[-1]["time"].date() >= datetime.now(timezone(timedelta(hours=9))).date():
+        dbars = dbars[:-1]
     d_closes = [b["c"] for b in dbars]
     ema20 = ema_series(d_closes, 20)
     ema60 = ema_series(d_closes, 60)
@@ -257,7 +260,7 @@ def check_and_notify() -> None:
             f"• 본절 이동가: {sw['be_trigger']:,.2f} (+2×ATR 도달 시)\n"
             f"• 트레일링 시작: {sw['trail_trigger']:,.2f} (+3×ATR 이후 1.5×ATR 추적)\n"
             f"• 근거: {sw['reason']}\n"
-            f"• 주의: FOMC·CPI 발표 전날엔 진입 보류 / MNQ 1계약 권장"
+            f"• 주의: FOMC·CPI 발표 전날엔 진입 보류 / NQ (일반 나스닥) 1계약 고정"
         )
         if send_telegram(msg):
             state["last_swing"] = f"{sw['time']}_{sw['side']}"
@@ -272,7 +275,7 @@ def check_and_notify() -> None:
             f"• 지정가 진입: {lg['limit_entry']:,.2f}\n"
             f"• 참고 방어선: {lg['sl_ref']:,.2f}\n"
             f"• 청산 기준: {lg['exit_rule']}\n"
-            f"• 권장: MNQ(마이크로) 1계약 (만기 전 롤오버)"
+            f"• 권장: NQ (일반 나스닥) 1계약 고정 (만기 전 롤오버)"
         )
         if send_telegram(msg):
             state["last_long"] = f"{lg['time']}_{lg['side']}"
