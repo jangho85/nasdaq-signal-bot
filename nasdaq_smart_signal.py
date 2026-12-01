@@ -162,11 +162,12 @@ def round_tick(price: float, tick: float = 0.25) -> float:
     return round(round(price / tick) * tick, 2)
 
 
-def entry_confirm_markup(kind: str) -> dict:
+def entry_confirm_markup(kind: str, signal_id: str = "") -> dict:
+    suffix = f"{kind}:{signal_id}" if signal_id else kind
     return {
         "inline_keyboard": [[
-            {"text": "✅ Yes (진입했어요)", "callback_data": f"entry_yes:{kind}"},
-            {"text": "❌ No (패스)", "callback_data": f"entry_no:{kind}"},
+            {"text": "✅ Yes (진입했어요)", "callback_data": f"entry_yes:{suffix}"},
+            {"text": "❌ No (패스)", "callback_data": f"entry_no:{suffix}"},
         ]]
     }
 
@@ -368,24 +369,52 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     cb_data = cb.get("data", "")
                     cb_id = cb.get("id", "")
                     mid = int(cb_msg.get("message_id", 0) or 0)
-                    if cb_data == "entry_yes:5m":
-                        _answer_callback(cb_id, "진입 확인됨!")
-                        _clear_inline_buttons(chat_id, mid)
-                        send_telegram("✅ [5분봉 단타 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
-                    elif cb_data == "entry_no:5m":
-                        state["active_signal"] = None
-                        _answer_callback(cb_id, "패스 처리됨!")
-                        _clear_inline_buttons(chat_id, mid)
-                        send_telegram("❌ [5분봉 패스 처리] 포지션 잠금을 풀었어요. 다음 새 신호를 기다립니다.")
-                    elif cb_data == "entry_yes:1h":
-                        _answer_callback(cb_id, "1시간봉 진입 확인됨!")
-                        _clear_inline_buttons(chat_id, mid)
-                        send_telegram("✅ [1시간봉 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
-                    elif cb_data == "entry_no:1h":
-                        state["active_1h_signal"] = None
-                        _answer_callback(cb_id, "1시간봉 패스 처리됨!")
-                        _clear_inline_buttons(chat_id, mid)
-                        send_telegram("❌ [1시간봉 패스 처리] 포지션 잠금을 풀었어요. 5분봉·1시간봉 다음 신호를 정상 수신합니다.")
+                    if cb_data.startswith("entry_yes:5m"):
+                        parts_cb = cb_data.split(":")
+                        btn_sid = parts_cb[2] if len(parts_cb) >= 3 else ""
+                        act_5m = state.get("active_signal")
+                        if not act_5m or (btn_sid and act_5m.get("signal_id") != btn_sid):
+                            _answer_callback(cb_id, "이미 종료되거나 만료된 신호입니다.")
+                            _clear_inline_buttons(chat_id, mid)
+                        else:
+                            _answer_callback(cb_id, "진입 확인됨!")
+                            _clear_inline_buttons(chat_id, mid)
+                            send_telegram("✅ [5분봉 단타 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
+                    elif cb_data.startswith("entry_no:5m"):
+                        parts_cb = cb_data.split(":")
+                        btn_sid = parts_cb[2] if len(parts_cb) >= 3 else ""
+                        act_5m = state.get("active_signal")
+                        if not act_5m or (btn_sid and act_5m.get("signal_id") != btn_sid):
+                            _answer_callback(cb_id, "이미 만료된 옛날 신호라 현재 포지션은 유지합니다.")
+                            _clear_inline_buttons(chat_id, mid)
+                        else:
+                            state["active_signal"] = None
+                            _answer_callback(cb_id, "패스 처리됨!")
+                            _clear_inline_buttons(chat_id, mid)
+                            send_telegram("❌ [5분봉 패스 처리] 포지션 잠금을 풀었어요. 다음 새 신호를 기다립니다.")
+                    elif cb_data.startswith("entry_yes:1h"):
+                        parts_cb = cb_data.split(":")
+                        btn_sid = parts_cb[2] if len(parts_cb) >= 3 else ""
+                        act_1h = state.get("active_1h_signal")
+                        if not act_1h or (btn_sid and act_1h.get("signal_id") != btn_sid):
+                            _answer_callback(cb_id, "이미 종료되거나 만료된 1시간봉 신호입니다.")
+                            _clear_inline_buttons(chat_id, mid)
+                        else:
+                            _answer_callback(cb_id, "1시간봉 진입 확인됨!")
+                            _clear_inline_buttons(chat_id, mid)
+                            send_telegram("✅ [1시간봉 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
+                    elif cb_data.startswith("entry_no:1h"):
+                        parts_cb = cb_data.split(":")
+                        btn_sid = parts_cb[2] if len(parts_cb) >= 3 else ""
+                        act_1h = state.get("active_1h_signal")
+                        if not act_1h or (btn_sid and act_1h.get("signal_id") != btn_sid):
+                            _answer_callback(cb_id, "이미 만료된 옛날 1시간봉 신호라 현재 포지션은 유지합니다.")
+                            _clear_inline_buttons(chat_id, mid)
+                        else:
+                            state["active_1h_signal"] = None
+                            _answer_callback(cb_id, "1시간봉 패스 처리됨!")
+                            _clear_inline_buttons(chat_id, mid)
+                            send_telegram("❌ [1시간봉 패스 처리] 포지션 잠금을 풀었어요. 5분봉·1시간봉 다음 신호를 정상 수신합니다.")
                     elif cb_data == "entry_yes:test":
                         _answer_callback(cb_id, "테스트 Yes 눌림!")
                         _clear_inline_buttons(chat_id, mid)
@@ -1217,11 +1246,13 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         f"근거: {reason_1h}\n\n"
         f"❓ 진입하셨나요?"
     )
-    ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("1h"))
+    sig_id_1h = str(int(time.time()))
+    ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("1h", sig_id_1h))
     log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok)
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
     state["active_1h_signal"] = {
+        "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
         "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False,
     }
@@ -1769,10 +1800,10 @@ def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = Non
             if c is not None:
                 nq_ts, nq_price = t, float(c)
                 break
-        # 1순위: 야후 완료 1분봉과 정확히 같은 시각(90초 이내)의 OANDA 1분봉 비교 (10분 지연에도 오차 0!)
+        # 1순위: 야후 완료 1분봉과 정확히 같은 시각(15초 이내)의 OANDA 1분봉 비교
         if nq_price is not None and bars_tv:
             matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - nq_ts))
-            if abs(matched["dt"].timestamp() - nq_ts) <= 90:
+            if abs(matched["dt"].timestamp() - nq_ts) <= 15:
                 diff = round_tick(nq_price - matched["close"])
                 if 0.0 <= diff <= 110.0:
                     return diff
@@ -1872,7 +1903,7 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
 def main() -> None:
     print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
     state = load_bot_state()
-    if state.get("active_signal") is None:
+    if state.get("active_signal") is None and state.get("active_1h_signal") is None:
         try:
             _, init_feed = fetch_5m_bars()
             init_src = classify_feed_source(init_feed)
@@ -2176,10 +2207,12 @@ def main() -> None:
                         f"❓ 진입하셨나요?"
                     )
                     print("\n" + msg)
-                    ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("5m"))
+                    sig_id_5m = str(int(time.time()))
+                    ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("5m", sig_id_5m))
                     log_trade_event("ENTRY", sig["raw_dir"], sig["entry"], state, sl_oanda=sig["sl"], telegram_ok=ok, note=f"{sig['regime']} | {sig['strategy']}")
                     last_heartbeat_ts = time.time()
                     state["active_signal"] = {
+                        "signal_id": sig_id_5m,
                         "dir": sig["raw_dir"], "entry": sig["entry"], "sl": sig["sl"],
                         "last_notified_sl": sig["sl"], "peak": sig["entry"],
                         "be_notified": False, "is_switch": False,

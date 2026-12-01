@@ -10,6 +10,7 @@ while true; do
     mkdir -p backups
     TS=$(date +%Y%m%d_%H%M%S)
     cp nasdaq_smart_signal.py "backups/nasdaq_smart_signal_${TS}.py"
+    [ -f nasdaq_swing_long.py ] && cp nasdaq_swing_long.py "backups/nasdaq_swing_long_${TS}.py"
     echo "💾 기존 파일 백업 완료: backups/nasdaq_smart_signal_${TS}.py"
     git reset --hard origin/main >/dev/null 2>&1 || echo "⚠️ 업데이트 실패 (기존 코드로 실행)"
   fi

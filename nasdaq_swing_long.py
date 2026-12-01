@@ -195,6 +195,11 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
 
 
 def evaluate_long_signal(wbars: list[dict]) -> dict | None:
+    if len(wbars) >= 2:
+        now_et = datetime.now(ET).date()
+        week_monday = now_et - timedelta(days=now_et.weekday())
+        if wbars[-1]["time"].date() >= week_monday:
+            wbars = wbars[:-1]  # 주중 미완성 주봉 제외 (마감된 주봉만 평가)
     if len(wbars) < 35:
         return None
     w_closes = [b["c"] for b in wbars]
@@ -246,6 +251,24 @@ def check_and_notify() -> None:
         except Exception:
             state = {}
 
+    if len(wbars) >= 35:
+        w_eval = wbars[:-1] if wbars[-1]["time"].date() >= (datetime.now(ET).date() - timedelta(days=datetime.now(ET).date().weekday())) else wbars
+        w_closes = [b["c"] for b in w_eval]
+        w_ema10 = ema_series(w_closes, 10)
+        lp = state.get("long_pos")
+        if lp and len(w_eval) >= 2:
+            wi = len(w_eval) - 1
+            w_key = w_eval[wi]["time"].strftime("%Y-%m-%d")
+            if state.get("last_long_exit") != w_key:
+                if lp["side"] == "LONG" and w_eval[wi]["c"] < w_ema10[wi] and w_eval[wi - 1]["c"] < w_ema10[wi - 1]:
+                    send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)")
+                    state["long_pos"] = None
+                    state["last_long_exit"] = w_key
+                elif lp["side"] == "SHORT" and w_eval[wi]["c"] > w_ema10[wi] and w_eval[wi - 1]["c"] > w_ema10[wi - 1]:
+                    send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 회복 확인\n• 숏 장기 포지션 정리 기준 도달 ({w_key} 마감)")
+                    state["long_pos"] = None
+                    state["last_long_exit"] = w_key
+
     sw = evaluate_swing_signal(dbars)
     lg = evaluate_long_signal(wbars)
 
@@ -267,6 +290,7 @@ def check_and_notify() -> None:
         print("SWING_SIGNAL:", sw)
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
+        state["long_pos"] = {"side": lg["side"], "time": lg["time"], "entry": lg["limit_entry"]}
         badge = "🟢 롱(매수) 지정가 대기" if lg["side"] == "LONG" else "🔴 숏(매도) 지정가 대기"
         msg = (
             f"🏔️ [{lg['horizon']} 신호] {badge}\n"
@@ -347,10 +371,10 @@ def backtest_5y() -> None:
         if not pos and not pending_order and adx14[i] >= 20.0 and (abs(ema20[i] - ema60[i]) / ema60[i] * 100.0 if ema60[i] else 0.0) <= 4.5:
             if ema20[i] > ema60[i] and (dbars[i - 1]["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005) and b["c"] > ema20[i] and b["c"] > b["o"]:
                 lim = min(b["c"], ema20[i])
-                pending_order = {"dir": 1, "limit": lim, "sl": lim - 1.5 * a, "a": a, "created": i}
+                pending_order = {"dir": 1, "limit": lim, "sl": lim - 2.0 * a, "a": a, "created": i}
             elif ema20[i] < ema60[i] and (dbars[i - 1]["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995) and b["c"] < ema20[i] and b["c"] < b["o"]:
                 lim = max(b["c"], ema20[i])
-                pending_order = {"dir": -1, "limit": lim, "sl": lim + 1.5 * a, "a": a, "created": i}
+                pending_order = {"dir": -1, "limit": lim, "sl": lim + 2.0 * a, "a": a, "created": i}
 
     w_closes = [b["c"] for b in wbars]
     w_ema10 = ema_series(w_closes, 10)
