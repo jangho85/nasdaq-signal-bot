@@ -249,7 +249,7 @@ def check_and_notify() -> None:
             f"🌊 [{sw['horizon']}] {badge}\n"
             f"━━━━━━━━━━━━━━\n"
             f"• 기준일: {sw['time']} (종가 {sw['close']:,.2f})\n"
-            f"• 지정가 진입: {sw['limit_entry']:,.2f} (2일 내 안 오면 패스)\n"
+            f"• 지정가 진입: {sw['limit_entry']:,.2f} (2일 내 체결 안 되면 직접 주문 취소)\n"
             f"• 손절가: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
             f"• 본절 이동가: {sw['be_trigger']:,.2f} (+2×ATR 도달 시)\n"
             f"• 트레일링 시작: {sw['trail_trigger']:,.2f} (+3×ATR 이후 1.5×ATR 추적)\n"

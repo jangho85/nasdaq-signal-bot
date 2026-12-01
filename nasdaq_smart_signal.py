@@ -1008,6 +1008,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         save_bot_state(state)
         return
 
+    # 새벽 01:00 ~ 08:00 KST 사이에는 1시간봉 신규 진입 신호 차단
+    if 1 <= now_kst.hour < 8:
+        return
+
     s_date = (now_kst - timedelta(hours=8)).date().isoformat()
     if state.get("last_1h_trade_date") == s_date:
         return
