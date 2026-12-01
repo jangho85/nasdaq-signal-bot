@@ -110,7 +110,7 @@ TRAIL_NOTIFY_STEP = 5.0  # 트레일링 손절선이 최소 5pt 이상 변할 �
 STALE_BAR_SEC = 900      # 마지막 봉이 15분 이상 오래되면 휴장/피드 정지로 보고 신호 보류
 VOLUME_MULT = 1.1
 MAX_TRADES_PER_DAY = 3
-ALLOW_INSTANT_SWITCH = True
+ALLOW_INSTANT_SWITCH = False
 CHECK_INTERVAL_SEC = 30
 
 US_MARKET_HOLIDAYS = {"2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15"}
@@ -246,9 +246,9 @@ def calc_position_plan(margin_krw: int, consec_losses: int = 0) -> dict:
     risk_pct = (risk_per_trade / max(1, margin_krw)) * 100.0
 
     mode_code = "STANDARD"
-    mode_name = "⚡ 일반 NQ 1계약 고정 (거래량 1.3배 · 스위칭 ON)"
+    mode_name = "⚡ 일반 NQ 1계약 고정 (거래량 1.3배 · 스위칭 OFF)"
     vol_mult = 1.3
-    allow_switch = True
+    allow_switch = False
     partial_tp = False
 
     return {
