@@ -1673,8 +1673,16 @@ def sync_trade_log_to_github() -> tuple[bool, str]:
             return True, "✅ trade_log.csv는 이미 최신 상태입니다."
         subprocess.run(["git", "-C", BASE_DIR, "add", "trade_log.csv"], check=True, timeout=10)
         ts_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
-        subprocess.run(["git", "-C", BASE_DIR, "commit", "-m", f"Sync trade_log.csv ({ts_str} KST)"], check=True, timeout=10)
-        subprocess.run(["git", "-C", BASE_DIR, "push", "origin", "main"], check=True, timeout=25)
+        cm = subprocess.run(
+            ["git", "-C", BASE_DIR, "-c", "user.name=NasBot", "-c", "user.email=bot@nasdaq.local",
+             "commit", "-m", f"Sync trade_log.csv ({ts_str} KST)"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if cm.returncode != 0:
+            return False, f"⚠️ commit 실패: {(cm.stderr or cm.stdout).strip()}"
+        ps = subprocess.run(["git", "-C", BASE_DIR, "push", "origin", "main"], capture_output=True, text=True, timeout=25)
+        if ps.returncode != 0:
+            return False, f"⚠️ push 실패 (GitHub 로그인/토큰 확인 필요): {(ps.stderr or ps.stdout).strip()}"
         return True, f"📤 trade_log.csv GitHub 자동 동기화 완료! ({ts_str})"
     except Exception as e:
         return False, f"⚠️ trade_log.csv 동기화 실패: {e}"
