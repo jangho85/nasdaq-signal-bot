@@ -16,8 +16,10 @@ import sys
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 KST = timezone(timedelta(hours=9))
+ET = ZoneInfo("America/New_York")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 SWING_STATE_FILE = os.path.join(BASE_DIR, "swing_state.json")
