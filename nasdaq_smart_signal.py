@@ -236,30 +236,20 @@ def save_bot_state(state: dict) -> None:
 
 
 def calc_position_plan(margin_krw: int, consec_losses: int = 0) -> dict:
-    if margin_krw >= 15000000:
-        product = "NQ (일반 나스닥)"
-        pt_value_krw = 20 * USD_KRW
-    else:
-        product = "MNQ (마이크로 나스닥)"
-        pt_value_krw = 2 * USD_KRW
+    # 재호님 고정 원칙: 일반 NQ 1계약 고정 (다계약·물타기 절대 금지)
+    product = "NQ (일반 나스닥)"
+    pt_value_krw = 20 * USD_KRW
 
     qty = 1
     reduced = False
     risk_per_trade = int(SL_POINTS * pt_value_krw * qty)
     risk_pct = (risk_per_trade / max(1, margin_krw)) * 100.0
 
-    if margin_krw < 2000000:
-        mode_code = "DEFENSE"
-        mode_name = "🛡️ 초소액 방어 모드 (1계약 고정 · 거래량 1.3배 · 스위칭 OFF)"
-        vol_mult = 1.3
-        allow_switch = False
-        partial_tp = False
-    else:
-        mode_code = "STANDARD"
-        mode_name = "⚡ 표준 균형 모드 (1계약 고정 · 거래량 1.1배 · 스위칭 ON)"
-        vol_mult = 1.1
-        allow_switch = True
-        partial_tp = False
+    mode_code = "STANDARD"
+    mode_name = "⚡ 일반 NQ 1계약 고정 (거래량 1.3배 · 스위칭 ON)"
+    vol_mult = 1.3
+    allow_switch = True
+    partial_tp = False
 
     return {
         "product": product,
@@ -447,8 +437,8 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 else:
                     send_telegram("❓ 최소 10만원 이상으로 입력해 주세요. (예: 증거금 40 또는 300만원)")
         save_bot_state(state)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[명령 처리 오류] {exc}")
 
 
 # ---------------- TradingView 무료 0초 실시간 WebSocket ----------------
@@ -910,10 +900,10 @@ def run_gosutop_backtest(state: dict) -> str:
 
 def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
     if prefer_source != "oanda" and GOSUTOP_FEED.configured():
-        bars_g = GOSUTOP_FEED.fetch_bars(interval="5m", limit=150)
+        bars_g = GOSUTOP_FEED.fetch_bars(interval="5m", limit=400)
         if bars_g and len(bars_g) >= 70:
             return bars_g, "고수탑 실시간 (NQ)"
-    bars_tv = fetch_tv_bars(timeframe="5", count=150)
+    bars_tv = fetch_tv_bars(timeframe="5", count=400)
     if bars_tv and len(bars_tv) >= 70:
         return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
     return fetch_yahoo_bars("5m", 5), "Yahoo(백업)"
@@ -1225,7 +1215,8 @@ def compute_indicators(bars: list[dict]) -> None:
             ema20 = c * k20 + ema20 * (1.0 - k20)
             ema60 = c * k60 + ema60 * (1.0 - k60)
 
-        b_date = b["dt"].date()
+        dt_et = to_et(b["dt"])
+        b_date = dt_et.date() if (dt_et.hour > 9 or (dt_et.hour == 9 and dt_et.minute >= 30)) else (dt_et.date() - timedelta(days=1))
         if cur_date != b_date:
             cur_date = b_date
             cum_pv = cum_vol = 0.0
@@ -1492,6 +1483,17 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         if direction == "SHORT" and vwap >= vwap_prev3:
             return None
 
+    # 클로드+Jev 검증(엄격 PF 4.85, MDD -161만 원): 진입봉 몸통 50%↑ + 종가 위치 상위 35% 필터
+    bar_rng = max(0.001, high_p - low_p)
+    b_ratio = abs(price - open_p) / bar_rng
+    c_pos = (price - low_p) / bar_rng
+    if b_ratio < 0.50:
+        return None
+    if direction == "LONG" and c_pos < 0.65:
+        return None
+    if direction == "SHORT" and c_pos > 0.35:
+        return None
+
     entry = round_tick(price)
     candle_rng = max(0.0, high_p - low_p)
     body_ratio = (abs(price - open_p) / candle_rng) if candle_rng > 0 else 0.0
@@ -1523,15 +1525,9 @@ def in_trading_window(now_kst: datetime) -> bool:
     day = et.strftime("%Y-%m-%d")
     if et.weekday() >= 5 or day in US_MARKET_HOLIDAYS:
         return False
-    # 재호님 실전 시간: 본장 개장(23:35 KST) ~ 새벽 01:00 KST (ET 09:35~11:00)
+    # 재호님 실전 시간 고정: 23:35 ~ 01:00 KST (조기 지표 발표일 예외 제거)
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
-    if not (kst_hhmm >= 2230 or kst_hhmm <= 100):
-        return False
-    hhmm = et.hour * 100 + et.minute
-    in_golden = 935 <= hhmm <= 1100
-    ev = MACRO_EVENTS_ET.get(day)
-    in_post_news = 845 <= hhmm <= 930 and ev is not None and ev["type"] == "DATA_0830"
-    return in_golden or in_post_news
+    return kst_hhmm >= 2335 or kst_hhmm <= 100
 
 
 def score_signal_with_jev(sig: dict, h1_ok: bool, h4_ok: bool) -> str:
@@ -1785,14 +1781,17 @@ def main() -> None:
         if (now - last_bias_refresh).total_seconds() >= 1800:
             cached_bias = get_global_bias()
             if state.get("active_signal") is None:
-                _, cur_feed = fetch_5m_bars()
-                cur_src = "gosutop" if cur_feed.startswith("고수탑") else "oanda"
-                state["price_source"] = cur_src
-                if cur_src == "gosutop":
-                    state["basis_offset"] = 0.0
-                elif not state.get("manual_offset", False):
-                    state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
-                save_bot_state(state)
+                try:
+                    _, cur_feed = fetch_5m_bars()
+                    cur_src = "gosutop" if cur_feed.startswith("고수탑") else "oanda"
+                    state["price_source"] = cur_src
+                    if cur_src == "gosutop":
+                        state["basis_offset"] = 0.0
+                    elif not state.get("manual_offset", False):
+                        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+                    save_bot_state(state)
+                except Exception as exc:
+                    print(f"[시세 갱신 오류] {exc}")
             last_bias_refresh = now
 
         if now.hour == 6 and 5 <= now.minute <= 20 and state.get("last_log_sync_date") != today:
@@ -1827,11 +1826,11 @@ def main() -> None:
                     )
 
         if now.hour == 23 and now.minute >= 30 and state.get("swing_notified_date") != today:
-            state["swing_notified_date"] = today
-            save_bot_state(state)
             try:
                 import nasdaq_swing_long as sl_mod
                 sl_mod.check_and_notify()
+                state["swing_notified_date"] = today
+                save_bot_state(state)
             except Exception as exc:
                 print(f"[스윙·장기 알림 오류] {exc}")
 
@@ -1929,7 +1928,7 @@ def main() -> None:
                         state["consec_losses"] = state.get("consec_losses", 0) + 1 if pnl_pts < 0 else 0
                         if pnl_pts < 0:
                             state["daily_losses"] = int(state.get("daily_losses", 0)) + 1
-                        if pnl_pts < 0 and ALLOW_INSTANT_SWITCH and cur_plan["allow_switch"] and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2 and not active_signal.get("is_switch", False):
+                        if pnl_pts < 0 and ALLOW_INSTANT_SWITCH and cur_plan["allow_switch"] and in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2 and not active_signal.get("is_switch", False):
                             trades_today += 1
                             state["trades_today"] = trades_today
                             sw_dir = "SHORT" if dr == "LONG" else "LONG"
@@ -2020,7 +2019,7 @@ def main() -> None:
                         f"• 진입가 (HTS 기준): {to_hts(sig['entry'], state)}\n"
                         f"• 손절가 (-30pt): {to_hts(sig['sl'], state)}\n"
                         f"• 1차 본절 (+20pt): {to_hts(sig['be_trigger'], state)} 도달 시 +2pt 이동\n"
-                        f"• 2차 추적 (+40pt): {to_hts(sig['trail_start'], state)} 이후 고/저점 -20pt\n"
+                        f"• 2차 추적 (+40pt): {to_hts(sig['trail_start'], state)} 이후 고/저점 -15pt\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"근거: {sig['regime']} · {sig['strategy']}\n"
                         f"흐름: {sig['bias']}"
@@ -2033,6 +2032,7 @@ def main() -> None:
                         "dir": sig["raw_dir"], "entry": sig["entry"], "sl": sig["sl"],
                         "last_notified_sl": sig["sl"], "peak": sig["entry"],
                         "be_notified": False, "is_switch": False,
+                        "source": sig_src,
                     }
                     save_bot_state(state)
                     time.sleep(2)

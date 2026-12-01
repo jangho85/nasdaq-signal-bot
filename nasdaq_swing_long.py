@@ -24,14 +24,17 @@ SWING_STATE_FILE = os.path.join(BASE_DIR, "swing_state.json")
 
 
 def load_tg_config() -> tuple[str, str]:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 c = json.load(f)
-            return str(c.get("telegram_bot_token", "")), str(c.get("telegram_chat_id", ""))
+            token = str(c.get("TELEGRAM_BOT_TOKEN") or c.get("telegram_bot_token") or token)
+            chat_id = str(c.get("TELEGRAM_CHAT_ID") or c.get("telegram_chat_id") or chat_id)
         except Exception:
             pass
-    return "", ""
+    return token, chat_id
 
 
 def send_telegram(msg: str) -> bool:
