@@ -317,6 +317,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "━━━━━━━━━━━━━━\n"
                     "• /상태 : 현재 증거금·계약수·시세 출처·글로벌 흐름 확인\n"
                     "• /업데이트 : 최신 코드 확인 및 자동 백업·적용\n"
+                    "• /로그동기화 : 오늘 매매 로그(trade_log.csv) 즉시 GitHub 전송\n"
                     "• /백업 : 저장된 백업 파일 목록 보기\n"
                     "• /고수탑 이메일 비밀번호 : 고수탑 실시간 NQ 시세 연동 (해제: /고수탑 해제)\n"
                     "• /jev API키 : Jev AI 실시간 진입 확률 채점 연동 (해제: /jev 해제)\n"
@@ -330,6 +331,9 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 )
             elif text in ("/업데이트", "업데이트", "/update"):
                 check_and_auto_update(force=True, active_signal=None)
+            elif text in ("/로그동기화", "로그동기화", "/sync"):
+                ok, msg_s = sync_trade_log_to_github()
+                send_telegram(msg_s)
             elif text in ("/백업", "백업", "/backup"):
                 files = sorted(os.listdir(BACKUP_DIR), reverse=True) if os.path.isdir(BACKUP_DIR) else []
                 if not files:
@@ -1656,6 +1660,26 @@ def to_hts(price: float, state: dict) -> float:
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 LAST_UPDATE_CHECK = 0.0
 
+def sync_trade_log_to_github() -> tuple[bool, str]:
+    """태블릿의 trade_log.csv를 GitHub에 안전하게 동기화(푸시)한다."""
+    if not os.path.exists(TRADE_LOG_FILE):
+        return False, "📄 아직 생성된 trade_log.csv 파일이 없습니다."
+    if not os.path.isdir(os.path.join(BASE_DIR, ".git")):
+        return False, "⚠️ GitHub 저장소 폴더가 아닙니다."
+    try:
+        subprocess.run(["git", "-C", BASE_DIR, "pull", "--rebase", "origin", "main"], capture_output=True, text=True, timeout=20)
+        st = subprocess.run(["git", "-C", BASE_DIR, "status", "--porcelain", "trade_log.csv"], capture_output=True, text=True, timeout=10)
+        if not st.stdout.strip():
+            return True, "✅ trade_log.csv는 이미 최신 상태입니다."
+        subprocess.run(["git", "-C", BASE_DIR, "add", "trade_log.csv"], check=True, timeout=10)
+        ts_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+        subprocess.run(["git", "-C", BASE_DIR, "commit", "-m", f"Sync trade_log.csv ({ts_str} KST)"], check=True, timeout=10)
+        subprocess.run(["git", "-C", BASE_DIR, "push", "origin", "main"], check=True, timeout=25)
+        return True, f"📤 trade_log.csv GitHub 자동 동기화 완료! ({ts_str})"
+    except Exception as e:
+        return False, f"⚠️ trade_log.csv 동기화 실패: {e}"
+
+
 def backup_current_script() -> str | None:
     try:
         os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -1758,6 +1782,13 @@ def main() -> None:
                     state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
                 save_bot_state(state)
             last_bias_refresh = now
+
+        if now.hour == 6 and 5 <= now.minute <= 20 and state.get("last_log_sync_date") != today:
+            state["last_log_sync_date"] = today
+            save_bot_state(state)
+            ok, msg_s = sync_trade_log_to_github()
+            if ok:
+                print(msg_s)
 
         try:
             process_1h_dayswing(now, state)
