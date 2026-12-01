@@ -1150,8 +1150,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     src_tag = "gosutop" if feed_src.startswith("고수탑") else "oanda"
     if state.get("active_signal") is None:
         state["price_source"] = src_tag
-        if src_tag == "gosutop":
+        if src_tag in ("gosutop", "yahoo"):
             state["basis_offset"] = 0.0
+        elif not state.get("manual_offset", False):
+            state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
     entry = round_tick(c)
     sl = round_tick(entry - 60.0) if sig_dir == "LONG" else round_tick(entry + 60.0)
     be_t = round_tick(entry + 35.0) if sig_dir == "LONG" else round_tick(entry - 35.0)
@@ -1869,7 +1871,7 @@ def main() -> None:
             state["trade_date"] = today
             save_bot_state(state)
 
-        if (now - last_offset_refresh).total_seconds() >= 60:
+        if (now - last_offset_refresh).total_seconds() >= 15:
             if state.get("active_signal") is None and state.get("active_1h_signal") is None and not state.get("manual_offset", False):
                 try:
                     cur_src = state.get("price_source", "gosutop")
@@ -2094,8 +2096,8 @@ def main() -> None:
                     state["price_source"] = sig_src
                     if sig_src in ("gosutop", "yahoo"):
                         state["basis_offset"] = 0.0
-                    elif not state.get("manual_offset", False) and state.get("basis_offset", 0.0) == 0.0:
-                        state["basis_offset"] = fetch_nq_basis_offset(43.5, price_source="oanda")
+                    elif not state.get("manual_offset", False):
+                        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
                     trades_today += 1
                     state["trades_today"] = trades_today
                     state["last_signal_bar"] = sig.get("bar_time", "")
