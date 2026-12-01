@@ -1228,6 +1228,17 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
         sig_dir = "SHORT"
     if sig_dir is None:
+        rng_1h = float(last["high"]) - float(last["low"])
+        br_1h = abs(c - float(last["open"])) / rng_1h if rng_1h > 0 else 0.0
+        cpos_1h = (c - float(last["low"])) / rng_1h if rng_1h > 0 else 0.5
+        if br_1h >= 0.60:
+            if pc < float(prev["open"]) and c > float(prev["high"]) and last["ema20"] > last["ema60"] and cpos_1h >= 0.70:
+                sig_dir = "LONG"
+                reason_1h = "🔥 강한 반등 장악 (직전 음봉 돌파 + EMA20>60)"
+            elif pc > float(prev["open"]) and c < float(prev["low"]) and last["ema20"] < last["ema60"] and cpos_1h <= 0.30:
+                sig_dir = "SHORT"
+                reason_1h = "🔥 강한 하락 장악 (직전 양봉 이탈 + EMA20<60)"
+    if sig_dir is None:
         hh_d, hl_d = get_past_daily_sr_levels(ds[-1])
         if hl_d and any(last["low"] <= lv + 20 and c > lv and c > last["open"] and (c - last["open"]) >= 15 for lv in hl_d):
             sig_dir = "LONG"
