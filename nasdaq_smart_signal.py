@@ -365,12 +365,30 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                         _answer_callback(cb_id, "1시간봉 패스 처리됨!")
                         _clear_inline_buttons(chat_id, mid)
                         send_telegram("❌ [1시간봉 패스 처리] 포지션 잠금을 풀었어요. 5분봉·1시간봉 다음 신호를 정상 수신합니다.")
+                    elif cb_data == "entry_yes:test":
+                        _answer_callback(cb_id, "테스트 Yes 눌림!")
+                        _clear_inline_buttons(chat_id, mid)
+                        send_telegram("✅ [버튼 테스트 성공] Yes 버튼이 정상 작동해요! (실제 포지션엔 영향 없음)")
+                    elif cb_data == "entry_no:test":
+                        _answer_callback(cb_id, "테스트 No 눌림!")
+                        _clear_inline_buttons(chat_id, mid)
+                        send_telegram("❌ [버튼 테스트 성공] No 패스 버튼이 정상 작동해요! (실제 포지션엔 영향 없음)")
                 continue
             msg = upd.get("message") or {}
             if str(msg.get("chat", {}).get("id", "")) != chat_id:
                 continue
             text = (msg.get("text") or "").strip()
             if not text:
+                continue
+            if text in ("/테스트", "테스트", "/test"):
+                send_telegram(
+                    "🧪 [신호 · Yes/No 버튼 테스트]\n"
+                    "• 테스트용 샘플 신호입니다 (실전 포지션 무관)\n"
+                    "• 권장 수량: NQ (일반 나스닥) 1계약 고정\n"
+                    "━━━━━━━━━━━━━━\n"
+                    "❓ 진입하셨나요?",
+                    reply_markup=entry_confirm_markup("test"),
+                )
                 continue
             if text in ("/도움", "도움", "도움말", "명령어", "/help", "/start"):
                 send_telegram(
