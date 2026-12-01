@@ -1695,17 +1695,32 @@ def get_htf_alignment(raw_dir: str) -> tuple[bool, bool]:
 
 
 def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = None) -> float:
-    """고수탑 실시간 NQ 사용 시 0.0, OANDA 사용 시 같은 시각 봉 매칭으로 CME 선물 차이 계산"""
-    if price_source == "gosutop":
+    """고수탑 실시간 NQ 사용 시 0.0, OANDA 사용 시 1분 실시간 선물가·고수탑-OANDA 갭으로 보정"""
+    if price_source in ("gosutop", "yahoo"):
         return 0.0
     try:
+        # 1순위: 고수탑이 살아있으면 고수탑 실시간가 - OANDA 현재가 차이(가장 정확, 0pt 오차)
+        if GOSUTOP_FEED.configured():
+            p_g = GOSUTOP_FEED.fetch_latest_price()
+            bars_tv1 = fetch_tv_bars(timeframe="1", count=2)
+            if p_g is not None and bars_tv1:
+                diff_g = round_tick(float(p_g) - float(bars_tv1[-1]["close"]))
+                if -100.0 <= diff_g <= 250.0:
+                    return diff_g
+        # 2순위: Yahoo NQ=F 실시간 meta(regularMarketPrice) 또는 1분봉 매칭
         req = urllib.request.Request(
-            "https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?range=1d&interval=5m",
+            "https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?range=1d&interval=1m",
             headers={"User-Agent": "Mozilla/5.0"},
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         res = data["chart"]["result"][0]
+        bars_tv = fetch_tv_bars(timeframe="1", count=10)
+        nq_meta = res["meta"].get("regularMarketPrice")
+        if nq_meta is not None and bars_tv:
+            diff_m = round_tick(float(nq_meta) - float(bars_tv[-1]["close"]))
+            if -100.0 <= diff_m <= 250.0:
+                return diff_m
         ts_list = res.get("timestamp") or []
         closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
         nq_ts, nq_price = None, None
@@ -1713,14 +1728,12 @@ def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = Non
             if c is not None:
                 nq_ts, nq_price = t, float(c)
                 break
-        bars_tv = fetch_tv_bars(timeframe="5", count=30)
         if nq_price is not None and bars_tv:
             matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - nq_ts))
-            if abs(matched["dt"].timestamp() - nq_ts) <= 600:
+            if abs(matched["dt"].timestamp() - nq_ts) <= 300:
                 diff = round_tick(nq_price - matched["close"])
-                if -100.0 <= diff <= 200.0:
+                if -100.0 <= diff <= 250.0:
                     return diff
-        nq_meta = res["meta"].get("regularMarketPrice")
         tv_price = bars_tv[-1]["close"] if bars_tv else fetch_latest_price(prefer_source="oanda")
         if nq_meta is not None and tv_price is not None:
             diff = round_tick(float(nq_meta) - float(tv_price))
@@ -1830,6 +1843,7 @@ def main() -> None:
             print(f"[부팅 시세 초기화 오류] {exc}")
     cached_bias = get_global_bias()
     last_bias_refresh = datetime.now(KST)
+    last_offset_refresh = datetime.now(KST)
     last_heartbeat_ts = time.time()
     tv_fail_count = 0
     tv_alerted = False
@@ -1854,6 +1868,21 @@ def main() -> None:
             state["kill_switch_notified"] = False
             state["trade_date"] = today
             save_bot_state(state)
+
+        if (now - last_offset_refresh).total_seconds() >= 60:
+            if state.get("active_signal") is None and state.get("active_1h_signal") is None and not state.get("manual_offset", False):
+                try:
+                    cur_src = state.get("price_source", "gosutop")
+                    if cur_src in ("gosutop", "yahoo"):
+                        state["basis_offset"] = 0.0
+                    else:
+                        new_off = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+                        if abs(new_off - float(state.get("basis_offset", 43.5))) >= 0.25:
+                            state["basis_offset"] = new_off
+                            save_bot_state(state)
+                except Exception:
+                    pass
+            last_offset_refresh = now
 
         if (now - last_bias_refresh).total_seconds() >= 1800:
             cached_bias = get_global_bias()
