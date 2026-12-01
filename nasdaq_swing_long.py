@@ -217,9 +217,9 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
         return None
 
     if b["c"] > w_ema10[i] and w_ema10[i] > w_ema30[i] and not (prev["c"] > w_ema10[i - 1] and w_ema10[i - 1] > w_ema30[i - 1]):
-        limit_p = round(min(b["c"], w_ema10[i] * 1.005), 2)
+        limit_p = round(b["c"], 2)
         return {
-            "horizon": "장기 (2~3개월 · 지정가)",
+            "horizon": "장기 (2~3개월 · 종가 즉시 진입)",
             "side": "LONG",
             "close": round(b["c"], 2),
             "limit_entry": limit_p,
@@ -229,9 +229,9 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
         }
 
     if b["c"] < w_ema10[i] and w_ema10[i] < w_ema30[i] and not (prev["c"] < w_ema10[i - 1] and w_ema10[i - 1] < w_ema30[i - 1]):
-        limit_p = round(max(b["c"], w_ema10[i] * 0.995), 2)
+        limit_p = round(b["c"], 2)
         return {
-            "horizon": "장기 (2~3개월 · 지정가)",
+            "horizon": "장기 (2~3개월 · 종가 즉시 진입)",
             "side": "SHORT",
             "close": round(b["c"], 2),
             "limit_entry": limit_p,
@@ -293,12 +293,12 @@ def check_and_notify() -> None:
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
         state["long_pos"] = {"side": lg["side"], "time": lg["time"], "entry": lg["limit_entry"]}
-        badge = "🟢 롱(매수) 지정가 대기" if lg["side"] == "LONG" else "🔴 숏(매도) 지정가 대기"
+        badge = "🟢 롱(매수) 즉시 진입" if lg["side"] == "LONG" else "🔴 숏(매도) 즉시 진입"
         msg = (
             f"🏔️ [{lg['horizon']} 신호] {badge}\n"
             f"━━━━━━━━━━━━━━\n"
             f"• 기준주: {lg['time']} (종가 {lg['close']:,.2f})\n"
-            f"• 지정가 진입: {lg['limit_entry']:,.2f}\n"
+            f"• 즉시 진입 기준가: {lg['limit_entry']:,.2f}\n"
             f"• 참고 방어선: {lg['sl_ref']:,.2f}\n"
             f"• 청산 기준: {lg['exit_rule']}\n"
             f"• 권장: NQ (일반 나스닥) 1계약 고정 (만기 전 롤오버)"

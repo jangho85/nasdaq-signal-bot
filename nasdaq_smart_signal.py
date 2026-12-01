@@ -2256,6 +2256,10 @@ def main() -> None:
                     else:
                         grade_tag = f"⚡ 일반 ({' · '.join(tags)})"
                     jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
+                    lim_entry = round_tick(sig["entry"] - 10.0) if sig["raw_dir"] == "LONG" else round_tick(sig["entry"] + 10.0)
+                    lim_sl = round_tick(lim_entry - SL_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_PTS)
+                    lim_be = round_tick(lim_entry + BE_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BE_TRIGGER_PTS)
+                    lim_tr = round_tick(lim_entry + TRAIL_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_TRIGGER_PTS)
                     msg = (
                         f"🚨 [나스닥100 신호 #{trades_today}] {sig['direction']}\n"
                         f"• 신호 등급: {grade_tag}\n"
@@ -2263,10 +2267,11 @@ def main() -> None:
                         f"━━━━━━━━━━━━━━\n"
                         f"• 기법 모드: {plan['mode_name']}\n"
                         f"• 권장 수량: {plan['product']} 1계약 고정\n"
-                        f"• 진입가 (HTS 기준): {to_hts(sig['entry'], state)}\n"
-                        f"• 손절가 (-30pt): {to_hts(sig['sl'], state)}\n"
-                        f"• 1차 본절 (+20pt): {to_hts(sig['be_trigger'], state)} 도달 시 +2pt 이동\n"
-                        f"• 2차 추적 (+40pt): {to_hts(sig['trail_start'], state)} 이후 고/저점 -15pt\n"
+                        f"• 추천 지정가 (-10pt 눌림): {to_hts(lim_entry, state)} (10분 내 미체결 시 ❌ No)\n"
+                        f"• 신호 발생가 참고: {to_hts(sig['entry'], state)}\n"
+                        f"• 손절가 (-30pt): {to_hts(lim_sl, state)}\n"
+                        f"• 1차 본절 (+20pt): {to_hts(lim_be, state)} 도달 시 +2pt 이동\n"
+                        f"• 2차 추적 (+40pt): {to_hts(lim_tr, state)} 이후 고/저점 -15pt\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"근거: {sig['regime']} · {sig['strategy']}\n"
                         f"흐름: {sig['bias']}\n\n"
@@ -2275,12 +2280,12 @@ def main() -> None:
                     print("\n" + msg)
                     sig_id_5m = str(int(time.time()))
                     ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("5m", sig_id_5m))
-                    log_trade_event("ENTRY", sig["raw_dir"], sig["entry"], state, sl_oanda=sig["sl"], telegram_ok=ok, note=f"{sig['regime']} | {sig['strategy']}")
+                    log_trade_event("ENTRY", sig["raw_dir"], lim_entry, state, sl_oanda=lim_sl, telegram_ok=ok, note=f"{sig['regime']} | {sig['strategy']} | pull-10pt")
                     last_heartbeat_ts = time.time()
                     state["active_signal"] = {
                         "signal_id": sig_id_5m,
-                        "dir": sig["raw_dir"], "entry": sig["entry"], "sl": sig["sl"],
-                        "last_notified_sl": sig["sl"], "peak": sig["entry"],
+                        "dir": sig["raw_dir"], "entry": lim_entry, "sl": lim_sl,
+                        "last_notified_sl": lim_sl, "peak": lim_entry,
                         "be_notified": False, "is_switch": False,
                         "source": sig_src,
                     }
