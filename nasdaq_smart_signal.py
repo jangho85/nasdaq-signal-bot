@@ -92,6 +92,11 @@ GOSUTOP_PASSWORD = os.getenv("GOSUTOP_PASSWORD", _CFG.get("GOSUTOP_PASSWORD", ""
 # ==============================================================================
 
 KST = timezone(timedelta(hours=9))
+try:
+    from zoneinfo import ZoneInfo
+    ET = ZoneInfo("America/New_York")
+except Exception:
+    ET = timezone(timedelta(hours=-5))
 TV_SYMBOL = "OANDA:NAS100USD"
 USD_KRW = 1340
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state.json")
