@@ -1479,6 +1479,14 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     if direction is None:
         return None
 
+    # VWAP 기울기 필터: 롱은 최근 3봉 대비 VWAP 상승 중, 숏은 하락 중일 때만 진입
+    if len(bars) >= 4:
+        vwap_prev3 = bars[-4].get("vwap", vwap)
+        if direction == "LONG" and vwap <= vwap_prev3:
+            return None
+        if direction == "SHORT" and vwap >= vwap_prev3:
+            return None
+
     entry = round_tick(price)
     candle_rng = max(0.0, high_p - low_p)
     body_ratio = (abs(price - open_p) / candle_rng) if candle_rng > 0 else 0.0
