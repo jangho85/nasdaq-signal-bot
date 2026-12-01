@@ -1651,27 +1651,26 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
 
     signal_style = "🛡️ 안전한 시그널"
     if direction is None:
-        # 3갈래(공격적): 개장 초반 23:35~23:55 직전 5분봉 고/저 + VWAP 돌파 반전 (몸통 65%↑, 종가 상위 30%)
-        dt_last = last["dt"]
+        # 3갈래(공격적): 밤 본장(23:35~01:30) 음봉/양봉 직후 강한 반전 장악 + VWAP 방향 (몸통 60%↑, 종가 0.70/0.30)
         bar_rng_early = max(0.001, high_p - low_p)
         b_ratio_early = abs(price - open_p) / bar_rng_early
         c_pos_early = (price - low_p) / bar_rng_early
-        prev_vwap = prev.get("vwap", vwap)
-        if dt_last.hour == 23 and 35 <= dt_last.minute <= 55 and b_ratio_early >= 0.65:
-            if allow_long and price > float(prev["high"]) and price > vwap and float(prev["close"]) <= prev_vwap and c_pos_early >= 0.70:
-                regime = "개장 초반 반전 돌파 (공격적)"
-                direction, strategy = "LONG", "23:35~23:55 직전봉 고점+VWAP 돌파"
+        prev_o, prev_c = float(prev["open"]), float(prev["close"])
+        if b_ratio_early >= 0.60:
+            if prev_c < prev_o and price > float(prev["high"]) and price > vwap and c_pos_early >= 0.70:
+                regime = "음봉 후 강한 반등 장악 (공격적)"
+                direction, strategy = "LONG", "23:35~01:30 반전 + VWAP 위"
                 signal_style = "🔥 공격적 시그널"
-            elif allow_short and price < float(prev["low"]) and price < vwap and float(prev["close"]) >= prev_vwap and c_pos_early <= 0.30:
-                regime = "개장 초반 하락 이탈 (공격적)"
-                direction, strategy = "SHORT", "23:35~23:55 직전봉 저점+VWAP 이탈"
+            elif prev_c > prev_o and price < float(prev["low"]) and price < vwap and c_pos_early <= 0.30:
+                regime = "양봉 후 강한 하락 장악 (공격적)"
+                direction, strategy = "SHORT", "23:35~01:30 반전 + VWAP 아래"
                 signal_style = "🔥 공격적 시그널"
 
     if direction is None:
         return None
 
-    # VWAP 기울기 필터: 롱은 최근 3봉 대비 VWAP 상승 중, 숏은 하락 중일 때만 진입
-    if len(bars) >= 4:
+    # VWAP 기울기 필터: 기존 안전한 시그널에만 적용 (공격적 반전 시그널은 즉시 포착)
+    if signal_style == "🛡️ 안전한 시그널" and len(bars) >= 4:
         vwap_prev3 = bars[-4].get("vwap", vwap)
         if direction == "LONG" and vwap <= vwap_prev3:
             return None
