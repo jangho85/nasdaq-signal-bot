@@ -378,7 +378,11 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                             state["manual_offset"] = False
                             save_bot_state(state)
                         p_str = f"{p_now:,.2f}" if p_now else "확인 중"
-                        bar_msg = f"5분봉 {len(bars_chk)}개 정상" if len(bars_chk) >= 70 else f"⚠️ 5분봉 {len(bars_chk)}개 (70개 미만이라 백업 시세 대기)"
+                        if len(bars_chk) >= 70:
+                            bar_msg = f"5분봉 {len(bars_chk)}개 정상"
+                        else:
+                            err_hint = f"\n• 서버 응답: {KIS_FEED.last_error}" if KIS_FEED.last_error else ""
+                            bar_msg = f"⚠️ 5분봉 {len(bars_chk)}개 (70개 미만이라 백업 시세 대기){err_hint}"
                         send_telegram(f"✅ [한투 OpenAPI 실시간 NQ 연동 완료]\n• 종목: {KIS_FEED.current_srs_cd()}\n• 실시간 현재가: {p_str} (오프셋 0.00pt 직결)\n• 차트 검증: {bar_msg}")
                     else:
                         KIS_FEED.set_credentials(KIS_APP_KEY, KIS_APP_SECRET)
@@ -756,6 +760,7 @@ class KisClient:
         self.app_secret = app_secret.strip()
         self.access_token = str(_CFG.get("KIS_ACCESS_TOKEN", ""))
         self.token_expires_ts = float(_CFG.get("KIS_TOKEN_EXPIRES_TS", 0.0) or 0.0)
+        self.last_error = ""
 
     def set_credentials(self, app_key: str, app_secret: str) -> None:
         self.app_key = app_key.strip()
@@ -831,16 +836,24 @@ class KisClient:
                 with urllib.request.urlopen(req, timeout=12) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 if data.get("rt_cd") == "0":
+                    self.last_error = ""
                     return data
+                self.last_error = f"[{data.get('msg_cd', '')}] {data.get('msg1', '')}"
                 if attempt == 0 and ("토큰" in str(data.get("msg1", "")) or data.get("msg_cd") in ("EGW00123", "EGW00121")):
                     if self.ensure_token(force=True):
                         continue
                 return None
             except urllib.error.HTTPError as e:
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                    self.last_error = f"HTTP {e.code}: {err_body[:120]}"
+                except Exception:
+                    self.last_error = f"HTTP {e.code}"
                 if e.code in (401, 403) and attempt == 0 and self.ensure_token(force=True):
                     continue
                 return None
-            except Exception:
+            except Exception as e:
+                self.last_error = str(e)[:120]
                 return None
         return None
 
@@ -867,7 +880,7 @@ class KisClient:
             return []
         srs_cd = self.current_srs_cd()
         now_kst = datetime.now(KST)
-        start_dt = (now_kst - timedelta(days=10 if qry_gap == "60" else 4)).strftime("%Y%m%d")
+        start_dt = ""
         close_dt = now_kst.strftime("%Y%m%d")
         bars_map: dict[datetime, dict] = {}
         index_key = ""
