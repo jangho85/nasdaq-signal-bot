@@ -1637,15 +1637,7 @@ def main() -> None:
             save_bot_state(state)
             try:
                 import nasdaq_swing_long as sl_mod
-                sw_msg = sl_mod.evaluate_swing_signal()
-                lg_msg = sl_mod.evaluate_long_signal()
-                if sw_msg or lg_msg:
-                    parts_sl = ["📌 [23:30 스윙·장기 지정가 주문 안내] (새벽 1시 전 주문용)"]
-                    if sw_msg:
-                        parts_sl.append(sw_msg)
-                    if lg_msg:
-                        parts_sl.append(lg_msg)
-                    send_reliable("\n\n".join(parts_sl), state)
+                sl_mod.check_and_notify()
             except Exception as exc:
                 print(f"[스윙·장기 알림 오류] {exc}")
 
