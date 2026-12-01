@@ -1183,8 +1183,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         save_bot_state(state)
         return
 
-    # 새벽 01:00 ~ 08:00 KST 차단 + 5분봉 활성 포지션 보유 시 1계약 고정 원칙으로 신규 진입 차단
-    if (1 <= now_kst.hour < 8) or state.get("active_signal") is not None:
+    # 재호님 실전 원칙(2026-12-02): 낮장 신규 진입 완전 차단, 밤 본장 23:30 ~ 01:30 KST 전용
+    kst_hhmm = now_kst.hour * 100 + now_kst.minute
+    if not (kst_hhmm >= 2330 or kst_hhmm <= 130) or state.get("active_signal") is not None:
         return
 
     s_date = (now_kst - timedelta(hours=8)).date().isoformat()
@@ -1701,9 +1702,9 @@ def in_trading_window(now_kst: datetime) -> bool:
     day = et.strftime("%Y-%m-%d")
     if et.weekday() >= 5 or day in US_MARKET_HOLIDAYS:
         return False
-    # 재호님 실전 시간 고정: 23:35 ~ 01:00 KST (조기 지표 발표일 예외 제거)
+    # 재호님 실전 시간 고정: 23:35 ~ 01:30 KST
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
-    return kst_hhmm >= 2335 or kst_hhmm <= 100
+    return kst_hhmm >= 2335 or kst_hhmm <= 130
 
 
 def score_signal_with_jev(sig: dict, h1_ok: bool, h4_ok: bool) -> str:
