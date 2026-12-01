@@ -1419,11 +1419,11 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     if direction is None:
         pv, sw_h, sw_l = get_pivot_and_swing_levels(bars)
         if pv:
-            if allow_long and price > open_p and (price - open_p) >= 6 and any(low_p <= lv <= price for lv in [pv["s2"], pv["s1"], pv["pp"], pv["pdl"]]):
-                regime = regime or f"피벗 지지 반등 (ADX {adx:.1f})"
+            if allow_long and price > open_p and ((price - open_p) >= 6 and any(low_p <= lv <= price for lv in [pv["s2"], pv["s1"], pv["pp"], pv["pdl"]]) or (low_p <= pv["pdl"] + 8 and price > pv["pdl"])):
+                regime = regime or f"전일저점·피벗 지지 반등 (ADX {adx:.1f})"
                 direction, strategy = "LONG", "전일 고·저/피벗 지지선 반등 + 거래량 확인"
-            elif allow_short and price < open_p and (open_p - price) >= 6 and any(price <= lv <= high_p for lv in [pv["r2"], pv["r1"], pv["pp"], pv["pdh"]]):
-                regime = regime or f"피벗 저항 반락 (ADX {adx:.1f})"
+            elif allow_short and price < open_p and ((open_p - price) >= 6 and any(price <= lv <= high_p for lv in [pv["r2"], pv["r1"], pv["pp"], pv["pdh"]]) or (high_p >= pv["pdh"] - 8 and price < pv["pdh"])):
+                regime = regime or f"전일고점·피벗 저항 반락 (ADX {adx:.1f})"
                 direction, strategy = "SHORT", "전일 고·저/피벗 저항선 반락 + 거래량 확인"
         if direction is None:
             if allow_long and sw_l and price > open_p and (price - open_p) >= 6 and any(low_p <= lv + 10 and price > lv for lv in sw_l):
