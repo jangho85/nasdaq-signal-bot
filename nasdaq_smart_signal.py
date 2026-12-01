@@ -229,33 +229,25 @@ def save_bot_state(state: dict) -> None:
 def calc_position_plan(margin_krw: int, consec_losses: int = 0) -> dict:
     if margin_krw >= 15000000:
         product = "NQ (일반 나스닥)"
-        base_qty = max(1, margin_krw // 15000000)
         pt_value_krw = 20 * USD_KRW
     else:
         product = "MNQ (마이크로 나스닥)"
-        base_qty = max(1, margin_krw // 2000000)
         pt_value_krw = 2 * USD_KRW
 
-    reduced = consec_losses >= 3
-    qty = max(1, base_qty // 2) if reduced else base_qty
+    qty = 1
+    reduced = False
     risk_per_trade = int(SL_POINTS * pt_value_krw * qty)
     risk_pct = (risk_per_trade / max(1, margin_krw)) * 100.0
 
     if margin_krw < 2000000:
         mode_code = "DEFENSE"
-        mode_name = "🛡️ 초소액 방어 모드 (거래량 1.3배 · 스위칭 OFF)"
+        mode_name = "🛡️ 초소액 방어 모드 (1계약 고정 · 거래량 1.3배 · 스위칭 OFF)"
         vol_mult = 1.3
         allow_switch = False
         partial_tp = False
-    elif margin_krw >= 4000000 and qty >= 2:
-        mode_code = "SPLIT"
-        mode_name = "🚀 다계약 분할익절 모드 (+25pt 절반익절 · 트레일링)"
-        vol_mult = 1.1
-        allow_switch = True
-        partial_tp = True
     else:
         mode_code = "STANDARD"
-        mode_name = "⚡ 표준 균형 모드 (거래량 1.1배 · 스위칭 ON)"
+        mode_name = "⚡ 표준 균형 모드 (1계약 고정 · 거래량 1.1배 · 스위칭 ON)"
         vol_mult = 1.1
         allow_switch = True
         partial_tp = False
