@@ -5,7 +5,7 @@
 - 전략(50세션 검증): 승률 75.0%, 누적 +718.2pt, Profit Factor 3.61, MDD -121.0pt
   · 마감된 5분봉만 평가(미완성 봉 가짜신호 차단) + 동일 봉 중복 알림 방지 + 재시작 상태 복구
   · 골든타임(23:35~02:30 KST) + 지표발표 돌파(22:45~23:30) + 거래량 1.1배 필터
-  · 손절 -30pt / +20pt 본절 이동 / +40pt 이후 -20pt 추적(5pt 단위 알림) / 손절 시 즉시 스위칭
+  · 손절 -30pt / +20pt 본절 이동 / +40pt 이후 -15pt 추적(5pt 단위 알림) / 손절 시 즉시 스위칭
   · 텔레그램 증거금 입력('증거금 40', '500만원') 연동 + 3연패 시 계약 수 절반 자동 방어
 """
 
@@ -105,7 +105,7 @@ SL_POINTS = 30.0
 BREAKEVEN_TRIGGER_PTS = 20.0
 BREAKEVEN_LOCK_PTS = 2.0
 TRAIL_START_PTS = 40.0
-TRAIL_OFFSET_PTS = 20.0
+TRAIL_OFFSET_PTS = 15.0
 TRAIL_NOTIFY_STEP = 5.0  # 트레일링 손절선이 최소 5pt 이상 변할 때만 텔레그램 알림
 STALE_BAR_SEC = 900      # 마지막 봉이 15분 이상 오래되면 휴장/피드 정지로 보고 신호 보류
 VOLUME_MULT = 1.1
@@ -326,7 +326,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "• /도움 : 이 명령어 설명서 다시 보기\n"
                     "━━━━━━━━━━━━━━\n"
                     "💡 매매 시간: 평일 밤 23:35 ~ 새벽 02:30 (지표발표일 22:45~)\n"
-                    "💡 손절 -30pt · +20pt 본절 이동 · +40pt부터 -20pt 추적"
+                    "💡 손절 -30pt · +20pt 본절 이동 · +40pt부터 -15pt 추적"
                 )
             elif text in ("/업데이트", "업데이트", "/update"):
                 check_and_auto_update(force=True, active_signal=None)
