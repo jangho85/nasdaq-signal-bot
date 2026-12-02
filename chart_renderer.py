@@ -206,12 +206,14 @@ def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | N
 
         if sdir == "LONG":
             cx = bx(i); ty = min(H - PAD_B - 18, py(l + offset) + 6)
+            b_tm = cur["dt"].strftime("%H:%M")
             arrow_up(cx, ty, (52, 235, 145))
-            text(max(PAD_L, cx - 14), ty + 20, f"L {c + offset - 10:.0f}", (52, 235, 145))
+            text(max(PAD_L, cx - 20), ty + 20, f"{b_tm} L {c + offset - 10:.0f}", (52, 235, 145))
         elif sdir == "SHORT":
             cx = bx(i); ty = max(PAD_T + 18, py(h + offset) - 6)
+            b_tm = cur["dt"].strftime("%H:%M")
             arrow_down(cx, ty, (255, 95, 105))
-            text(max(PAD_L, cx - 14), ty - 26, f"S {c + offset + 10:.0f}", (255, 95, 105))
+            text(max(PAD_L, cx - 20), ty - 26, f"{b_tm} S {c + offset + 10:.0f}", (255, 95, 105))
 
     # Bottom legend
     text(PAD_L, H - 20, "EMA20", (255, 196, 61))

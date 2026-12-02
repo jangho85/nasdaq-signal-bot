@@ -1849,6 +1849,16 @@ def score_signal_with_jev(sig: dict, h1_ok: bool, h4_ok: bool) -> str:
     """Jev AI(SystemOne)로 진입 신호 품질을 0.3초 만에 채점해 한 줄 요약을 반환한다."""
     jev_key = str(_CFG.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY", "")).strip()
     if not jev_key:
+        for p in (".jev_api_key", os.path.join(BASE_DIR, ".jev_api_key"), os.path.join(BASE_DIR, "..", ".jev_api_key")):
+            if os.path.exists(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        jev_key = f.read().strip()
+                    if jev_key:
+                        break
+                except Exception:
+                    pass
+    if not jev_key:
         return ""
     try:
         state_txt = (
@@ -2455,9 +2465,11 @@ def main() -> None:
                     view_state = state if (sig_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
                     grade_short = "💎 특급" if (h4_ok and h1_ok) else ("🥇 우량" if (h4_ok or adx_val >= 25.0) else "⚡ 일반")
                     guide_short = "길게 우선" if (h4_ok and h1_ok) else ("추적 우선" if (h4_ok or adx_val >= 25.0) else "짧게 익절")
+                    jev_part = f"{jev_line}\n" if jev_line else ""
                     msg = (
                         f"🚨 [{sig.get('signal_style', '🛡️ 안전')}] #{trades_today} {sig['direction']} ({grade_short} · {guide_short})\n"
                         f"👉 진입: {to_hts(lim_entry, view_state)} ({lim_label} · NQ 1계약)\n\n"
+                        f"{jev_part}"
                         f"🛡️ 안정 손절: {to_hts(lim_sl, view_state)} (-25pt)\n"
                         f"🔥 공격 손절: {to_hts(lim_sl_agg, view_state)} (-40pt)\n\n"
                         f"🎯 짧게 익절: {to_hts(lim_short_tp, view_state)} (+30pt)\n"
@@ -2481,6 +2493,53 @@ def main() -> None:
                     time.sleep(2)
             except Exception as exc:
                 print(f"[오류] {exc}")
+
+        elif not in_trading_window(now) and state.get("active_signal") is None:
+            # 장외 시간: 봉 마감 정각(00:01s) 💎 특급 타점 즉시 탐색 (0초 딜레이)
+            try:
+                sig = evaluate_market(now, cached_bias, vol_mult=1.3)
+                if sig and sig.get("bar_time") != state.get("last_offhours_gem_bar", ""):
+                    state["last_offhours_gem_bar"] = sig.get("bar_time", "")
+                    adx_val = float(sig.get("adx", 20.0))
+                    h1_ok, h4_ok = get_htf_alignment(sig["raw_dir"])
+                    vol_ok = float(sig.get("volume", 0)) >= float(sig.get("avg_vol", 1)) * 1.3
+                    if h1_ok and adx_val >= 25.0 and vol_ok:
+                        sig_src = classify_feed_source(sig.get("feed", ""))
+                        view_state = state if (sig_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
+                        lim_entry = sig.get("limit_entry") or (round_tick(sig["entry"] - 10.0) if sig["raw_dir"] == "LONG" else round_tick(sig["entry"] + 10.0))
+                        lim_label = "FVG 갭 경계" if sig.get("limit_entry") else "-10pt 눌림"
+                        lim_sl = round_tick(lim_entry - SL_POINTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_POINTS)
+                        lim_sl_agg = round_tick(lim_entry - 40.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + 40.0)
+                        lim_be = round_tick(lim_entry + BREAKEVEN_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BREAKEVEN_TRIGGER_PTS)
+                        lim_short_tp = round_tick(lim_entry + 30.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 30.0)
+                        lim_long_tp = round_tick(lim_entry + 100.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 100.0)
+                        jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
+                        jev_part = f"{jev_line}\n" if jev_line else ""
+                        msg = (
+                            f"💎 [장외 특급 타점 포착! · {sig['bar_time'][11:16]}]\n"
+                            f"• 기법: 💎 특급 · {sig.get('signal_style', '안전')} (1H일치 · ADX {adx_val:.1f})\n"
+                            f"👉 추천 진입: {to_hts(lim_entry, view_state)} ({lim_label} · {sig['direction']})\n\n"
+                            f"{jev_part}"
+                            f"🛡️ 안정 손절: {to_hts(lim_sl, view_state)} (-25pt)\n"
+                            f"🔥 공격 손절: {to_hts(lim_sl_agg, view_state)} (-40pt)\n\n"
+                            f"🎯 짧게 익절: {to_hts(lim_short_tp, view_state)} (+30pt)\n"
+                            f"🚀 길게 익절: {to_hts(lim_long_tp, view_state)} (+100pt)\n"
+                            f"🔒 본절 +20pt({to_hts(lim_be, view_state)}) / 추적 +40,-15pt\n\n"
+                            f"❓ 진입하셨나요?"
+                        )
+                        print("\n" + msg)
+                        sig_id_gem = str(int(time.time()))
+                        send_reliable(msg, state, reply_markup=entry_confirm_markup("5m", sig_id_gem))
+                        state["active_signal"] = {
+                            "signal_id": sig_id_gem,
+                            "dir": sig["raw_dir"], "entry": lim_entry, "sl": lim_sl,
+                            "last_notified_sl": lim_sl, "peak": lim_entry,
+                            "be_notified": False, "is_switch": False,
+                            "source": sig_src,
+                        }
+                        save_bot_state(state)
+            except Exception as exc:
+                print(f"[장외 특급 포착 오류] {exc}")
         else:
             print(f"[{now.strftime('%H:%M:%S')}] 대기 중 ({cached_bias[0]}, 증거금 {state['margin_krw']:,}원, 금일 {trades_today}/{MAX_TRADES_PER_DAY})")
 
