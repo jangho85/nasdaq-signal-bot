@@ -1763,15 +1763,19 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         b_ratio_early = abs(price - open_p) / bar_rng_early
         c_pos_early = (price - low_p) / bar_rng_early
         prev_o, prev_c = float(prev["open"]), float(prev["close"])
-        if b_ratio_early >= 0.60:
+        if b_ratio_early >= 0.60 and bar_rng_early < 100.0:
             if prev_c < prev_o and price > float(prev["high"]) and price > vwap and c_pos_early >= 0.70:
-                regime = "음봉 후 강한 반등 장악 (공격적)"
-                direction, strategy = "LONG", "23:35~01:00 반전 + VWAP 위"
-                signal_style = "🔥 공격적 시그널 (승률 63%)"
+                h1_ok_e, _ = get_htf_alignment("LONG")
+                if h1_ok_e:
+                    regime = "음봉 후 강한 반등 장악 (공격적 · 1H일치)"
+                    direction, strategy = "LONG", "23:35~01:00 반전 + VWAP 위 + 1H일치"
+                    signal_style = "🔥 공격적 시그널 (승률 63%)"
             elif prev_c > prev_o and price < float(prev["low"]) and price < vwap and c_pos_early <= 0.30:
-                regime = "양봉 후 강한 하락 장악 (공격적)"
-                direction, strategy = "SHORT", "23:35~01:00 반전 + VWAP 아래"
-                signal_style = "🔥 공격적 시그널 (승률 63%)"
+                h1_ok_e, _ = get_htf_alignment("SHORT")
+                if h1_ok_e:
+                    regime = "양봉 후 강한 하락 장악 (공격적 · 1H일치)"
+                    direction, strategy = "SHORT", "23:35~01:00 반전 + VWAP 아래 + 1H일치"
+                    signal_style = "🔥 공격적 시그널 (승률 63%)"
 
     if direction is None and len(bars) >= 3:
         # 4갈래(ICT FVG): 3봉 불균형 갭(5pt↑) + VWAP 방향 + 갭 경계 지정가 진입 (60일 승률 77.5% · +3,178만)
