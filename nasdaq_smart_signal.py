@@ -636,7 +636,8 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
         _POLL_NET_ERR_COUNT = 0
     except Exception as exc:
         err_s = str(exc)
-        if "timed out" not in err_s and "104" not in err_s and "Connection reset" not in err_s:
+        _ignore_net = ("timed out", "104", "Connection reset", "EOF", "RemoteDisconnected", "Broken pipe")
+        if not any(k in err_s for k in _ignore_net):
             print(f"[명령 처리 오류] {exc}")
         _POLL_NET_ERR_COUNT += 1
         if _POLL_NET_ERR_COUNT >= 5:
