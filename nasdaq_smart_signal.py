@@ -96,9 +96,9 @@ def _save_config(cfg: dict) -> None:
     os.replace(tmp, CONFIG_FILE)
 
 _CFG = _load_config()
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", _CFG.get("TELEGRAM_BOT_TOKEN", ""))
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", _CFG.get("TELEGRAM_CHAT_ID", ""))
-DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW", _CFG.get("DEFAULT_MARGIN_KRW", 400000)))
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", _CFG.get("TELEGRAM_BOT_TOKEN") or "")
+TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", _CFG.get("TELEGRAM_CHAT_ID") or "")).strip()
+DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW") or _CFG.get("DEFAULT_MARGIN_KRW") or 400000)
 GOSUTOP_EMAIL = os.getenv("GOSUTOP_EMAIL", _CFG.get("GOSUTOP_EMAIL", ""))
 GOSUTOP_PASSWORD = os.getenv("GOSUTOP_PASSWORD", _CFG.get("GOSUTOP_PASSWORD", ""))
 # ==============================================================================
@@ -260,6 +260,10 @@ def load_bot_state() -> dict:
                 defaults.update(saved)
     except Exception as exc:
         print(f"[상태 파일 읽기 오류] {exc}")
+    for _k in ("active_signal", "active_1h_signal"):
+        _v = defaults.get(_k)
+        if not isinstance(_v, dict) or not {"dir", "entry", "sl", "peak"}.issubset(_v.keys()):
+            defaults[_k] = None
     return defaults
 
 
@@ -288,6 +292,12 @@ def flush_tg_queue(state: dict) -> None:
         save_bot_state(state)
 
 
+def _pos_sync_digest(pos: dict | None) -> dict | None:
+    if not isinstance(pos, dict):
+        return None
+    return {k: v for k, v in pos.items() if k not in ("peak", "last_notified_sl")}
+
+
 _LAST_SYNCED_POS_SIG = json.dumps({"active_5m": None, "active_1h": None}, sort_keys=True)
 
 def save_bot_state(state: dict) -> None:
@@ -298,13 +308,17 @@ def save_bot_state(state: dict) -> None:
             json.dump(state, f, ensure_ascii=False, indent=2)
         os.replace(tmp, STATE_FILE)
         pos_snap = {
-            "active_5m": state.get("active_signal"),
-            "active_1h": state.get("active_1h_signal"),
+            "active_5m": _pos_sync_digest(state.get("active_signal")),
+            "active_1h": _pos_sync_digest(state.get("active_1h_signal")),
         }
         sig_str = json.dumps(pos_snap, sort_keys=True, ensure_ascii=False)
         if sig_str != _LAST_SYNCED_POS_SIG:
             _LAST_SYNCED_POS_SIG = sig_str
-            sync_live_position_async({**pos_snap, "basis_offset": state.get("basis_offset", 43.5)})
+            sync_live_position_async({
+                "active_5m": state.get("active_signal"),
+                "active_1h": state.get("active_1h_signal"),
+                "basis_offset": state.get("basis_offset", 43.5),
+            })
     except Exception as exc:
         print(f"[상태 파일 저장 오류] {exc}")
 
@@ -430,6 +444,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                             _clear_inline_buttons(chat_id, mid)
                         else:
                             state["active_1h_signal"] = None
+                            state["last_1h_trade_date"] = ""
                             _answer_callback(cb_id, "1시간봉 패스 처리됨!")
                             _clear_inline_buttons(chat_id, mid)
                             send_telegram("❌ [1시간봉 패스 처리] 포지션 잠금을 풀었어요. 5분봉·1시간봉 다음 신호를 정상 수신합니다.")
@@ -634,25 +649,25 @@ def _tv_ws_send(sock: socket.socket, text: str) -> None:
     sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
 
-def _tv_ws_read_frame(sock: socket.socket) -> tuple[int, str]:
-    hdr = b""
-    while len(hdr) < 2:
-        chunk = sock.recv(2 - len(hdr))
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
         if not chunk:
             raise EOFError("WebSocket closed")
-        hdr += chunk
+        buf += chunk
+    return buf
+
+
+def _tv_ws_read_frame(sock: socket.socket) -> tuple[int, str]:
+    hdr = _recv_exact(sock, 2)
     opcode = hdr[0] & 0x0F
     length = hdr[1] & 0x7F
     if length == 126:
-        length = struct.unpack("!H", sock.recv(2))[0]
+        length = struct.unpack("!H", _recv_exact(sock, 2))[0]
     elif length == 127:
-        length = struct.unpack("!Q", sock.recv(8))[0]
-    payload = b""
-    while len(payload) < length:
-        chunk = sock.recv(length - len(payload))
-        if not chunk:
-            break
-        payload += chunk
+        length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+    payload = _recv_exact(sock, length)
     return opcode, payload.decode("utf-8", errors="ignore")
 
 
@@ -698,7 +713,10 @@ def fetch_tv_bars(timeframe: str = "5", count: int = 150) -> list[dict] | None:
         _tv_ws_send(sock, _tv_msg("create_series", [cs, "sds_1", "s1", "sds_sym_1", timeframe, count]))
 
         raw_bars = []
+        deadline = time.time() + 10.0
         for _ in range(25):
+            if time.time() > deadline:
+                break
             op, txt = _tv_ws_read_frame(sock)
             if op == 0x8:
                 break
@@ -1189,7 +1207,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     bars, feed_src = fetch_1h_bars()
     bars = [b for b in bars if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
-    if len(bars) < 70 or (now_kst - bars[-1]["dt"]).total_seconds() > 4200:
+    if len(bars) < 70 or (now_kst - bars[-1]["dt"]).total_seconds() > 7800:
         return
     e20 = e60 = None
     k20, k60 = 2.0 / 21.0, 2.0 / 61.0
@@ -1512,11 +1530,16 @@ _MACRO_LAST_FETCH_DATE = ""
 _DYNAMIC_MACRO_EVENTS: dict[str, list[dict]] = {}
 
 
+_MACRO_LAST_TRY_TS = 0.0
+
 def refresh_macro_calendar(et_now: datetime) -> None:
-    global _MACRO_LAST_FETCH_DATE
+    global _MACRO_LAST_FETCH_DATE, _MACRO_LAST_TRY_TS
     today_s = et_now.strftime("%Y-%m-%d")
     if _MACRO_LAST_FETCH_DATE == today_s:
         return
+    if time.time() - _MACRO_LAST_TRY_TS < 1800:
+        return
+    _MACRO_LAST_TRY_TS = time.time()
     merged: dict[str, list[dict]] = {}
     for url in (
         "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
@@ -1937,39 +1960,42 @@ def send_trade_log_telegram(caption: str = "📄 오늘 매매 로그 (trade_log
         return False, f"⚠️ trade_log.csv 전송 오류: {e}"
 
 
+import threading as _threading
+_SYNC_LOCK = _threading.Lock()
+
 def sync_live_position_async(pos_snap: dict) -> None:
     """보유 포지션 변동 시 GitHub(logs/live_position.json)에 비동기 업로드해 어시스트와 공유"""
     gh_tok = str(_CFG.get("GITHUB_TOKEN", "")).strip()
     if not gh_tok:
         return
-    import threading
     def _worker():
-        try:
-            api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/live_position.json"
-            headers = {
-                "Authorization": f"Bearer {gh_tok}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "nasdaq-signal-bot",
-                "Content-Type": "application/json",
-            }
-            sha = None
+        with _SYNC_LOCK:
             try:
-                req_get = urllib.request.Request(api_url, headers=headers, method="GET")
-                with urllib.request.urlopen(req_get, timeout=10) as r:
-                    sha = json.loads(r.read().decode("utf-8")).get("sha")
-            except urllib.error.HTTPError as he:
-                if he.code != 404:
-                    return
-            body = {**pos_snap, "updated_at": datetime.now(KST).isoformat()}
-            b64 = base64.b64encode(json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
-            payload = {"message": "Sync live_position.json", "content": b64, "branch": "main"}
-            if sha:
-                payload["sha"] = sha
-            req_put = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
-            urllib.request.urlopen(req_put, timeout=10).read()
-        except Exception:
-            pass
-    threading.Thread(target=_worker, daemon=True).start()
+                api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/live_position.json"
+                headers = {
+                    "Authorization": f"Bearer {gh_tok}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "nasdaq-signal-bot",
+                    "Content-Type": "application/json",
+                }
+                sha = None
+                try:
+                    req_get = urllib.request.Request(api_url, headers=headers, method="GET")
+                    with urllib.request.urlopen(req_get, timeout=10) as r:
+                        sha = json.loads(r.read().decode("utf-8")).get("sha")
+                except urllib.error.HTTPError as he:
+                    if he.code != 404:
+                        return
+                body = {**pos_snap, "updated_at": datetime.now(KST).isoformat()}
+                b64 = base64.b64encode(json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
+                payload = {"message": "Sync live_position.json", "content": b64, "branch": "main"}
+                if sha:
+                    payload["sha"] = sha
+                req_put = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
+                urllib.request.urlopen(req_put, timeout=10).read()
+            except Exception:
+                pass
+    _threading.Thread(target=_worker, daemon=True).start()
 
 
 def upload_trade_log_github() -> tuple[bool, str]:
@@ -2178,7 +2204,7 @@ def main() -> None:
                         state,
                     )
 
-        if now.hour == 23 and now.minute >= 30 and state.get("swing_notified_date") != today:
+        if now.hour == 7 and 5 <= now.minute <= 15 and state.get("swing_notified_date") != today:
             try:
                 import nasdaq_swing_long as sl_mod
                 sl_mod.check_and_notify()

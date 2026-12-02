@@ -263,13 +263,13 @@ def check_and_notify() -> None:
             w_key = w_eval[wi]["time"].strftime("%Y-%m-%d")
             if state.get("last_long_exit") != w_key:
                 if lp["side"] == "LONG" and w_eval[wi]["c"] < w_ema10[wi] and w_eval[wi - 1]["c"] < w_ema10[wi - 1]:
-                    send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)")
-                    state["long_pos"] = None
-                    state["last_long_exit"] = w_key
+                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
+                        state["long_pos"] = None
+                        state["last_long_exit"] = w_key
                 elif lp["side"] == "SHORT" and w_eval[wi]["c"] > w_ema10[wi] and w_eval[wi - 1]["c"] > w_ema10[wi - 1]:
-                    send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 회복 확인\n• 숏 장기 포지션 정리 기준 도달 ({w_key} 마감)")
-                    state["long_pos"] = None
-                    state["last_long_exit"] = w_key
+                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 회복 확인\n• 숏 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
+                        state["long_pos"] = None
+                        state["last_long_exit"] = w_key
 
     sw = evaluate_swing_signal(dbars)
     lg = evaluate_long_signal(wbars)

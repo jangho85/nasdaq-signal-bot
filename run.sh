@@ -1,5 +1,12 @@
 #!/data/data/com.termux/files/usr/bin/bash
 cd "$(dirname "$0")"
+LOCK_FILE=".bot.lock"
+if [ -f "$LOCK_FILE" ] && kill -0 "$(cat "$LOCK_FILE")" 2>/dev/null; then
+  echo "⚠️ 이미 봇이 실행 중입니다 (PID: $(cat "$LOCK_FILE"))"
+  exit 0
+fi
+echo $$ > "$LOCK_FILE"
+trap 'rm -f "$LOCK_FILE"' EXIT
 termux-wake-lock 2>/dev/null || true
 echo "🔄 최신 코드 확인 중..."
 while true; do
@@ -17,7 +24,7 @@ while true; do
       git reset --hard origin/main >/dev/null 2>&1 || echo "⚠️ 업데이트 실패 (기존 코드로 실행)"
     fi
   fi
-  python nasdaq_smart_signal.py
+  python -u nasdaq_smart_signal.py
   echo "⚠️ 봇이 종료되어 5초 후 자동 재시작합니다..."
   sleep 5
 done
