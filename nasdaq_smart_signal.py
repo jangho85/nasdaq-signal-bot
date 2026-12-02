@@ -288,12 +288,24 @@ def flush_tg_queue(state: dict) -> None:
         save_bot_state(state)
 
 
+_LAST_SYNCED_POS_SIG = None
+
 def save_bot_state(state: dict) -> None:
+    global _LAST_SYNCED_POS_SIG
     try:
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
         os.replace(tmp, STATE_FILE)
+        pos_snap = {
+            "active_5m": state.get("active_signal"),
+            "active_1h": state.get("active_1h_signal"),
+            "basis_offset": state.get("basis_offset", 43.5),
+        }
+        sig_str = json.dumps(pos_snap, sort_keys=True, ensure_ascii=False)
+        if sig_str != _LAST_SYNCED_POS_SIG:
+            _LAST_SYNCED_POS_SIG = sig_str
+            sync_live_position_async(pos_snap)
     except Exception as exc:
         print(f"[상태 파일 저장 오류] {exc}")
 
@@ -1920,6 +1932,41 @@ def send_trade_log_telegram(caption: str = "📄 오늘 매매 로그 (trade_log
         return False, "⚠️ 텔레그램 파일 전송 실패"
     except Exception as e:
         return False, f"⚠️ trade_log.csv 전송 오류: {e}"
+
+
+def sync_live_position_async(pos_snap: dict) -> None:
+    """보유 포지션 변동 시 GitHub(logs/live_position.json)에 비동기 업로드해 어시스트와 공유"""
+    gh_tok = str(_CFG.get("GITHUB_TOKEN", "")).strip()
+    if not gh_tok:
+        return
+    import threading
+    def _worker():
+        try:
+            api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/live_position.json"
+            headers = {
+                "Authorization": f"Bearer {gh_tok}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "nasdaq-signal-bot",
+                "Content-Type": "application/json",
+            }
+            sha = None
+            try:
+                req_get = urllib.request.Request(api_url, headers=headers, method="GET")
+                with urllib.request.urlopen(req_get, timeout=10) as r:
+                    sha = json.loads(r.read().decode("utf-8")).get("sha")
+            except urllib.error.HTTPError as he:
+                if he.code != 404:
+                    return
+            body = {**pos_snap, "updated_at": datetime.now(KST).isoformat()}
+            b64 = base64.b64encode(json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
+            payload = {"message": "Sync live_position.json", "content": b64, "branch": "main"}
+            if sha:
+                payload["sha"] = sha
+            req_put = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
+            urllib.request.urlopen(req_put, timeout=10).read()
+        except Exception:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def upload_trade_log_github() -> tuple[bool, str]:
