@@ -1287,19 +1287,18 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sl = round_tick(entry - sl_pts_1h) if sig_dir == "LONG" else round_tick(entry + sl_pts_1h)
     be_t = round_tick(entry + 35.0) if sig_dir == "LONG" else round_tick(entry - 35.0)
     tr_t = round_tick(entry + 80.0) if sig_dir == "LONG" else round_tick(entry - 80.0)
-    badge = "🟢 롱 진입 (매수)" if sig_dir == "LONG" else "🔴 숏 진입 (매도)"
-    risk_1h = int(round(sl_pts_1h * 20.0 * USD_KRW))
+    tp_short_1h = round_tick(entry + 50.0) if sig_dir == "LONG" else round_tick(entry - 50.0)
+    tp_long_1h = round_tick(entry + 150.0) if sig_dir == "LONG" else round_tick(entry - 150.0)
+    badge = "🟢 롱" if sig_dir == "LONG" else "🔴 숏"
+    is_aligned_1h = (sig_dir == "LONG" and e20 > e60) or (sig_dir == "SHORT" and e20 < e60)
+    grade_1h = "💎 추세일치(길게 추천)" if is_aligned_1h else "⚡ 역추세(짧게 추천)"
     msg = (
-        f"⏱️ [1시간봉 데이스윙 신호] {badge}\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"• 권장 수량: NQ (일반 나스닥) 1계약 고정 (손절 약 {risk_1h:,}원)\n"
-        f"• 진입가 (HTS 기준): {to_hts(entry, state)}\n"
-        f"• 손절가 (-{int(sl_pts_1h)}pt · ATR 동적): {to_hts(sl, state)}\n"
-        f"• 1차 본절 (+35pt): {to_hts(be_t, state)} 도달 시 +5pt 이동\n"
-        f"• 2차 추적 (+80pt): {to_hts(tr_t, state)} 이후 고/저점 -35pt\n"
-        f"• 손절 시 즉시 스위칭 없이 깔끔히 청산\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"근거: {reason_1h}\n\n"
+        f"⏱️ [1시간봉] {badge} ({grade_1h})\n"
+        f"👉 진입: {to_hts(entry, state)} (NQ 1계약)\n\n"
+        f"🛡️ 손절: {to_hts(sl, state)} (-{int(sl_pts_1h)}pt)\n"
+        f"🎯 짧게 익절: {to_hts(tp_short_1h, state)} (+50pt)\n"
+        f"🚀 길게 익절: {to_hts(tp_long_1h, state)} (+150pt)\n"
+        f"🔒 본절 +35pt({to_hts(be_t, state)}) / 추적 +80,-35pt\n\n"
         f"❓ 진입하셨나요?"
     )
     sig_id_1h = str(int(time.time()))
@@ -2399,24 +2398,16 @@ def main() -> None:
                     lim_long_tp = round_tick(lim_entry + (100.0 if (h4_ok and h1_ok) else 70.0)) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - (100.0 if (h4_ok and h1_ok) else 70.0))
                     tp_guide = "🚀 추세 대폭발 구간! (길게 목표가 우선)" if (h4_ok and h1_ok) else ("🥇 우량 탄력 구간 (추적 따라가기)" if (h4_ok or adx_val >= 25.0) else "⚡ 일반 구간 (짧게 목표가 익절 권장)")
                     view_state = state if (sig_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
+                    grade_short = "💎 특급" if (h4_ok and h1_ok) else ("🥇 우량" if (h4_ok or adx_val >= 25.0) else "⚡ 일반")
+                    guide_short = "길게 우선" if (h4_ok and h1_ok) else ("추적 우선" if (h4_ok or adx_val >= 25.0) else "짧게 익절")
                     msg = (
-                        f"🚨 [{sig.get('signal_style', '🛡️ 안전한 시그널')}] #{trades_today} {sig['direction']}\n"
-                        f"• 신호 등급: {grade_tag}\n"
-                        f"• 대응 가이드: {tp_guide}\n"
-                        f"{jev_line}"
-                        f"━━━━━━━━━━━━━━\n"
-                        f"• 기법 모드: {plan['mode_name']}\n"
-                        f"• 권장 수량: {plan['product']} 1계약 고정\n"
-                        f"• 추천 지정가 ({lim_label}): {to_hts(lim_entry, view_state)} (10분 내 미체결 시 ❌ No)\n"
-                        f"• 신호 발생가 참고: {to_hts(sig['entry'], view_state)}\n"
-                        f"• 🛡️ 안정형 손절 (-25pt): {to_hts(lim_sl, view_state)}\n"
-                        f"• 🔥 공격형 손절 (-40pt): {to_hts(lim_sl_agg, view_state)} (꼬리 휩쏘 방어 · 승률 69.5%)\n"
-                        f"• 1차 본절 (+20pt): {to_hts(lim_be, view_state)} 도달 시 +2pt 이동\n"
-                        f"• 🎯 짧게 목표가 (+30pt): {to_hts(lim_short_tp, view_state)}\n"
-                        f"• 🚀 길게 목표가 (+{100 if (h4_ok and h1_ok) else 70}pt): {to_hts(lim_long_tp, view_state)} (2차 추적 {to_hts(lim_tr, view_state)})\n"
-                        f"━━━━━━━━━━━━━━\n"
-                        f"근거: {sig['regime']} · {sig['strategy']}\n"
-                        f"흐름: {sig['bias']}\n\n"
+                        f"🚨 [{sig.get('signal_style', '🛡️ 안전')}] #{trades_today} {sig['direction']} ({grade_short} · {guide_short})\n"
+                        f"👉 진입: {to_hts(lim_entry, view_state)} ({lim_label} · NQ 1계약)\n\n"
+                        f"🛡️ 안정 손절: {to_hts(lim_sl, view_state)} (-25pt)\n"
+                        f"🔥 공격 손절: {to_hts(lim_sl_agg, view_state)} (-40pt)\n\n"
+                        f"🎯 짧게 익절: {to_hts(lim_short_tp, view_state)} (+30pt)\n"
+                        f"🚀 길게 익절: {to_hts(lim_long_tp, view_state)} (+{100 if (h4_ok and h1_ok) else 70}pt)\n"
+                        f"🔒 본절 +20pt({to_hts(lim_be, view_state)}) / 추적 +40,-15pt\n\n"
                         f"❓ 진입하셨나요?"
                     )
                     print("\n" + msg)
