@@ -2368,10 +2368,14 @@ def main() -> None:
                     lim_sl = round_tick(lim_entry - SL_POINTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_POINTS)
                     lim_be = round_tick(lim_entry + BREAKEVEN_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BREAKEVEN_TRIGGER_PTS)
                     lim_tr = round_tick(lim_entry + TRAIL_START_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_START_PTS)
+                    lim_short_tp = round_tick(lim_entry + 30.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 30.0)
+                    lim_long_tp = round_tick(lim_entry + (100.0 if (h4_ok and h1_ok) else 70.0)) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - (100.0 if (h4_ok and h1_ok) else 70.0))
+                    tp_guide = "🚀 추세 대폭발 구간! (길게 목표가 우선)" if (h4_ok and h1_ok) else ("🥇 우량 탄력 구간 (추적 따라가기)" if (h4_ok or adx_val >= 25.0) else "⚡ 일반 구간 (짧게 목표가 익절 권장)")
                     view_state = state if (sig_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
                     msg = (
                         f"🚨 [{sig.get('signal_style', '🛡️ 안전한 시그널')}] #{trades_today} {sig['direction']}\n"
                         f"• 신호 등급: {grade_tag}\n"
+                        f"• 대응 가이드: {tp_guide}\n"
                         f"{jev_line}"
                         f"━━━━━━━━━━━━━━\n"
                         f"• 기법 모드: {plan['mode_name']}\n"
@@ -2380,7 +2384,8 @@ def main() -> None:
                         f"• 신호 발생가 참고: {to_hts(sig['entry'], view_state)}\n"
                         f"• 손절가 (-25pt): {to_hts(lim_sl, view_state)}\n"
                         f"• 1차 본절 (+20pt): {to_hts(lim_be, view_state)} 도달 시 +2pt 이동\n"
-                        f"• 2차 추적 (+40pt): {to_hts(lim_tr, view_state)} 이후 고/저점 -15pt\n"
+                        f"• 🎯 짧게 목표가 (+30pt): {to_hts(lim_short_tp, view_state)}\n"
+                        f"• 🚀 길게 목표가 (+{100 if (h4_ok and h1_ok) else 70}pt): {to_hts(lim_long_tp, view_state)} (2차 추적 {to_hts(lim_tr, view_state)})\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"근거: {sig['regime']} · {sig['strategy']}\n"
                         f"흐름: {sig['bias']}\n\n"
