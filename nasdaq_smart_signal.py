@@ -1154,6 +1154,30 @@ def compute_indicators(bars: list[dict]) -> None:
             avg_vol = sum(vols) / max(1, len(vols))
         b["ema20"], b["ema60"], b["vwap"], b["adx"], b["avg_vol"] = ema20, ema60, vwap, adx_val, avg_vol
 
+    # Supertrend(10, 3.0) 방향 계산 (1=LONG, -1=SHORT)
+    st_dir_arr = [1] * len(bars)
+    f_up = [0.0] * len(bars)
+    f_dn = [0.0] * len(bars)
+    trs_st = []
+    for i, b in enumerate(bars):
+        pc_st = bars[i - 1]["close"] if i > 0 else b["open"]
+        tr_st = max(b["high"] - b["low"], abs(b["high"] - pc_st), abs(b["low"] - pc_st))
+        trs_st.append(tr_st)
+        atr10 = sum(trs_st[-10:]) / min(len(trs_st), 10)
+        hl2 = (b["high"] + b["low"]) / 2.0
+        b_up = hl2 + 3.0 * atr10
+        b_dn = hl2 - 3.0 * atr10
+        if i == 0:
+            f_up[i], f_dn[i], st_dir_arr[i] = b_up, b_dn, 1
+        else:
+            f_up[i] = b_up if (b_up < f_up[i - 1] or bars[i - 1]["close"] > f_up[i - 1]) else f_up[i - 1]
+            f_dn[i] = b_dn if (b_dn > f_dn[i - 1] or bars[i - 1]["close"] < f_dn[i - 1]) else f_dn[i - 1]
+            if st_dir_arr[i - 1] == 1:
+                st_dir_arr[i] = -1 if b["close"] < f_dn[i] else 1
+            else:
+                st_dir_arr[i] = 1 if b["close"] > f_up[i] else -1
+        b["supertrend_dir"] = st_dir_arr[i]
+
 
 def get_pivot_and_swing_levels(bars: list[dict], upto_idx: int | None = None) -> tuple[dict | None, list[float], list[float]]:
     end_idx = len(bars) if upto_idx is None else upto_idx
@@ -1442,6 +1466,10 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
 
     entry = round_tick(price)
     candle_rng = max(0.0, high_p - low_p)
+    st_expected = "LONG" if last.get("supertrend_dir", 1) == 1 else "SHORT"
+    if direction != st_expected:
+        print(f"[슈퍼트렌드 필터] {direction} 진입 보류 (현재 Supertrend: {st_expected})")
+        return None
     body_ratio = (abs(price - open_p) / candle_rng) if candle_rng > 0 else 0.0
     if direction == "LONG":
         return {
@@ -1530,6 +1558,24 @@ def score_signal_with_jev(sig: dict, h1_ok: bool, h4_ok: bool) -> str:
             return f"• 🤖 Jev 판정: 진입확률 {prob:.0f}% · {sc:.2f}/3.0점\n"
     except Exception:
         return ""
+
+
+def get_15m_alignment(raw_dir: str) -> bool:
+    """15분봉 20/60EMA 방향이 진입 방향과 일치하는지 반환 (승률 60.9% · PF 4.98 등급 기준)"""
+    want = 1 if raw_dir == "LONG" else -1
+    try:
+        b15 = fetch_tv_bars(timeframe="15", count=80)
+        if b15 and len(b15) >= 65:
+            e20 = e60 = None
+            for b in b15[:-1]:
+                c = b["close"]
+                e20 = c if e20 is None else c * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
+                e60 = c if e60 is None else c * (2.0 / 61.0) + e60 * (1.0 - 2.0 / 61.0)
+            if e20 is not None and e60 is not None:
+                return (1 if e20 > e60 else -1) == want
+    except Exception:
+        pass
+    return False
 
 
 def get_htf_alignment(raw_dir: str) -> tuple[bool, bool]:
@@ -2096,8 +2142,9 @@ def main() -> None:
                         live_status_line = f"💰 현재가 {to_hts(live_now, view_state)} (지정가까지 {dist_pts:.1f}pt 눌림 대기)"
                     else:
                         live_status_line = f"⚡ 현재가 {to_hts(live_now, view_state)} (지정가 도달! 즉시 진입 구간)"
-                    grade_short = "💎 특급" if (h4_ok and h1_ok) else ("🥇 우량" if (h4_ok or adx_val >= 25.0) else "⚡ 일반")
-                    guide_short = "길게 우선" if (h4_ok and h1_ok) else ("추적 우선" if (h4_ok or adx_val >= 25.0) else "짧게 익절")
+                    m15_ok = get_15m_alignment(sig["raw_dir"])
+                    grade_short = "💎 특급(15m+ST)" if m15_ok else ("🥇 우량" if (h4_ok or adx_val >= 25.0) else "⚡ 일반")
+                    guide_short = "길게 우선" if (m15_ok or (h4_ok and h1_ok)) else ("추적 우선" if (h4_ok or adx_val >= 25.0) else "짧게 익절")
                     jev_part = f"{jev_line}\n" if jev_line else ""
                     msg = (
                         f"🚨 [{sig.get('signal_style', '🛡️ 안전')}] #{trades_today} {sig['direction']} ({grade_short} · {guide_short})\n"

@@ -133,6 +133,10 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
                 if l5 > float(prev5_2["high"]) + 3.0 and c5 > o5 and c5 > vwap: sdir = "LONG"; style = "FVG갭"
                 elif h5 < float(prev5_2["low"]) - 3.0 and c5 < o5 and c5 < vwap: sdir = "SHORT"; style = "FVG갭"
             if sdir:
+                st_exp = "LONG" if int(last5.get("supertrend_dir", 1)) == 1 else "SHORT"
+                if sdir != st_exp:
+                    sdir = None
+            if sdir:
                 lim = round((c5 - 10.0) if sdir == "LONG" else (c5 + 10.0), 2)
                 st["pend_5m"] = {"dir": sdir, "style": style, "lim": lim, "bars_left": 2}
                 sl_v = lim - 25.0 if sdir == "LONG" else lim + 25.0
