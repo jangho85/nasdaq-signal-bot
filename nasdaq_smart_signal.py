@@ -1965,6 +1965,33 @@ def main() -> None:
                     last_notified_sl = float(active_signal.get("last_notified_sl", old_sl))
                     old_peak = float(active_signal["peak"])
 
+                    if active_signal.get("status", "OPEN") == "PENDING":
+                        created_ts = float(active_signal.get("created_at", time.time()))
+                        exp_ts = float(active_signal.get("expires_at", created_ts + 600.0))
+                        b1m = fetch_tv_bars("1", 5) or []
+                        rec_1m = [x for x in b1m if x["dt"].timestamp() >= created_ts - 60.0]
+                        if dr == "LONG":
+                            lo_1m = min([cur_p] + [float(x["low"]) for x in rec_1m])
+                            filled = lo_1m <= entry
+                        else:
+                            hi_1m = max([cur_p] + [float(x["high"]) for x in rec_1m])
+                            filled = hi_1m >= entry
+                        if filled:
+                            active_signal["status"] = "OPEN"
+                            active_signal["peak"] = max(entry, cur_p) if dr == "LONG" else min(entry, cur_p)
+                            state["active_signal"] = active_signal
+                            save_bot_state(state)
+                            ok_f = send_reliable(f"✅ [지정가 체결 확인] HTS {to_hts(entry, state)} 도달! 지금부터 본절·손절 추적 시작", state)
+                            log_trade_event("FILLED", dr, entry, state, sl_oanda=old_sl, telegram_ok=ok_f)
+                        elif time.time() >= exp_ts:
+                            log_trade_event("EXPIRED", dr, cur_p, state, sl_oanda=old_sl, telegram_ok=True, note="10m_unfilled")
+                            send_reliable(f"⌛ [미체결 취소] 지정가 {to_hts(entry, state)} 10분 내 미도달로 추적 종료", state)
+                            state["active_signal"] = None
+                            save_bot_state(state)
+                            continue
+                        else:
+                            continue
+
                     cur_plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                     if dr == "LONG":
                         active_signal["peak"] = max(old_peak, cur_p)
@@ -2157,6 +2184,9 @@ def main() -> None:
                     last_heartbeat_ts = time.time()
                     state["active_signal"] = {
                         "signal_id": sig_id_5m,
+                        "status": "PENDING",
+                        "created_at": time.time(),
+                        "expires_at": time.time() + 600.0,
                         "dir": sig["raw_dir"], "entry": lim_entry, "sl": lim_sl,
                         "last_notified_sl": lim_sl, "peak": lim_entry,
                         "be_notified": False, "is_switch": False,
