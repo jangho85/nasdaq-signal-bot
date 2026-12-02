@@ -2013,7 +2013,7 @@ def main() -> None:
                             state["active_signal"] = None
                         if int(state.get("daily_losses", 0)) >= 2 and not state.get("kill_switch_notified", False):
                             state["kill_switch_notified"] = True
-                            send_reliable("🛑 [일일 2패 킬스위치 발동]\n금일 손절 2회 도달로 오늘 밤 단타 신호를 자동 종료합니다. (내일 본장 자동 재개)", state)
+                            send_reliable("🛑 [서킷 브레이커 발동 · 오늘은 쉬어가자!]\n금일 5분봉 손절 2회 도달로 오늘 밤 단타 신호를 자동 종료합니다.\n이런 날은 멈추고 쉬어가는 게 제일 크게 버는 거예요. 내일 본장에서 다시 뵙겠습니다!", state)
                     else:
                         state["active_signal"] = active_signal
                         if time.time() - last_heartbeat_ts >= 600:
