@@ -535,17 +535,19 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
             elif text in ("/차트", "차트", "/chart"):
                 try:
                     import chart_renderer
-                    b_ch, src_ch = fetch_5m_bars()
+                    b_ch = fetch_tv_bars("5", 120)
+                    src_ch = "oanda"
+                    if not b_ch or len(b_ch) < 30:
+                        b_ch, src_ch = fetch_5m_bars()
                     if not b_ch or len(b_ch) < 30:
                         send_telegram("⚠️ 차트 데이터를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
                     else:
-                        b_ch = b_ch[:-1]
                         compute_indicators(b_ch)
                         off_ch = fetch_nq_basis_offset(state.get("basis_offset", 43.5), price_source=src_ch) if src_ch != "gosutop" else 0.0
                         out_png = os.path.join(BASE_DIR, "logs", "nq_chart.png")
                         chart_renderer.render_nq_chart_png(b_ch, offset=off_ch, active_signal=state.get("active_signal"), out_path=out_png)
                         cur_p = float(b_ch[-1]["close"]) + off_ch
-                        cap = f"📊 NQ 5분봉 실시간 차트 ({cur_p:,.2f} · ▲롱 / ▼숏 진입구간 표시)"
+                        cap = f"📊 NQ 5분봉 실시간 차트 ({cur_p:,.2f} · {b_ch[-1]['dt'].strftime('%H:%M')} 현재봉)"
                         if not send_telegram_photo(out_png, caption=cap):
                             send_telegram("⚠️ 차트 이미지 전송에 실패했어요.")
                 except Exception as exc_ch:
