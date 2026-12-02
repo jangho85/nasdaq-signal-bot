@@ -904,10 +904,57 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
     # 재호님 실전 원칙(2026-12-02): 낮장 신규 진입 완전 차단, 밤 본장 23:30 ~ 01:30 KST 전용 (5분봉과 독립 수신)
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
+    s_date = (now_kst - timedelta(hours=8)).date().isoformat()
+    if now_kst.weekday() < 5 and 2230 <= kst_hhmm <= 2235 and state.get("last_2230_brief_date") != s_date:
+        state["last_2230_brief_date"] = s_date
+        save_bot_state(state)
+        try:
+            bars_a, src_a = fetch_1h_bars()
+            bars_a = [b for b in bars_a if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
+            if len(bars_a) >= 70:
+                e20a = e60a = None
+                k20, k60 = 2.0 / 21.0, 2.0 / 61.0
+                trs_a = []
+                for idx_a, ba in enumerate(bars_a):
+                    ca = float(ba["close"])
+                    e20a = ca if e20a is None else ca * k20 + e20a * (1.0 - k20)
+                    e60a = ca if e60a is None else ca * k60 + e60a * (1.0 - k60)
+                    pca = float(bars_a[idx_a - 1]["close"]) if idx_a > 0 else ca
+                    trs_a.append(max(float(ba["high"]) - float(ba["low"]), abs(float(ba["high"]) - pca), abs(float(ba["low"]) - pca)))
+                atr_a = sum(trs_a[-14:]) / min(len(trs_a), 14)
+                sl_d = min(90.0, max(45.0, round(atr_a * 1.1)))
+                view_a = state if src_a == "oanda" else {**state, "basis_offset": 0.0}
+                if e20a > e60a:
+                    h1_line = f"🟢 롱 {to_hts(e20a, view_a)} (손절 {to_hts(e20a - sl_d, view_a)} / -{sl_d:.0f}pt)"
+                else:
+                    h1_line = f"🔴 숏 {to_hts(e20a, view_a)} (손절 {to_hts(e20a + sl_d, view_a)} / -{sl_d:.0f}pt)"
+                sw_line, lg_line = "신호 없음", "신호 없음"
+                try:
+                    import nasdaq_swing_long as swl
+                    db_a = swl.fetch_yahoo_bars("1d", "1y")
+                    wb_a = swl.fetch_yahoo_bars("1wk", "3y")
+                    sw_s = swl.evaluate_swing_signal(db_a) if db_a else None
+                    lg_s = swl.evaluate_long_signal(wb_a) if wb_a else None
+                    if sw_s:
+                        ic = "🟢 롱" if sw_s["side"] == "LONG" else "🔴 숏"
+                        sw_line = f"{ic} {sw_s['limit_entry']:,.1f} (손절 {sw_s['sl']:,.1f})"
+                    if lg_s:
+                        ic = "🟢 롱" if lg_s["side"] == "LONG" else "🔴 숏"
+                        lg_line = f"{ic} {lg_s['limit_entry']:,.1f} (손절 {lg_s['sl']:,.1f})"
+                except Exception:
+                    pass
+                msg_2230 = (
+                    f"⏰ [본장 1시간 전 · 미리 걸어둘 자리]\n"
+                    f"• 1H 데이스윙: {h1_line}\n"
+                    f"• 일봉 스윙: {sw_line}\n"
+                    f"• 주봉 장기: {lg_line}"
+                )
+                send_reliable(msg_2230, state)
+        except Exception:
+            pass
+
     if not (kst_hhmm >= 2330 or kst_hhmm <= 130):
         return
-
-    s_date = (now_kst - timedelta(hours=8)).date().isoformat()
     if state.get("last_1h_trade_date") == s_date:
         return
     bars, feed_src = fetch_1h_bars()
