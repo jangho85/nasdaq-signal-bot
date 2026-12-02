@@ -912,19 +912,23 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             bars_a, src_a = fetch_1h_bars()
             bars_a = [b for b in bars_a if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
             if len(bars_a) >= 70:
-                e20a = e60a = None
-                k20, k60 = 2.0 / 21.0, 2.0 / 61.0
-                trs_a = []
-                for idx_a, ba in enumerate(bars_a):
-                    ca = float(ba["close"])
-                    e20a = ca if e20a is None else ca * k20 + e20a * (1.0 - k20)
-                    e60a = ca if e60a is None else ca * k60 + e60a * (1.0 - k60)
-                    pca = float(bars_a[idx_a - 1]["close"]) if idx_a > 0 else ca
-                    trs_a.append(max(float(ba["high"]) - float(ba["low"]), abs(float(ba["high"]) - pca), abs(float(ba["low"]) - pca)))
+                compute_indicators(bars_a)
+                last_a = bars_a[-1]
+                e20a = float(last_a["ema20"])
+                e60a = float(last_a["ema60"])
+                adx_a = float(last_a.get("adx", 0.0))
+                st_a = int(last_a.get("supertrend_dir", 1))
+                trs_a = [
+                    max(float(ba["high"]) - float(ba["low"]), abs(float(ba["high"]) - float(bars_a[idx_a - 1]["close"])), abs(float(ba["low"]) - float(bars_a[idx_a - 1]["close"])))
+                    for idx_a, ba in enumerate(bars_a) if idx_a > 0
+                ]
                 atr_a = sum(trs_a[-14:]) / min(len(trs_a), 14)
                 sl_d = min(90.0, max(45.0, round(atr_a * 1.1)))
                 view_a = state if src_a == "oanda" else {**state, "basis_offset": 0.0}
-                if e20a > e60a:
+                want_dir = 1 if e20a > e60a else -1
+                if adx_a < 20.0 or st_a != want_dir:
+                    h1_line = f"⏸️ 관망 (ADX {adx_a:.1f} · 슈퍼트렌드 미달)"
+                elif e20a > e60a:
                     h1_line = f"🟢 롱 {to_hts(e20a, view_a)} (손절 {to_hts(e20a - sl_d, view_a)} / -{sl_d:.0f}pt)"
                 else:
                     h1_line = f"🔴 숏 {to_hts(e20a, view_a)} (손절 {to_hts(e20a + sl_d, view_a)} / -{sl_d:.0f}pt)"
