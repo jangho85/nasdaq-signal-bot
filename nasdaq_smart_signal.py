@@ -2473,12 +2473,27 @@ def main() -> None:
                     lim_long_tp = round_tick(lim_entry + (100.0 if (h4_ok and h1_ok) else 70.0)) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - (100.0 if (h4_ok and h1_ok) else 70.0))
                     tp_guide = "🚀 추세 대폭발 구간! (길게 목표가 우선)" if (h4_ok and h1_ok) else ("🥇 우량 탄력 구간 (추적 따라가기)" if (h4_ok or adx_val >= 25.0) else "⚡ 일반 구간 (짧게 목표가 익절 권장)")
                     view_state = state if (sig_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
+                    live_now = fetch_latest_price(prefer_source=sig_src) or sig["entry"]
+                    dist_pts = (live_now - lim_entry) if sig["raw_dir"] == "LONG" else (lim_entry - live_now)
+                    if dist_pts >= 30.0:
+                        trades_today = max(0, trades_today - 1)
+                        state["trades_today"] = trades_today
+                        save_bot_state(state)
+                        print(f"[신호 스킵] 이미 지정가 대비 +{dist_pts:.1f}pt 선행 이탈로 추격 방지 스킵")
+                        continue
+                    if dist_pts >= 20.0:
+                        live_status_line = f"🚫 현재가 {to_hts(live_now, view_state)} (+{dist_pts:.1f}pt 이탈 · 추격 금지, 지정가만 대기)"
+                    elif dist_pts > 0.0:
+                        live_status_line = f"💰 현재가 {to_hts(live_now, view_state)} (지정가까지 {dist_pts:.1f}pt 눌림 대기)"
+                    else:
+                        live_status_line = f"⚡ 현재가 {to_hts(live_now, view_state)} (지정가 도달! 즉시 진입 구간)"
                     grade_short = "💎 특급" if (h4_ok and h1_ok) else ("🥇 우량" if (h4_ok or adx_val >= 25.0) else "⚡ 일반")
                     guide_short = "길게 우선" if (h4_ok and h1_ok) else ("추적 우선" if (h4_ok or adx_val >= 25.0) else "짧게 익절")
                     jev_part = f"{jev_line}\n" if jev_line else ""
                     msg = (
                         f"🚨 [{sig.get('signal_style', '🛡️ 안전')}] #{trades_today} {sig['direction']} ({grade_short} · {guide_short})\n"
-                        f"👉 진입: {to_hts(lim_entry, view_state)} ({lim_label} · NQ 1계약)\n\n"
+                        f"👉 진입: {to_hts(lim_entry, view_state)} ({lim_label} · NQ 1계약)\n"
+                        f"{live_status_line}\n\n"
                         f"{jev_part}"
                         f"🛡️ 안정 손절: {to_hts(lim_sl, view_state)} (-25pt)\n"
                         f"🔥 공격 손절: {to_hts(lim_sl_agg, view_state)} (-40pt)\n\n"
@@ -2525,10 +2540,21 @@ def main() -> None:
                         lim_long_tp = round_tick(lim_entry + 100.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 100.0)
                         jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
                         jev_part = f"{jev_line}\n" if jev_line else ""
+                        live_now_g = fetch_latest_price(prefer_source=sig_src) or sig["entry"]
+                        dist_g = (live_now_g - lim_entry) if sig["raw_dir"] == "LONG" else (lim_entry - live_now_g)
+                        if dist_g >= 30.0:
+                            continue
+                        if dist_g >= 20.0:
+                            live_st_g = f"🚫 현재가 {to_hts(live_now_g, view_state)} (+{dist_g:.1f}pt 이탈 · 추격 금지)"
+                        elif dist_g > 0.0:
+                            live_st_g = f"💰 현재가 {to_hts(live_now_g, view_state)} (지정가까지 {dist_g:.1f}pt 대기)"
+                        else:
+                            live_st_g = f"⚡ 현재가 {to_hts(live_now_g, view_state)} (지정가 도달! 진입 구간)"
                         msg = (
                             f"💎 [장외 특급 타점 포착! · {sig['bar_time'][11:16]}]\n"
                             f"• 기법: 💎 특급 · {sig.get('signal_style', '안전')} (1H일치 · ADX {adx_val:.1f})\n"
-                            f"👉 추천 진입: {to_hts(lim_entry, view_state)} ({lim_label} · {sig['direction']})\n\n"
+                            f"👉 추천 진입: {to_hts(lim_entry, view_state)} ({lim_label} · {sig['direction']})\n"
+                            f"{live_st_g}\n\n"
                             f"{jev_part}"
                             f"🛡️ 안정 손절: {to_hts(lim_sl, view_state)} (-25pt)\n"
                             f"🔥 공격 손절: {to_hts(lim_sl_agg, view_state)} (-40pt)\n\n"
