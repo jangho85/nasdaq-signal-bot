@@ -1183,9 +1183,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         save_bot_state(state)
         return
 
-    # 재호님 실전 원칙(2026-12-02): 낮장 신규 진입 완전 차단, 밤 본장 23:30 ~ 01:30 KST 전용
+    # 재호님 실전 원칙(2026-12-02): 낮장 신규 진입 완전 차단, 밤 본장 23:30 ~ 01:30 KST 전용 (5분봉과 독립 수신)
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
-    if not (kst_hhmm >= 2330 or kst_hhmm <= 130) or state.get("active_signal") is not None:
+    if not (kst_hhmm >= 2330 or kst_hhmm <= 130):
         return
 
     s_date = (now_kst - timedelta(hours=8)).date().isoformat()
@@ -2281,17 +2281,18 @@ def main() -> None:
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
 
-        elif in_trading_window(now) and state.get("active_1h_signal") is None and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2:
+        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2:
             try:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
                 if sig and sig.get("bar_time") != state.get("last_signal_bar", ""):
                     sig_src = classify_feed_source(sig.get("feed", ""))
-                    state["price_source"] = sig_src
-                    if sig_src in ("gosutop", "yahoo"):
-                        state["basis_offset"] = 0.0
-                    elif not state.get("manual_offset", False):
-                        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+                    if state.get("active_1h_signal") is None:
+                        state["price_source"] = sig_src
+                        if sig_src in ("gosutop", "yahoo"):
+                            state["basis_offset"] = 0.0
+                        elif not state.get("manual_offset", False):
+                            state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
                     trades_today += 1
                     state["trades_today"] = trades_today
                     state["last_signal_bar"] = sig.get("bar_time", "")
