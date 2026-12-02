@@ -1,16 +1,6 @@
 {
   "active_5m": null,
-  "active_1h": {
-    "signal_id": "1796221874",
-    "dir": "LONG",
-    "entry": 27437.25,
-    "sl": 27347.25,
-    "last_notified_sl": 27347.25,
-    "peak": 27437.25,
-    "be_notified": false,
-    "source": "oanda",
-    "is_switch": false
-  },
+  "active_1h": null,
   "basis_offset": 38.5,
-  "updated_at": "2026-12-02T23:31:16.062583+09:00"
+  "updated_at": "2026-12-02T23:32:33.485393+09:00"
 }
