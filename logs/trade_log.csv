@@ -1,0 +1,4 @@
+﻿timestamp_kst,event,direction,oanda_price,basis_offset,hts_price,sl_hts,pnl_pts,telegram_ok,note
+2026-12-02 23:31:15,1H_ENTRY,LONG,27437.25,38.5,27475.75,27385.75,0.0,True,
+2026-12-02 23:42:11,ENTRY,SHORT,27282.25,38.0,27320.25,27345.25,0.0,True,상승장 (ADX 23.2) | 전일 고·저/피벗 저항선 반락 + 거래량 확인 | pull-10pt
+2026-12-02 23:44:35,EXIT,SHORT,27313.0,38.0,27351.0,27345.25,-25.0,True,cur_pnl=-30.75pt
