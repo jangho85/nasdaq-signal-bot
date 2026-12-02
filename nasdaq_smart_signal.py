@@ -690,7 +690,7 @@ def _tv_msg(func: str, args: list) -> str:
     return f"~m~{len(body)}~m~{body}"
 
 
-def fetch_tv_bars(timeframe: str = "5", count: int = 150) -> list[dict] | None:
+def fetch_tv_bars(timeframe: str = "5", count: int = 150, symbol: str = TV_SYMBOL) -> list[dict] | None:
     sock = None
     try:
         ctx = ssl.create_default_context()
@@ -721,7 +721,7 @@ def fetch_tv_bars(timeframe: str = "5", count: int = 150) -> list[dict] | None:
             sock,
             _tv_msg(
                 "resolve_symbol",
-                [cs, "sds_sym_1", f'={{"symbol":"{TV_SYMBOL}","adjustment":"splits"}}'],
+                [cs, "sds_sym_1", f'={{"symbol":"{symbol}","adjustment":"splits"}}'],
             ),
         )
         _tv_ws_send(sock, _tv_msg("create_series", [cs, "sds_1", "s1", "sds_sym_1", timeframe, count]))
@@ -1572,51 +1572,18 @@ def get_htf_alignment(raw_dir: str) -> tuple[bool, bool]:
     return h1_ok, h4_ok
 
 
-def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = None) -> float:
-    """고수탑 실시간 NQ 사용 시 0.0, OANDA 사용 시 1분 실시간 선물가·고수탑-OANDA 갭으로 보정"""
-    if price_source in ("gosutop", "yahoo"):
-        return 0.0
+def fetch_nq_basis_offset(fallback: float = 38.5, price_source: str | None = None) -> float:
+    """TradingView CME_MINI:NQ1! vs OANDA:NAS100USD 동일 시각 1분봉 15개 중앙값으로 자동 보정"""
     try:
-        # 1순위: 고수탑이 살아있으면 고수탑 실시간가 - OANDA 현재가 차이(가장 정확, 0pt 오차)
-        if GOSUTOP_FEED.configured():
-            p_g = GOSUTOP_FEED.fetch_latest_price()
-            bars_tv1 = fetch_tv_bars(timeframe="1", count=2)
-            if p_g is not None and bars_tv1:
-                diff_g = round_tick(float(p_g) - float(bars_tv1[-1]["close"]))
-                if -100.0 <= diff_g <= 250.0:
-                    return diff_g
-        # 2순위: Yahoo NQ=F 실시간 meta(regularMarketPrice) 또는 1분봉 매칭
-        req = urllib.request.Request(
-            "https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?range=1d&interval=1m",
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        res = data["chart"]["result"][0]
-        bars_tv = fetch_tv_bars(timeframe="1", count=30)
-        ts_list = res.get("timestamp") or []
-        closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
-        # 1순위: 야후 정각 완료 1분봉 최근 10개와 같은 시각 OANDA 1분봉 차이의 중앙값(Median)
-        if bars_tv:
-            diffs_m = []
-            for t, c in zip(reversed(ts_list), reversed(closes)):
-                if c is not None and (int(t) % 60 == 0):
-                    matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - int(t)))
-                    if abs(matched["dt"].timestamp() - int(t)) <= 15:
-                        d_val = round_tick(float(c) - matched["close"])
-                        if 0.0 <= d_val <= 110.0:
-                            diffs_m.append(d_val)
-                    if len(diffs_m) >= 10:
-                        break
+        cme = fetch_tv_bars(timeframe="1", count=15, symbol="CME_MINI:NQ1!")
+        oanda = fetch_tv_bars(timeframe="1", count=30, symbol=TV_SYMBOL)
+        if cme and oanda:
+            o_map = {b["dt"]: b["close"] for b in oanda}
+            diffs_m = [round_tick(b["close"] - o_map[b["dt"]]) for b in cme if b["dt"] in o_map]
+            diffs_m = [d for d in diffs_m if -20.0 <= d <= 150.0]
             if diffs_m:
                 diffs_m.sort()
-                return diffs_m[len(diffs_m) // 2]
-        nq_meta = res["meta"].get("regularMarketPrice")
-        tv_price = bars_tv[-1]["close"] if bars_tv else fetch_latest_price(prefer_source="oanda")
-        if nq_meta is not None and tv_price is not None:
-            diff = round_tick(float(nq_meta) - float(tv_price))
-            if 0.0 <= diff <= 110.0:
-                return diff
+                return round_tick(diffs_m[len(diffs_m) // 2])
     except Exception:
         pass
     return fallback
