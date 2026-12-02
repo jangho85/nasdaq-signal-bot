@@ -2392,6 +2392,7 @@ def main() -> None:
                     lim_entry = sig.get("limit_entry") or (round_tick(sig["entry"] - 10.0) if sig["raw_dir"] == "LONG" else round_tick(sig["entry"] + 10.0))
                     lim_label = "FVG 갭 경계" if sig.get("limit_entry") else "-10pt 눌림"
                     lim_sl = round_tick(lim_entry - SL_POINTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_POINTS)
+                    lim_sl_agg = round_tick(lim_entry - 40.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + 40.0)
                     lim_be = round_tick(lim_entry + BREAKEVEN_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BREAKEVEN_TRIGGER_PTS)
                     lim_tr = round_tick(lim_entry + TRAIL_START_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_START_PTS)
                     lim_short_tp = round_tick(lim_entry + 30.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 30.0)
@@ -2408,7 +2409,8 @@ def main() -> None:
                         f"• 권장 수량: {plan['product']} 1계약 고정\n"
                         f"• 추천 지정가 ({lim_label}): {to_hts(lim_entry, view_state)} (10분 내 미체결 시 ❌ No)\n"
                         f"• 신호 발생가 참고: {to_hts(sig['entry'], view_state)}\n"
-                        f"• 손절가 (-25pt): {to_hts(lim_sl, view_state)}\n"
+                        f"• 🛡️ 안정형 손절 (-25pt): {to_hts(lim_sl, view_state)}\n"
+                        f"• 🔥 공격형 손절 (-40pt): {to_hts(lim_sl_agg, view_state)} (꼬리 휩쏘 방어 · 승률 69.5%)\n"
                         f"• 1차 본절 (+20pt): {to_hts(lim_be, view_state)} 도달 시 +2pt 이동\n"
                         f"• 🎯 짧게 목표가 (+30pt): {to_hts(lim_short_tp, view_state)}\n"
                         f"• 🚀 길게 목표가 (+{100 if (h4_ok and h1_ok) else 70}pt): {to_hts(lim_long_tp, view_state)} (2차 추적 {to_hts(lim_tr, view_state)})\n"
