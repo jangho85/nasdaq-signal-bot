@@ -1939,6 +1939,12 @@ def main() -> None:
         except Exception as exc:
             print(f"[1시간봉 데이스윙 오류] {exc}")
 
+        try:
+            import cl_signal_bot
+            cl_signal_bot.run_cl_cycle(now, fetch_tv_bars, compute_indicators, lambda m: send_reliable(m, state))
+        except Exception as exc:
+            print(f"[오일 봇 오류] {exc}")
+
         if now.hour == 23 and now.minute >= 30 and state.get("rollover_notified_date") != today:
             d_kst = now.date()
             if d_kst.month in (3, 6, 9, 12):
