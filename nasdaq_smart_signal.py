@@ -538,7 +538,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                         b_ch = b_ch[:-1]
                         compute_indicators(b_ch)
                         off_ch = fetch_nq_basis_offset(state.get("basis_offset", 43.5), price_source=src_ch) if src_ch != "gosutop" else 0.0
-                        out_png = os.path.join(LOG_DIR, "nq_chart.png")
+                        out_png = os.path.join(BASE_DIR, "logs", "nq_chart.png")
                         chart_renderer.render_nq_chart_png(b_ch, offset=off_ch, active_signal=state.get("active_signal"), out_path=out_png)
                         cur_p = float(b_ch[-1]["close"]) + off_ch
                         cap = f"📊 NQ 5분봉 실시간 차트 ({cur_p:,.2f} · ▲롱 / ▼숏 진입구간 표시)"
