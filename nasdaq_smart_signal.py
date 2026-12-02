@@ -1965,19 +1965,21 @@ def fetch_nq_basis_offset(fallback: float = 43.5, price_source: str | None = Non
         bars_tv = fetch_tv_bars(timeframe="1", count=30)
         ts_list = res.get("timestamp") or []
         closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
-        nq_ts, nq_price = None, None
-        # 맨 끝 봉이 :33초 같은 미완성 틱일 수 있으므로 정각(t % 60 == 0) 완료된 1분봉만 사용
-        for t, c in zip(reversed(ts_list), reversed(closes)):
-            if c is not None and (int(t) % 60 == 0):
-                nq_ts, nq_price = int(t), float(c)
-                break
-        # 1순위: 야후 정각 완료 1분봉과 정확히 같은 시각(15초 이내)의 OANDA 1분봉 비교
-        if nq_price is not None and bars_tv:
-            matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - nq_ts))
-            if abs(matched["dt"].timestamp() - nq_ts) <= 15:
-                diff = round_tick(nq_price - matched["close"])
-                if 0.0 <= diff <= 110.0:
-                    return diff
+        # 1순위: 야후 정각 완료 1분봉 최근 10개와 같은 시각 OANDA 1분봉 차이의 중앙값(Median)
+        if bars_tv:
+            diffs_m = []
+            for t, c in zip(reversed(ts_list), reversed(closes)):
+                if c is not None and (int(t) % 60 == 0):
+                    matched = min(bars_tv, key=lambda b: abs(b["dt"].timestamp() - int(t)))
+                    if abs(matched["dt"].timestamp() - int(t)) <= 15:
+                        d_val = round_tick(float(c) - matched["close"])
+                        if 0.0 <= d_val <= 110.0:
+                            diffs_m.append(d_val)
+                    if len(diffs_m) >= 10:
+                        break
+            if diffs_m:
+                diffs_m.sort()
+                return diffs_m[len(diffs_m) // 2]
         nq_meta = res["meta"].get("regularMarketPrice")
         tv_price = bars_tv[-1]["close"] if bars_tv else fetch_latest_price(prefer_source="oanda")
         if nq_meta is not None and tv_price is not None:
