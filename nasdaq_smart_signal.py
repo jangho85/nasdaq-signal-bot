@@ -231,6 +231,42 @@ def send_telegram(message: str, reply_markup: dict | None = None) -> bool:
     return False
 
 
+def send_telegram_photo(photo_path: str, caption: str = "") -> bool:
+    token = TELEGRAM_BOT_TOKEN.strip()
+    chat_id = TELEGRAM_CHAT_ID.strip()
+    if not token or not chat_id or not os.path.exists(photo_path):
+        return False
+    boundary = f"----PickleChartBoundary{int(time.time() * 1000)}"
+    with open(photo_path, "rb") as f:
+        img_bytes = f.read()
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
+    ]
+    if caption:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode("utf-8")
+        )
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"nq_chart.png\"\r\nContent-Type: image/png\r\n\r\n".encode("utf-8")
+        + img_bytes
+        + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    )
+    body = b"".join(parts)
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(body))},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception as exc:
+        print(f"[텔레그램 차트 전송 오류] {exc}")
+        return False
+
+
 def load_bot_state() -> dict:
     defaults = {
         "margin_krw": DEFAULT_MARGIN_KRW,
@@ -478,6 +514,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "📘 [나스닥100 봇 명령어 안내]\n"
                     "━━━━━━━━━━━━━━\n"
                     "• /상태 : 현재 증거금·계약수·시세 출처·글로벌 흐름 확인\n"
+                    "• /차트 : 최근 5분봉 차트 + 진입구간 화살표 이미지 전송\n"
                     "• /업데이트 : 최신 코드 확인 및 자동 백업·적용\n"
                     "• /로그동기화 : 오늘 매매 로그(trade_log.csv) 텔레그램 전송\n"
                     "• /백업 : 저장된 백업 파일 목록 보기\n"
@@ -491,6 +528,24 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "💡 매매 시간: 평일 밤 23:35 ~ 새벽 01:00 KST 고정\n"
                     "💡 손절 -25pt · +20pt 본절 이동 · +40pt부터 -15pt 추적"
                 )
+            elif text in ("/차트", "차트", "/chart"):
+                try:
+                    import chart_renderer
+                    b_ch, src_ch = fetch_5m_bars()
+                    if not b_ch or len(b_ch) < 30:
+                        send_telegram("⚠️ 차트 데이터를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
+                    else:
+                        b_ch = b_ch[:-1]
+                        compute_indicators(b_ch)
+                        off_ch = fetch_nq_basis_offset(state.get("basis_offset", 43.5), price_source=src_ch) if src_ch != "gosutop" else 0.0
+                        out_png = os.path.join(LOG_DIR, "nq_chart.png")
+                        chart_renderer.render_nq_chart_png(b_ch, offset=off_ch, active_signal=state.get("active_signal"), out_path=out_png)
+                        cur_p = float(b_ch[-1]["close"]) + off_ch
+                        cap = f"📊 NQ 5분봉 실시간 차트 ({cur_p:,.2f} · ▲롱 / ▼숏 진입구간 표시)"
+                        if not send_telegram_photo(out_png, caption=cap):
+                            send_telegram("⚠️ 차트 이미지 전송에 실패했어요.")
+                except Exception as exc_ch:
+                    send_telegram(f"⚠️ 차트 생성 오류: {exc_ch}")
             elif text in ("/업데이트", "업데이트", "/update"):
                 check_and_auto_update(force=True, active_signal=None)
             elif text in ("/로그동기화", "로그동기화", "/sync"):
