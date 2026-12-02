@@ -132,6 +132,10 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
             if not sdir and adx >= 18.0:
                 if l5 > float(prev5_2["high"]) + 3.0 and c5 > o5 and c5 > vwap: sdir = "LONG"; style = "FVG갭"
                 elif h5 < float(prev5_2["low"]) - 3.0 and c5 < o5 and c5 < vwap: sdir = "SHORT"; style = "FVG갭"
+            if not sdir:
+                rsi2_5 = float(last5.get("rsi2", 50.0))
+                if e20 > e60 and rsi2_5 <= 10.0 and c5 > vwap: sdir = "LONG"; style = "코너스RSI2"
+                elif e20 < e60 and rsi2_5 >= 90.0 and c5 < vwap: sdir = "SHORT"; style = "코너스RSI2"
             if sdir:
                 st_exp = "LONG" if int(last5.get("supertrend_dir", 1)) == 1 else "SHORT"
                 if sdir != st_exp:
@@ -192,6 +196,11 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
             elif c1 < e20 < e60 and h1 >= e20 and c1 < o1: sdir = "SHORT"; style = "1H추세눌림"
             elif c2 < o2 and c1 > o1 and c1 >= o2: sdir = "LONG"; style = "1H장악반전"
             elif c2 > o2 and c1 < o1 and c1 <= o2: sdir = "SHORT"; style = "1H장악반전"
+            if not sdir:
+                prev1_rng = float(prev1["high"]) - float(prev1["low"])
+                st1 = int(last1.get("supertrend_dir", 1))
+                if c1 > o1 + 0.5 * prev1_rng and st1 == 1: sdir = "LONG"; style = "1H래리돌파"
+                elif c1 < o1 - 0.5 * prev1_rng and st1 == -1: sdir = "SHORT"; style = "1H래리돌파"
             if sdir:
                 dsl = min(90.0, max(45.0, float(round(atr14 * 1.1))))
                 sl = round((c1 - dsl) if sdir == "LONG" else (c1 + dsl), 2)

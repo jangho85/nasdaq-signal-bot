@@ -1060,6 +1060,16 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         elif hh_d and any(last["high"] >= lv - 20 and c < lv and c < last["open"] and (last["open"] - c) >= 15 for lv in hh_d):
             sig_dir = "SHORT"
             reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
+    if sig_dir is None:
+        compute_indicators(bars)
+        st_1h = int(bars[-1].get("supertrend_dir", 1))
+        prev_rng_1h = float(prev["high"]) - float(prev["low"])
+        if c > float(last["open"]) + 0.5 * prev_rng_1h and st_1h == 1:
+            sig_dir = "LONG"
+            reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 롱"
+        elif c < float(last["open"]) - 0.5 * prev_rng_1h and st_1h == -1:
+            sig_dir = "SHORT"
+            reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 숏"
     if not sig_dir:
         return
 
@@ -1231,6 +1241,20 @@ def compute_indicators(bars: list[dict]) -> None:
             else:
                 st_dir_arr[i] = 1 if b["close"] > f_up[i] else -1
         b["supertrend_dir"] = st_dir_arr[i]
+
+    # Larry Connors RSI(2)
+    gains_2, losses_2 = [0.0], [0.0]
+    for i in range(1, len(bars)):
+        d2 = float(bars[i]["close"]) - float(bars[i - 1]["close"])
+        gains_2.append(max(0.0, d2))
+        losses_2.append(max(0.0, -d2))
+    for i in range(len(bars)):
+        if i < 2:
+            bars[i]["rsi2"] = 50.0
+        else:
+            ag2 = (gains_2[i - 1] + gains_2[i]) / 2.0
+            al2 = (losses_2[i - 1] + losses_2[i]) / 2.0
+            bars[i]["rsi2"] = 100.0 - (100.0 / (1.0 + ag2 / al2)) if al2 > 0 else 100.0
 
 
 def get_pivot_and_swing_levels(bars: list[dict], upto_idx: int | None = None) -> tuple[dict | None, list[float], list[float]]:
@@ -1496,6 +1520,21 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
             signal_style = "⚡ FVG 갭 시그널 (승률 54%)"
             limit_override = round_tick(high_p)
 
+    # 4번 분기: 래리 코너스 RSI(2) 극단적 눌림 반전
+    is_rsi2_sig = False
+    if direction is None:
+        rsi2_v = float(last.get("rsi2", 50.0))
+        if ema20 > ema60 and rsi2_v <= 10.0 and price > vwap:
+            regime = "래리 코너스 RSI(2) 과매도 눌림"
+            direction, strategy = "LONG", "정배열 중 RSI(2)≤10 투매 바닥 지정가"
+            signal_style = "🎯 코너스 RSI(2) (승률 46%)"
+            is_rsi2_sig = True
+        elif ema20 < ema60 and rsi2_v >= 90.0 and price < vwap:
+            regime = "래리 코너스 RSI(2) 과매수 반락"
+            direction, strategy = "SHORT", "역배열 중 RSI(2)≥90 과열 고점 지정가"
+            signal_style = "🎯 코너스 RSI(2) (승률 46%)"
+            is_rsi2_sig = True
+
     if direction is None:
         return None
 
@@ -1507,16 +1546,17 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         if direction == "SHORT" and vwap >= vwap_prev3:
             return None
 
-    # 클로드+Jev 검증(엄격 PF 4.85, MDD -161만 원): 진입봉 몸통 50%↑ + 종가 위치 상위 35% 필터
+    # 클로드+Jev 검증(엄격 PF 4.85, MDD -161만 원): 진입봉 몸통 50%↑ + 종가 위치 상위 35% 필터 (RSI2 눌림 제외)
     bar_rng = max(0.001, high_p - low_p)
     b_ratio = abs(price - open_p) / bar_rng
     c_pos = (price - low_p) / bar_rng
-    if b_ratio < 0.50:
-        return None
-    if direction == "LONG" and c_pos < 0.65:
-        return None
-    if direction == "SHORT" and c_pos > 0.35:
-        return None
+    if not is_rsi2_sig:
+        if b_ratio < 0.50:
+            return None
+        if direction == "LONG" and c_pos < 0.65:
+            return None
+        if direction == "SHORT" and c_pos > 0.35:
+            return None
 
     entry = round_tick(price)
     candle_rng = max(0.0, high_p - low_p)
