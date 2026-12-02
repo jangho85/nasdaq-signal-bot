@@ -1713,7 +1713,7 @@ def get_macro_status(now_kst: datetime) -> tuple[bool, str, bool]:
     return False, ev["name"], False
 
 
-def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult: float = VOLUME_MULT) -> dict | None:
+def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult: float = VOLUME_MULT, include_live_bar: bool = False) -> dict | None:
     blocked, event_name, post_news_mode = get_macro_status(now_kst)
     if blocked:
         print(f"[발표 휩쏘 차단] {event_name} 구간이므로 신규 진입 보류")
@@ -1726,12 +1726,13 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     bars, feed_source = fetch_5m_bars()
     if not bars:
         return None
-    # 마지막 봉(bars[-1]) 제외 + 시계 판정(+3초) 이중 필터로 미완성 봉 완전 차단
-    bars = bars[:-1]
-    bars = [b for b in bars if b["dt"] + timedelta(minutes=5, seconds=3) <= now_kst]
+    if not include_live_bar:
+        # 마지막 봉(bars[-1]) 제외 + 시계 판정(+3초) 이중 필터로 미완성 봉 완전 차단
+        bars = bars[:-1]
+        bars = [b for b in bars if b["dt"] + timedelta(minutes=5, seconds=3) <= now_kst]
     if len(bars) < 70:
         return None
-    if (now_kst - bars[-1]["dt"]).total_seconds() > STALE_BAR_SEC:
+    if not include_live_bar and (now_kst - bars[-1]["dt"]).total_seconds() > STALE_BAR_SEC:
         return None
 
     compute_indicators(bars)
@@ -2467,6 +2468,21 @@ def main() -> None:
             try:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
+                if not sig and (now.minute % 5 == 4) and (5 <= now.second <= 50):
+                    pre_sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"], include_live_bar=True)
+                    if pre_sig and pre_sig.get("bar_time") != state.get("last_5m_prealert_bar", ""):
+                        state["last_5m_prealert_bar"] = pre_sig.get("bar_time", "")
+                        save_bot_state(state)
+                        p_src = classify_feed_source(pre_sig.get("feed", ""))
+                        p_view = state if (p_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
+                        p_lim = pre_sig.get("limit_override") or (round_tick(pre_sig["entry"] - 10.0) if pre_sig["raw_dir"] == "LONG" else round_tick(pre_sig["entry"] + 10.0))
+                        send_reliable(
+                            f"👀 [5분봉 마감 1분 전 · 호가창 준비만! (선진입 금지)]\n"
+                            f"• 예상 방향: {pre_sig['direction']} ({pre_sig.get('signal_style', '안전')})\n"
+                            f"💰 현재가: {to_hts(pre_sig['entry'], p_view)} · 예상 지정가: {to_hts(p_lim, p_view)}\n"
+                            f"⚠️ 1분 뒤 마감 확정 후 🚨 신호가 뜰 때만 주문 넣으세요!",
+                            state,
+                        )
                 if sig and sig.get("bar_time") != state.get("last_signal_bar", ""):
                     sig_src = classify_feed_source(sig.get("feed", ""))
                     if state.get("active_1h_signal") is None:
