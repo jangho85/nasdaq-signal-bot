@@ -1296,6 +1296,38 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     prev_hi, prev_lo = day_hl[ds[-2]]
     last, prev = bars[-1], bars[-2]
+    # 1H 선행 예고: 1H EMA20 도달 25pt 전 미리 지정가 예약 안내 (하루 1회)
+    if state.get("last_1h_prealert_date") != s_date:
+        live_1h = fetch_latest_price(prefer_source=feed_src)
+        if live_1h is not None:
+            e20_1h, e60_1h = float(last["ema20"]), float(last["ema60"])
+            atr_1h = float(last.get("atr14", 55.0))
+            dyn_sl_p = min(90.0, max(45.0, round(atr_1h * 1.1)))
+            view_1h = state if feed_src == "oanda" else {**state, "basis_offset": 0.0}
+            if e20_1h > e60_1h and 0.0 < (live_1h - e20_1h) <= 25.0:
+                state["last_1h_prealert_date"] = s_date
+                save_bot_state(state)
+                sl_p = round_tick(e20_1h - dyn_sl_p)
+                send_reliable(
+                    f"📡 [1시간봉 데이스윙 · 사전 예고] 🟢 롱 예약 대기\n"
+                    f"👉 예약 지정가: {to_hts(e20_1h, view_1h)} (1H EMA20 · 현재 {live_1h - e20_1h:.1f}pt 남음)\n"
+                    f"💰 현재가: {to_hts(live_1h, view_1h)}\n"
+                    f"🛡️ 손절: {to_hts(sl_p, view_1h)} (-{dyn_sl_p:.0f}pt)\n"
+                    f"🎯 목표: 짧게 {to_hts(e20_1h + 50.0, view_1h)} (+50pt) · 길게 {to_hts(e20_1h + 150.0, view_1h)} (+150pt)",
+                    state,
+                )
+            elif e20_1h < e60_1h and 0.0 < (e20_1h - live_1h) <= 25.0:
+                state["last_1h_prealert_date"] = s_date
+                save_bot_state(state)
+                sl_p = round_tick(e20_1h + dyn_sl_p)
+                send_reliable(
+                    f"📡 [1시간봉 데이스윙 · 사전 예고] 🔴 숏 예약 대기\n"
+                    f"👉 예약 지정가: {to_hts(e20_1h, view_1h)} (1H EMA20 · 현재 {e20_1h - live_1h:.1f}pt 남음)\n"
+                    f"💰 현재가: {to_hts(live_1h, view_1h)}\n"
+                    f"🛡️ 손절: {to_hts(sl_p, view_1h)} (-{dyn_sl_p:.0f}pt)\n"
+                    f"🎯 목표: 짧게 {to_hts(e20_1h - 50.0, view_1h)} (+50pt) · 길게 {to_hts(e20_1h - 150.0, view_1h)} (+150pt)",
+                    state,
+                )
     if last["dt"].isoformat() == state.get("last_1h_bar"):
         return
     c, pc = last["close"], prev["close"]
