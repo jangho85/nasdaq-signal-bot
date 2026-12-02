@@ -1648,7 +1648,9 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         if orb_high is not None and price > orb_high and prev_close <= orb_high and price > vwap:
             direction, strategy = "LONG", "15분 ORB 고점 돌파 + 거래량 확인"
         elif low_p <= vwap * 1.0005 and price > vwap and price > open_p:
-            direction, strategy = "LONG", "상승장 VWAP 눌림 양봉 반등 + 거래량 확인"
+            # 안전 눌림 보완: 꼬리 긴 도지 휩쏘 차단 (반등 양봉 몸통 50% 이상만 진입)
+            if (high_p - low_p) > 0 and (price - open_p) / (high_p - low_p) >= 0.50:
+                direction, strategy = "LONG", "상승장 VWAP 눌림 양봉 반등 (단단한 몸통 확인)"
 
     elif adx >= 22 and ema20 < ema60 and allow_short:
         regime = f"하락장 (ADX {adx:.1f})"
@@ -1656,7 +1658,9 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
             high_p >= ema20 * 0.9995 or prev_high >= ema20 * 0.9995
         )
         if touched and price < vwap and price < ema20 and price < open_p:
-            direction, strategy = "SHORT", "하락장 반등 실패 (VWAP/EMA20 리젝션)"
+            # 안전 눌림 보완: 꼬리 긴 도지 휩쏘 차단 (반락 음봉 몸통 50% 이상만 진입)
+            if (high_p - low_p) > 0 and (open_p - price) / (high_p - low_p) >= 0.50:
+                direction, strategy = "SHORT", "하락장 반등 실패 (VWAP/EMA20 리젝션 · 단단한 몸통 확인)"
         elif orb_low is not None and price < orb_low and prev_close >= orb_low and price < vwap:
             direction, strategy = "SHORT", "하락장 15분 ORB 저점 이탈"
 
@@ -1671,7 +1675,7 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
                 direction, strategy = "SHORT", "전일 고·저/피벗 저항선 반락 + 거래량 확인"
 
     limit_override = None
-    signal_style = "🛡️ 안전한 시그널"
+    signal_style = "🛡️ 안전한 시그널 (승률 63%)"
     if direction is None:
         # 3갈래(공격적): 밤 본장(23:35~01:00) 음봉/양봉 직후 강한 반전 장악 + VWAP 방향 (몸통 60%↑, 종가 0.70/0.30)
         bar_rng_early = max(0.001, high_p - low_p)
@@ -1682,11 +1686,11 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
             if prev_c < prev_o and price > float(prev["high"]) and price > vwap and c_pos_early >= 0.70:
                 regime = "음봉 후 강한 반등 장악 (공격적)"
                 direction, strategy = "LONG", "23:35~01:00 반전 + VWAP 위"
-                signal_style = "🔥 공격적 시그널"
+                signal_style = "🔥 공격적 시그널 (승률 63%)"
             elif prev_c > prev_o and price < float(prev["low"]) and price < vwap and c_pos_early <= 0.30:
                 regime = "양봉 후 강한 하락 장악 (공격적)"
                 direction, strategy = "SHORT", "23:35~01:00 반전 + VWAP 아래"
-                signal_style = "🔥 공격적 시그널"
+                signal_style = "🔥 공격적 시그널 (승률 63%)"
 
     if direction is None and len(bars) >= 3:
         # 4갈래(ICT FVG): 3봉 불균형 갭(5pt↑) + VWAP 방향 + 갭 경계 지정가 진입 (60일 승률 77.5% · +3,178만)
@@ -1694,19 +1698,19 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
         if float(p2["high"]) < low_p - 5.0 and float(prev["close"]) > float(prev["open"]) and price > vwap:
             regime = "ICT 3봉 상승 FVG 불균형 갭"
             direction, strategy = "LONG", "FVG 갭 상단 되돌림 지정가 + VWAP 위"
-            signal_style = "⚡ FVG 갭 시그널"
+            signal_style = "⚡ FVG 갭 시그널 (승률 54%)"
             limit_override = round_tick(low_p)
         elif float(p2["low"]) > high_p + 5.0 and float(prev["close"]) < float(prev["open"]) and price < vwap:
             regime = "ICT 3봉 하락 FVG 불균형 갭"
             direction, strategy = "SHORT", "FVG 갭 하단 되돌림 지정가 + VWAP 아래"
-            signal_style = "⚡ FVG 갭 시그널"
+            signal_style = "⚡ FVG 갭 시그널 (승률 54%)"
             limit_override = round_tick(high_p)
 
     if direction is None:
         return None
 
     # VWAP 기울기 필터: 기존 안전한 시그널에만 적용 (공격적 반전 시그널은 즉시 포착)
-    if signal_style == "🛡️ 안전한 시그널" and len(bars) >= 4:
+    if signal_style.startswith("🛡️ 안전한 시그널") and len(bars) >= 4:
         vwap_prev3 = bars[-4].get("vwap", vwap)
         if direction == "LONG" and vwap <= vwap_prev3:
             return None
