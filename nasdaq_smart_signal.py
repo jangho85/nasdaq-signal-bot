@@ -99,8 +99,6 @@ _CFG = _load_config()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", _CFG.get("TELEGRAM_BOT_TOKEN") or "")
 TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", _CFG.get("TELEGRAM_CHAT_ID") or "")).strip()
 DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW") or _CFG.get("DEFAULT_MARGIN_KRW") or 400000)
-GOSUTOP_EMAIL = os.getenv("GOSUTOP_EMAIL", _CFG.get("GOSUTOP_EMAIL", ""))
-GOSUTOP_PASSWORD = os.getenv("GOSUTOP_PASSWORD", _CFG.get("GOSUTOP_PASSWORD", ""))
 # ==============================================================================
 
 KST = timezone(timedelta(hours=9))
@@ -521,8 +519,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "• /테스트 : 가상 신호 및 Yes/No 버튼 테스트\n\n"
                     "⚙️ 간편 설정 (채팅창에 그대로 입력)\n"
                     "• 오프셋 43.5 : HTS 가격 차이 보정 (숫자만 변경 가능)\n"
-                    "• /jev API키 : Jev AI 실시간 진입 확률 연동 (해제: /jev 해제)\n"
-                    "• /고수탑 ID PW : 고수탑 실시간 시세 직결 (해제: /고수탑 해제)\n\n"
+                    "• /jev API키 : Jev AI 실시간 진입 확률 연동 (해제: /jev 해제)\n\n"
                     "🎯 매매 원칙 요약\n"
                     "• 시간: 평일 밤 23:35 ~ 01:00 KST (장외는 💎특급만 정각 알림)\n"
                     "• 수량: NQ 1계약 고정\n"
@@ -543,7 +540,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                         send_telegram("⚠️ 차트 데이터를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
                     else:
                         compute_indicators(b_ch)
-                        off_ch = fetch_nq_basis_offset(state.get("basis_offset", 43.5), price_source=src_ch) if src_ch != "gosutop" else 0.0
+                        off_ch = fetch_nq_basis_offset(state.get("basis_offset", 43.5), price_source=src_ch)
                         out_png = os.path.join(BASE_DIR, "logs", "nq_chart.png")
                         chart_renderer.render_nq_chart_png(b_ch, offset=off_ch, active_signal=state.get("active_signal"), out_path=out_png)
                         cur_p = float(b_ch[-1]["close"]) + off_ch
@@ -582,13 +579,6 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 else:
                     lst = "\n".join(f"• {fn}" for fn in files[:10])
                     send_telegram(f"💾 백업 파일 목록 (최근 10개)\n{lst}\n\n되돌리려면 태블릿에서 bash rollback.sh 를 실행하세요.")
-            elif text in ("/고수탑테스트", "고수탑테스트", "/테스트"):
-                if not GOSUTOP_FEED.configured():
-                    send_telegram("❓ 먼저 `/고수탑 이메일 비밀번호`로 고수탑 계정을 연동해 주세요!")
-                else:
-                    send_telegram("🧪 고수탑 원본 5분봉·1시간봉 데이터를 불러와 테스트 중입니다...")
-                    msg_bt = run_gosutop_backtest(state)
-                    send_telegram(msg_bt)
             elif text.startswith(("/jev", "/JEV", "jev")):
                 parts = text.split(maxsplit=1)
                 if len(parts) >= 2 and parts[1].strip() in ("해제", "끄기", "off", "OFF"):
@@ -601,46 +591,9 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     send_telegram("✅ Jev AI 연동 완료! 이제 단타 신호마다 Jev 진입 확률과 점수가 함께 표시됩니다.")
                 else:
                     send_telegram("❓ 사용법: `/jev 발급받은API키` (해제: `/jev 해제`)")
-            elif text.startswith(("/고수탑", "고수탑")):
-                parts = text.split()
-                if len(parts) >= 2 and parts[1] in ("해제", "끄기", "off", "OFF"):
-                    _CFG["GOSUTOP_EMAIL"] = ""
-                    _CFG["GOSUTOP_PASSWORD"] = ""
-                    _save_config(_CFG)
-                    GOSUTOP_FEED.set_credentials("", "")
-                    state["price_source"] = "oanda"
-                    state["basis_offset"] = fetch_nq_basis_offset(43.5)
-                    save_bot_state(state)
-                    send_telegram(f"🔌 고수탑 연동을 해제하고 TradingView+오프셋({float(state['basis_offset']):+.2f}pt) 모드로 전환했습니다.")
-                elif len(parts) >= 3:
-                    g_email, g_pw = parts[1].strip(), parts[2].strip()
-                    GOSUTOP_FEED.set_credentials(g_email, g_pw)
-                    if GOSUTOP_FEED.login(force=True):
-                        bars_chk = GOSUTOP_FEED.fetch_bars(interval="5m", limit=150)
-                        p_now = bars_chk[-1]["close"] if bars_chk else GOSUTOP_FEED.fetch_latest_price()
-                        _CFG["GOSUTOP_EMAIL"] = g_email
-                        _CFG["GOSUTOP_PASSWORD"] = g_pw
-                        _save_config(_CFG)
-                        if state.get("active_signal") is None and len(bars_chk) >= 70:
-                            state["price_source"] = "gosutop"
-                            state["basis_offset"] = 0.0
-                            state["manual_offset"] = False
-                            save_bot_state(state)
-                        p_str = f"{p_now:,.2f}" if p_now else "확인 중"
-                        bar_msg = f"5분봉 {len(bars_chk)}개 정상" if len(bars_chk) >= 70 else f"⚠️ 5분봉 {len(bars_chk)}개 (70개 미만이라 OANDA 백업 사용)"
-                        send_telegram(f"✅ [고수탑 실시간 NQ 연동 완료]\n• 계정: {g_email}\n• 실시간 현재가: {p_str} (오프셋 0.00pt 직결)\n• 차트 검증: {bar_msg}")
-                    else:
-                        GOSUTOP_FEED.set_credentials(GOSUTOP_EMAIL, GOSUTOP_PASSWORD)
-                        send_telegram("❌ 고수탑 로그인에 실패했습니다. 이메일과 비밀번호를 다시 확인해 주세요!")
-                else:
-                    send_telegram("❓ 사용법: `/고수탑 이메일 비밀번호` 또는 `/고수탑 해제`")
             elif text in ("/상태", "상태", "/status"):
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
-                psrc = state.get("price_source")
-                if psrc == "gosutop":
-                    src_label = "고수탑 실시간 (NQ 직결)"
-                else:
-                    src_label = f"TradingView ({TV_SYMBOL})"
+                src_label = f"TradingView 실시간 ({TV_SYMBOL})"
                 send_telegram(
                     f"📊 [현재 봇 상태]\n"
                     f"• 시세 출처: {src_label}\n"
@@ -847,321 +800,11 @@ def fetch_yahoo_bars(interval: str = "5m", days: int = 5) -> list[dict]:
     return bars
 
 
-class GosutopClient:
-    def __init__(self, email: str = "", password: str = "") -> None:
-        self.email = email.strip()
-        self.password = password.strip()
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
-        self.logged_in = False
-        self.last_login_ts = 0.0
-
-    def set_credentials(self, email: str, password: str) -> None:
-        self.email = email.strip()
-        self.password = password.strip()
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
-        self.logged_in = False
-        self.last_login_ts = 0.0
-
-    def configured(self) -> bool:
-        return bool(self.email and self.password)
-
-    def login(self, force: bool = False) -> bool:
-        if not self.configured():
-            return False
-        if not force and self.logged_in and (time.time() - self.last_login_ts < 1800):
-            return True
-        try:
-            body = json.dumps({"email": self.email, "password": self.password}).encode("utf-8")
-            req = urllib.request.Request(
-                "https://gosutop.com/api/auth/login",
-                data=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "Mozilla/5.0",
-                    "Origin": "https://gosutop.com",
-                    "Referer": "https://gosutop.com/login",
-                },
-                method="POST",
-            )
-            with self.opener.open(req, timeout=10) as resp:
-                if resp.status in (200, 201):
-                    self.logged_in = True
-                    self.last_login_ts = time.time()
-                    return True
-        except Exception:
-            self.logged_in = False
-        return False
-
-    def _parse_bars(self, payload) -> list[dict]:
-        rows = payload
-        if isinstance(payload, dict):
-            for k in ("data", "candles", "ohlcv", "bars", "items", "result"):
-                if isinstance(payload.get(k), list):
-                    rows = payload[k]
-                    break
-        if not isinstance(rows, list):
-            return []
-        bars = []
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            t_raw = r.get("time") or r.get("timestamp") or r.get("t") or r.get("dt") or r.get("date")
-            o = r.get("open") if "open" in r else r.get("o")
-            h = r.get("high") if "high" in r else r.get("h")
-            l = r.get("low") if "low" in r else r.get("l")
-            c = r.get("close") if "close" in r else r.get("c")
-            v = r.get("volume") if "volume" in r else r.get("v", 1.0)
-            if t_raw is None or None in (o, h, l, c):
-                continue
-            try:
-                if isinstance(t_raw, (int, float)):
-                    ts = float(t_raw) / 1000.0 if t_raw > 1e12 else float(t_raw)
-                    dt = datetime.fromtimestamp(ts, tz=KST)
-                else:
-                    s = str(t_raw).replace("Z", "+00:00")
-                    dt = datetime.fromisoformat(s)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=KST)
-                    else:
-                        dt = dt.astimezone(KST)
-                bars.append(
-                    {
-                        "dt": dt,
-                        "open": float(o),
-                        "high": float(h),
-                        "low": float(l),
-                        "close": float(c),
-                        "volume": float(v) if (v is not None and float(v) > 0) else 1.0,
-                    }
-                )
-            except Exception:
-                continue
-        bars.sort(key=lambda x: x["dt"])
-        return bars
-
-    def fetch_bars(self, interval: str = "5m", limit: int = 150) -> list[dict]:
-        if not self.configured():
-            return []
-        if not self.logged_in and not self.login():
-            return []
-        url = f"https://gosutop.com/api/market/ohlcv?marketType=futures&symbol=NQ&interval={interval}&limit={limit}"
-        for attempt in range(2):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gosutop.com/chart/nq"})
-                with self.opener.open(req, timeout=10) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                return self._parse_bars(data)
-            except urllib.error.HTTPError as e:
-                if e.code == 401 and attempt == 0:
-                    if self.login(force=True):
-                        continue
-                break
-            except Exception:
-                break
-        return []
-
-    def fetch_latest_price(self) -> float | None:
-        bars = self.fetch_bars(interval="1m", limit=2)
-        if not bars:
-            bars = self.fetch_bars(interval="5m", limit=2)
-        if bars:
-            return bars[-1]["close"]
-        return None
-
-
-GOSUTOP_FEED = GosutopClient(GOSUTOP_EMAIL, GOSUTOP_PASSWORD)
-
-
-def run_gosutop_backtest(state: dict) -> str:
-    b5 = GOSUTOP_FEED.fetch_bars(interval="5m", limit=300)
-    b1h = GOSUTOP_FEED.fetch_bars(interval="1h", limit=300)
-    plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
-    pt_krw = (2.0 if plan["product"] == "MNQ" else 20.0) * USD_KRW * plan["qty"]
-    lines = [f"📊 [고수탑 원본 데이터 테스트] ({plan['product']} {plan['qty']}계약 기준)", "━━━━━━━━━━━━━━"]
-
-    # 1. 5분봉 단타 테스트 (실전 본장 시간대 기준)
-    if len(b5) >= 70:
-        compute_indicators(b5)
-        t5, pos5 = [], None
-        for i in range(60, len(b5)):
-            b, prev = b5[i], b5[i - 1]
-            if pos5 is not None:
-                dr, e = pos5["dir"], pos5["entry"]
-                if dr == "LONG":
-                    pos5["peak"] = max(pos5["peak"], b["high"])
-                    g = pos5["peak"] - e
-                    if g >= TRAIL_START_PTS:
-                        pos5["sl"] = max(pos5["sl"], round_tick(pos5["peak"] - TRAIL_OFFSET_PTS))
-                    elif g >= BREAKEVEN_TRIGGER_PTS:
-                        pos5["sl"] = max(pos5["sl"], round_tick(e + BREAKEVEN_LOCK_PTS))
-                    if b["low"] <= pos5["sl"]:
-                        t5.append((pos5["dt"], "롱", round_tick(pos5["sl"] - e)))
-                        pos5 = None
-                else:
-                    pos5["peak"] = min(pos5["peak"], b["low"])
-                    g = e - pos5["peak"]
-                    if g >= TRAIL_START_PTS:
-                        pos5["sl"] = min(pos5["sl"], round_tick(pos5["peak"] + TRAIL_OFFSET_PTS))
-                    elif g >= BREAKEVEN_TRIGGER_PTS:
-                        pos5["sl"] = min(pos5["sl"], round_tick(e - BREAKEVEN_LOCK_PTS))
-                    if b["high"] >= pos5["sl"]:
-                        t5.append((pos5["dt"], "숏", round_tick(e - pos5["sl"])))
-                        pos5 = None
-                continue
-            if not in_trading_window(b["dt"]):
-                continue
-            if b["volume"] < b["avg_vol"] * plan["vol_mult"]:
-                continue
-            p, op, hi, lo, pc, ph = b["close"], b["open"], b["high"], b["low"], prev["close"], prev["high"]
-            e20, e60, vwap, adx = b["ema20"], b["ema60"], b["vwap"], b["adx"]
-            orb_hi, orb_lo = get_range_levels(b5[: i + 1], 9, 30)
-            sd = None
-            if adx >= 22 and e20 > e60:
-                if orb_hi is not None and p > orb_hi and pc <= orb_hi and p > vwap:
-                    sd = "LONG"
-                elif lo <= vwap * 1.0005 and p > vwap and p > op:
-                    sd = "LONG"
-            elif adx >= 22 and e20 < e60:
-                touched = (hi >= vwap * 0.9995 or ph >= vwap * 0.9995) or (hi >= e20 * 0.9995 or ph >= e20 * 0.9995)
-                if touched and p < vwap and p < e20 and p < op:
-                    sd = "SHORT"
-                elif orb_lo is not None and p < orb_lo and pc >= orb_lo and p < vwap:
-                    sd = "SHORT"
-            if sd is None:
-                pv, sw_h, sw_l = get_pivot_and_swing_levels(b5, i)
-                if pv:
-                    if p > op and (p - op) >= 6 and any(lo <= lv <= p for lv in [pv["s2"], pv["s1"], pv["pp"], pv["pdl"]]):
-                        sd = "LONG"
-                    elif p < op and (op - p) >= 6 and any(p <= lv <= hi for lv in [pv["r2"], pv["r1"], pv["pp"], pv["pdh"]]):
-                        sd = "SHORT"
-                if sd is None:
-                    if sw_l and p > op and (p - op) >= 6 and any(lo <= lv + 10 and p > lv for lv in sw_l):
-                        sd = "LONG"
-                    elif sw_h and p < op and (op - p) >= 6 and any(hi >= lv - 10 and p < lv for lv in sw_h):
-                        sd = "SHORT"
-                if sd is None:
-                    sd = get_ichimoku_signal(b5, i)
-            if sd:
-                pos5 = {"dir": sd, "entry": p, "sl": p - SL_POINTS if sd == "LONG" else p + SL_POINTS, "peak": p, "dt": b["dt"]}
-        s5 = sum(x[2] for x in t5)
-        w5 = sum(1 for x in t5 if x[2] > 0)
-        krw5 = int(round(s5 * pt_krw))
-        lines.append(f"⚡ 5분봉 단타 ({b5[0]['dt'].strftime('%m/%d %H:%M')}~현재, 본장 기준): {len(t5)}전 {w5}승 | {s5:+.1f}pt ({krw5:+,}원)")
-        for dt_t, dr_t, p_t in t5:
-            lines.append(f"  └ {dt_t.strftime('%m/%d %H:%M')} {dr_t} {p_t:+.1f}pt ({int(round(p_t * pt_krw)):+,}원)")
-    else:
-        lines.append(f"⚡ 5분봉 단타: 수신 부족 ({len(b5)}봉)")
-
-    # 2. 1시간봉 돌파 데이스윙 E번 테스트 (최근 300봉)
-    if len(b1h) >= 70:
-        e20 = e60 = None
-        k20, k60 = 2.0 / 21.0, 2.0 / 61.0
-        for b in b1h:
-            c = b["close"]
-            e20 = c if e20 is None else c * k20 + e20 * (1.0 - k20)
-            e60 = c if e60 is None else c * k60 + e60 * (1.0 - k60)
-            b["ema20"], b["ema60"] = e20, e60
-        day_hl, cur_d, hi, lo = {}, None, -1e9, 1e9
-        for b in b1h:
-            sd = (b["dt"] - timedelta(hours=8)).date()
-            if cur_d != sd:
-                if cur_d is not None:
-                    day_hl[cur_d] = (hi, lo)
-                cur_d, hi, lo = sd, b["high"], b["low"]
-            else:
-                hi, lo = max(hi, b["high"]), min(lo, b["low"])
-        if cur_d is not None:
-            day_hl[cur_d] = (hi, lo)
-        ds = sorted(day_hl.keys())
-        phl = {ds[i]: day_hl[ds[i - 1]] for i in range(1, len(ds))}
-        t1h, pos1h, td = [], None, set()
-        for i in range(60, len(b1h)):
-            b, prev = b1h[i], b1h[i - 1]
-            sd = (b["dt"] - timedelta(hours=8)).date()
-            if pos1h is not None:
-                dr, e = pos1h["dir"], pos1h["entry"]
-                if dr == "LONG":
-                    pos1h["peak"] = max(pos1h["peak"], b["high"])
-                    if pos1h["peak"] - e >= 80:
-                        pos1h["sl"] = max(pos1h["sl"], pos1h["peak"] - 35)
-                    elif pos1h["peak"] - e >= 40:
-                        pos1h["sl"] = max(pos1h["sl"], e + 5.0)
-                    if b["low"] <= pos1h["sl"]:
-                        pnl1 = round_tick(pos1h["sl"] - e)
-                        t1h.append((pos1h["dt"], "롱" + ("(스위칭)" if pos1h.get("sw") else ""), pnl1))
-                        if pnl1 < 0 and not pos1h.get("sw"):
-                            se = pos1h["sl"]
-                            pos1h = {"dir": "SHORT", "entry": se, "sl": se + 50.0, "peak": se, "dt": b["dt"], "sw": True}
-                        else:
-                            pos1h = None
-                else:
-                    pos1h["peak"] = min(pos1h["peak"], b["low"])
-                    if e - pos1h["peak"] >= 80:
-                        pos1h["sl"] = min(pos1h["sl"], pos1h["peak"] + 35)
-                    elif e - pos1h["peak"] >= 40:
-                        pos1h["sl"] = min(pos1h["sl"], e - 5.0)
-                    if b["high"] >= pos1h["sl"]:
-                        pnl1 = round_tick(e - pos1h["sl"])
-                        t1h.append((pos1h["dt"], "숏" + ("(스위칭)" if pos1h.get("sw") else ""), pnl1))
-                        if pnl1 < 0 and not pos1h.get("sw"):
-                            se = pos1h["sl"]
-                            pos1h = {"dir": "LONG", "entry": se, "sl": se - 50.0, "peak": se, "dt": b["dt"], "sw": True}
-                        else:
-                            pos1h = None
-                continue
-            if sd in td or sd not in phl:
-                continue
-            p_hi, p_lo = phl[sd]
-            c, pc = b["close"], prev["close"]
-            sd1h = None
-            if pc <= p_hi and c > p_hi and b["ema20"] > b["ema60"]:
-                sd1h = "LONG"
-            elif pc >= p_lo and c < p_lo and b["ema20"] < b["ema60"]:
-                sd1h = "SHORT"
-            if sd1h is None:
-                hh_d, hl_d = get_past_daily_sr_levels(sd)
-                if hl_d and any(b["low"] <= lv + 20 and c > lv and c > b["open"] and (c - b["open"]) >= 15 for lv in hl_d):
-                    sd1h = "LONG"
-                elif hh_d and any(b["high"] >= lv - 20 and c < lv and c < b["open"] and (b["open"] - c) >= 15 for lv in hh_d):
-                    sd1h = "SHORT"
-            if sd1h == "LONG":
-                pos1h = {"dir": "LONG", "entry": c, "sl": c - 50.0, "peak": c, "dt": b["dt"], "sw": False}
-                td.add(sd)
-            elif sd1h == "SHORT":
-                pos1h = {"dir": "SHORT", "entry": c, "sl": c + 50.0, "peak": c, "dt": b["dt"], "sw": False}
-                td.add(sd)
-        s1h = sum(x[2] for x in t1h)
-        w1h = sum(1 for x in t1h if x[2] > 0)
-        krw1h = int(round(s1h * pt_krw))
-        lines.append(f"\n⏱️ 1시간봉 데이스윙 ({b1h[0]['dt'].strftime('%m/%d')}~현재): {len(t1h)}전 {w1h}승 | {s1h:+.1f}pt ({krw1h:+,}원)")
-        for dt_t, dr_t, p_t in t1h:
-            lines.append(f"  └ {dt_t.strftime('%m/%d %H:%M')} {dr_t} {p_t:+.1f}pt ({int(round(p_t * pt_krw)):+,}원)")
-    else:
-        lines.append(f"⏱️ 1시간봉 데이스윙: 수신 부족 ({len(b1h)}봉)")
-        s1h, krw1h, t1h = 0.0, 0, []
-    if len(b5) < 70:
-        s5, krw5, t5 = 0.0, 0, []
-    tot_pts = s5 + s1h
-    tot_trades = len(t5) + len(t1h)
-    fee_per_trade = (2.5 if plan["product"] == "MNQ" else 5.0) * USD_KRW * plan["qty"]
-    tot_net_krw = int(round((krw5 + krw1h) - tot_trades * fee_per_trade))
-    lines.append("━━━━━━━━━━━━━━")
-    lines.append(f"💰 총 실현 수익 ({tot_trades}전): {tot_pts:+.1f}pt | 순수익 약 {tot_net_krw:+,}원 (수수료 차감)")
-    return "\n".join(lines)
-
-
 def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
-    # 실시간 전용: OANDA TradingView 웹소켓(0초 실시간) 최우선
+    # 실시간 전용: OANDA TradingView 웹소켓(0초 실시간) 단독 사용
     bars_tv = fetch_tv_bars(timeframe="5", count=150)
     if bars_tv and len(bars_tv) >= 70:
         return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
-    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
-        bars_g = GOSUTOP_FEED.fetch_bars(interval="5m", limit=150)
-        if bars_g and len(bars_g) >= 70:
-            return bars_g, "고수탑 실시간 (NQ)"
-    # 지연 시세(Yahoo)는 실전 매매에서 절대 사용 금지 (15분 지연)
     return [], "시세 연결 실패"
 
 
@@ -1169,10 +812,6 @@ def fetch_1h_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
     bars_tv = fetch_tv_bars(timeframe="60", count=150)
     if bars_tv and len(bars_tv) >= 70:
         return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
-    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
-        bars_g = GOSUTOP_FEED.fetch_bars(interval="1h", limit=150)
-        if bars_g and len(bars_g) >= 70:
-            return bars_g, "고수탑 실시간 (NQ)"
     return [], "시세 연결 실패"
 
 
@@ -1373,9 +1012,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     src_tag = classify_feed_source(feed_src)
     if state.get("active_signal") is None:
         state["price_source"] = src_tag
-        if src_tag in ("gosutop", "yahoo"):
-            state["basis_offset"] = 0.0
-        elif not state.get("manual_offset", False):
+        if not state.get("manual_offset", False):
             state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
     entry = round_tick(c)
     sl_pts_1h = min(90.0, max(45.0, float(round(float(last.get("atr14", 55.0)) * 1.1))))
@@ -1409,60 +1046,13 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     save_bot_state(state)
 
 
-_LAST_GOSUTOP_ALERT_TS = 0.0
-
-
-def _notify_gosutop_drop(reason: str) -> None:
-    global _LAST_GOSUTOP_ALERT_TS
-    now_ts = time.time()
-    if now_ts - _LAST_GOSUTOP_ALERT_TS >= 3600:
-        _LAST_GOSUTOP_ALERT_TS = now_ts
-        send_telegram(f"⚠️ [고수탑 시세 연결 주의] {reason}\n자동 재로그인 실패로 임시 백업 시세로 전환했습니다. 계속되면 `/고수탑 이메일 비밀번호`로 재연동해 주세요.")
-
-
 def classify_feed_source(feed_name: str) -> str:
-    if feed_name.startswith("고수탑"):
-        return "gosutop"
-    if feed_name.startswith("Yahoo"):
-        return "yahoo"
     return "oanda"
 
 
 def fetch_latest_price(prefer_source: str | None = None) -> float | None:
-    if prefer_source == "yahoo":
-        try:
-            yb = fetch_yahoo_bars("1m", 1)
-            return yb[-1]["close"] if yb else None
-        except Exception:
-            return None
-    if prefer_source == "gosutop":
-        if not GOSUTOP_FEED.configured():
-            return None
-        p_g = GOSUTOP_FEED.fetch_latest_price()
-        if p_g is None:
-            GOSUTOP_FEED.logged_in = False
-            GOSUTOP_FEED.login(force=True)
-            p_g = GOSUTOP_FEED.fetch_latest_price()
-            if p_g is None:
-                _notify_gosutop_drop("실시간 포지션 감시 중 시세 응답 없음")
-        return p_g
-    if prefer_source == "oanda":
-        bars_tv = fetch_tv_bars(timeframe="1", count=2)
-        return bars_tv[-1]["close"] if bars_tv else None
-    if GOSUTOP_FEED.configured():
-        p_g = GOSUTOP_FEED.fetch_latest_price()
-        if p_g is not None:
-            return p_g
-        GOSUTOP_FEED.logged_in = False
-        GOSUTOP_FEED.login(force=True)
-        p_g = GOSUTOP_FEED.fetch_latest_price()
-        if p_g is not None:
-            return p_g
-        _notify_gosutop_drop("고수탑 세션 만료 또는 응답 지연")
     bars_tv = fetch_tv_bars(timeframe="1", count=2)
-    if bars_tv:
-        return bars_tv[-1]["close"]
-    return None
+    return bars_tv[-1]["close"] if bars_tv else None
 
 
 def _fetch_daily_pct(symbol: str) -> float | None:
