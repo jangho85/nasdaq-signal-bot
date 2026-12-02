@@ -3,7 +3,7 @@ cd "$(dirname "$0")"
 termux-wake-lock 2>/dev/null || true
 echo "🔄 최신 코드 확인 중..."
 while true; do
-  git fetch origin main >/dev/null 2>&1
+  timeout 30 git fetch origin main >/dev/null 2>&1
   LOCAL=$(git rev-parse HEAD 2>/dev/null)
   REMOTE=$(git rev-parse origin/main 2>/dev/null)
   if [ -n "$LOCAL" ] && [ -n "$REMOTE" ] && [ "$LOCAL" != "$REMOTE" ]; then

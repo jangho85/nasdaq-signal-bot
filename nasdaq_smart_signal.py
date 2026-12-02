@@ -5,7 +5,7 @@
 - 전략(50세션 검증): 승률 75.0%, 누적 +718.2pt, Profit Factor 3.61, MDD -121.0pt
   · 마감된 5분봉만 평가(미완성 봉 가짜신호 차단) + 동일 봉 중복 알림 방지 + 재시작 상태 복구
   · 골든타임(23:35~02:30 KST) + 지표발표 돌파(22:45~23:30) + 거래량 1.1배 필터
-  · 손절 -30pt / +20pt 본절 이동 / +40pt 이후 -15pt 추적(5pt 단위 알림) / 손절 시 즉시 스위칭
+  · 손절 -25pt / +20pt 본절 이동 / +40pt 이후 -15pt 추적(5pt 단위 알림) / 손절 시 즉시 스위칭
   · 텔레그램 증거금 입력('증거금 40', '500만원') 연동 + 3연패 시 계약 수 절반 자동 방어
 """
 
@@ -119,7 +119,7 @@ BREAKEVEN_LOCK_PTS = 2.0
 TRAIL_START_PTS = 40.0
 TRAIL_OFFSET_PTS = 15.0
 TRAIL_NOTIFY_STEP = 5.0  # 트레일링 손절선이 최소 5pt 이상 변할 때만 텔레그램 알림
-STALE_BAR_SEC = 900      # 마지막 봉이 15분 이상 오래되면 휴장/피드 정지로 보고 신호 보류
+STALE_BAR_SEC = 420      # 마지막 봉 개시 후 7분(5분봉+2분) 초과 시 피드 정지로 보고 신호 보류
 VOLUME_MULT = 1.1
 MAX_TRADES_PER_DAY = 3
 ALLOW_INSTANT_SWITCH = False
@@ -456,7 +456,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "• /도움 : 이 명령어 설명서 다시 보기\n"
                     "━━━━━━━━━━━━━━\n"
                     "💡 매매 시간: 평일 밤 23:35 ~ 새벽 01:00 KST 고정\n"
-                    "💡 손절 -30pt · +20pt 본절 이동 · +40pt부터 -15pt 추적"
+                    "💡 손절 -25pt · +20pt 본절 이동 · +40pt부터 -15pt 추적"
                 )
             elif text in ("/업데이트", "업데이트", "/update"):
                 check_and_auto_update(force=True, active_signal=None)
@@ -553,7 +553,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     f"• 설정 증거금: {state['margin_krw']:,}원\n"
                     f"• 적용 기법 모드: {plan['mode_name']}\n"
                     f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약\n"
-                    f"• 1회 손절(-30pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)\n"
+                    f"• 1회 손절(-25pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)\n"
                     f"• 선물 가격 보정: {float(state.get('basis_offset', 0.0)):+.2f}pt (HTS 기준)\n"
                     f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}\n"
                     f"• 금일 거래: {state.get('trades_today', 0)}/{MAX_TRADES_PER_DAY} | 흐름: {cached_bias[0]}"
@@ -579,7 +579,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                         f"━━━━━━━━━━━━━━\n"
                         f"• 추천 상품: {plan['product']}\n"
                         f"• 권장 수량: {plan['qty']}계약\n"
-                        f"• 1회 손절(-30pt): 약 {plan['risk_krw']:,}원 (계좌의 {plan['risk_pct']:.1f}%)\n"
+                        f"• 1회 손절(-25pt): 약 {plan['risk_krw']:,}원 (계좌의 {plan['risk_pct']:.1f}%)\n"
                         f"다음 신호부터 이 기준이 자동 적용됩니다!"
                     )
                 else:
@@ -944,7 +944,7 @@ def run_gosutop_backtest(state: dict) -> str:
                 if sd is None:
                     sd = get_ichimoku_signal(b5, i)
             if sd:
-                pos5 = {"dir": sd, "entry": p, "sl": p - 30.0 if sd == "LONG" else p + 30.0, "peak": p, "dt": b["dt"]}
+                pos5 = {"dir": sd, "entry": p, "sl": p - SL_POINTS if sd == "LONG" else p + SL_POINTS, "peak": p, "dt": b["dt"]}
         s5 = sum(x[2] for x in t5)
         w5 = sum(1 for x in t5 if x[2] > 0)
         krw5 = int(round(s5 * pt_krw))
@@ -1192,7 +1192,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     if state.get("last_1h_trade_date") == s_date:
         return
     bars, feed_src = fetch_1h_bars()
-    bars = [b for b in bars if b["dt"] + timedelta(hours=1) <= now_kst]
+    bars = [b for b in bars if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
     if len(bars) < 70 or (now_kst - bars[-1]["dt"]).total_seconds() > 4200:
         return
     e20 = e60 = None
@@ -1256,7 +1256,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     if not sig_dir:
         return
 
-    src_tag = "gosutop" if feed_src.startswith("고수탑") else "oanda"
+    src_tag = classify_feed_source(feed_src)
     if state.get("active_signal") is None:
         state["price_source"] = src_tag
         if src_tag in ("gosutop", "yahoo"):
@@ -1611,8 +1611,9 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     bars, feed_source = fetch_5m_bars()
     if not bars:
         return None
-    # 완전히 마감된 5분봉만 사용해 미완성 봉 가짜 신호 차단
-    bars = [b for b in bars if b["dt"] + timedelta(minutes=5) <= now_kst]
+    # 마지막 봉(bars[-1]) 제외 + 시계 판정(+3초) 이중 필터로 미완성 봉 완전 차단
+    bars = bars[:-1]
+    bars = [b for b in bars if b["dt"] + timedelta(minutes=5, seconds=3) <= now_kst]
     if len(bars) < 70:
         return None
     if (now_kst - bars[-1]["dt"]).total_seconds() > STALE_BAR_SEC:
@@ -2243,11 +2244,11 @@ def main() -> None:
                             tr_t = round_tick(sw_entry - TRAIL_START_PTS) if sw_dir == "SHORT" else round_tick(sw_entry + TRAIL_START_PTS)
                             msg = (
                                 f"🔄 [즉시 스위칭 #{trades_today}] {badge}\n"
-                                f"사유: 직전(-30pt) 손절 → 즉시 반대 전환\n"
+                                f"사유: 직전(-25pt) 손절 → 즉시 반대 전환\n"
                                 f"━━━━━━━━━━━━━━\n"
                                 f"• 권장 수량: {plan['product']} {plan['qty']}계약 (손절 약 {plan['risk_krw']:,}원){warn}\n"
                                 f"• 진입가 (HTS 기준): {to_hts(sw_entry, state)}\n"
-                                f"• 손절가: {to_hts(sw_sl, state)} (-30pt)\n"
+                                f"• 손절가: {to_hts(sw_sl, state)} (-25pt)\n"
                                 f"• 1차 목표(본절): {to_hts(be_t, state)} (+20pt)\n"
                                 f"• 2차 목표(추적): {to_hts(tr_t, state)} (+40pt~)"
                             )
@@ -2313,9 +2314,9 @@ def main() -> None:
                     jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
                     lim_entry = sig.get("limit_entry") or (round_tick(sig["entry"] - 10.0) if sig["raw_dir"] == "LONG" else round_tick(sig["entry"] + 10.0))
                     lim_label = "FVG 갭 경계" if sig.get("limit_entry") else "-10pt 눌림"
-                    lim_sl = round_tick(lim_entry - SL_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_PTS)
-                    lim_be = round_tick(lim_entry + BE_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BE_TRIGGER_PTS)
-                    lim_tr = round_tick(lim_entry + TRAIL_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_TRIGGER_PTS)
+                    lim_sl = round_tick(lim_entry - SL_POINTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_POINTS)
+                    lim_be = round_tick(lim_entry + BREAKEVEN_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BREAKEVEN_TRIGGER_PTS)
+                    lim_tr = round_tick(lim_entry + TRAIL_START_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_START_PTS)
                     msg = (
                         f"🚨 [{sig.get('signal_style', '🛡️ 안전한 시그널')}] #{trades_today} {sig['direction']}\n"
                         f"• 신호 등급: {grade_tag}\n"
@@ -2325,7 +2326,7 @@ def main() -> None:
                         f"• 권장 수량: {plan['product']} 1계약 고정\n"
                         f"• 추천 지정가 ({lim_label}): {to_hts(lim_entry, state)} (10분 내 미체결 시 ❌ No)\n"
                         f"• 신호 발생가 참고: {to_hts(sig['entry'], state)}\n"
-                        f"• 손절가 (-30pt): {to_hts(lim_sl, state)}\n"
+                        f"• 손절가 (-25pt): {to_hts(lim_sl, state)}\n"
                         f"• 1차 본절 (+20pt): {to_hts(lim_be, state)} 도달 시 +2pt 이동\n"
                         f"• 2차 추적 (+40pt): {to_hts(lim_tr, state)} 이후 고/저점 -15pt\n"
                         f"━━━━━━━━━━━━━━\n"
