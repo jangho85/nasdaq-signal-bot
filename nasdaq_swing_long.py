@@ -275,17 +275,14 @@ def check_and_notify() -> None:
     lg = evaluate_long_signal(wbars)
 
     if sw and state.get("last_swing") != f"{sw['time']}_{sw['side']}":
-        badge = "🟢 롱(매수) 지정가 대기" if sw["side"] == "LONG" else "🔴 숏(매도) 지정가 대기"
+        badge = "🟢 롱" if sw["side"] == "LONG" else "🔴 숏"
         msg = (
-            f"🌊 [{sw['horizon']}] {badge}\n"
-            f"━━━━━━━━━━━━━━\n"
-            f"• 기준일: {sw['time']} (종가 {sw['close']:,.2f})\n"
-            f"• 지정가 진입: {sw['limit_entry']:,.2f} (2일 내 체결 안 되면 직접 주문 취소)\n"
-            f"• 손절가: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
-            f"• 본절 이동가: {sw['be_trigger']:,.2f} (+2×ATR 도달 시)\n"
-            f"• 트레일링 시작: {sw['trail_trigger']:,.2f} (+3×ATR 이후 1.5×ATR 추적)\n"
-            f"• 근거: {sw['reason']}\n"
-            f"• 주의: FOMC·CPI 발표 전날엔 진입 보류 / NQ (일반 나스닥) 1계약 고정"
+            f"🌊 [일봉 스윙] {badge} (지정가 2일 유효)\n"
+            f"👉 지정가: {sw['limit_entry']:,.2f} (NQ 1계약)\n\n"
+            f"🛡️ 손절: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
+            f"🎯 본절 이동: {sw['be_trigger']:,.2f} (+2×ATR)\n"
+            f"🚀 추적 시작: {sw['trail_trigger']:,.2f} (+3×ATR)\n\n"
+            f"⚠️ FOMC·CPI 전날 보류"
         )
         if send_telegram(msg):
             state["last_swing"] = f"{sw['time']}_{sw['side']}"
@@ -293,15 +290,12 @@ def check_and_notify() -> None:
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
         state["long_pos"] = {"side": lg["side"], "time": lg["time"], "entry": lg["limit_entry"]}
-        badge = "🟢 롱(매수) 즉시 진입" if lg["side"] == "LONG" else "🔴 숏(매도) 즉시 진입"
+        badge = "🟢 롱" if lg["side"] == "LONG" else "🔴 숏"
         msg = (
-            f"🏔️ [{lg['horizon']} 신호] {badge}\n"
-            f"━━━━━━━━━━━━━━\n"
-            f"• 기준주: {lg['time']} (종가 {lg['close']:,.2f})\n"
-            f"• 즉시 진입 기준가: {lg['limit_entry']:,.2f}\n"
-            f"• 참고 방어선: {lg['sl_ref']:,.2f}\n"
-            f"• 청산 기준: {lg['exit_rule']}\n"
-            f"• 권장: NQ (일반 나스닥) 1계약 고정 (만기 전 롤오버)"
+            f"🏔️ [주봉 장기] {badge} (대추세)\n"
+            f"👉 진입가: {lg['limit_entry']:,.2f} (NQ 1계약)\n\n"
+            f"🛡️ 방어선: {lg['sl_ref']:,.2f}\n"
+            f"🚀 청산: 10주선 2주 연속 이탈 시\n"
         )
         if send_telegram(msg):
             state["last_long"] = f"{lg['time']}_{lg['side']}"
