@@ -288,7 +288,7 @@ def flush_tg_queue(state: dict) -> None:
         save_bot_state(state)
 
 
-_LAST_SYNCED_POS_SIG = None
+_LAST_SYNCED_POS_SIG = json.dumps({"active_5m": None, "active_1h": None}, sort_keys=True)
 
 def save_bot_state(state: dict) -> None:
     global _LAST_SYNCED_POS_SIG
@@ -300,12 +300,11 @@ def save_bot_state(state: dict) -> None:
         pos_snap = {
             "active_5m": state.get("active_signal"),
             "active_1h": state.get("active_1h_signal"),
-            "basis_offset": state.get("basis_offset", 43.5),
         }
         sig_str = json.dumps(pos_snap, sort_keys=True, ensure_ascii=False)
         if sig_str != _LAST_SYNCED_POS_SIG:
             _LAST_SYNCED_POS_SIG = sig_str
-            sync_live_position_async(pos_snap)
+            sync_live_position_async({**pos_snap, "basis_offset": state.get("basis_offset", 43.5)})
     except Exception as exc:
         print(f"[상태 파일 저장 오류] {exc}")
 
@@ -2043,6 +2042,15 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
         if local_rev == remote_rev:
             if force:
                 send_telegram("✅ 현재 이미 최신 버전입니다.")
+            return
+        diff_files = subprocess.check_output(
+            ["git", "-C", BASE_DIR, "diff", "--name-only", "HEAD", "origin/main"],
+            text=True, timeout=5
+        ).splitlines()
+        code_changed = any(f.endswith((".py", ".sh")) for f in diff_files)
+        if not code_changed:
+            if force:
+                send_telegram("✅ 현재 코드가 이미 최신 버전입니다. (로그 파일만 변경됨)")
             return
         bname = backup_current_script()
         subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", "origin/main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
