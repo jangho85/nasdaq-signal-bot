@@ -1153,25 +1153,27 @@ def run_gosutop_backtest(state: dict) -> str:
 
 
 def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
-    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
-        bars_g = GOSUTOP_FEED.fetch_bars(interval="5m", limit=400)
-        if bars_g and len(bars_g) >= 70:
-            return bars_g, "고수탑 실시간 (NQ)"
-    bars_tv = fetch_tv_bars(timeframe="5", count=400)
+    # 실시간 전용: OANDA TradingView 웹소켓(0초 실시간) 최우선
+    bars_tv = fetch_tv_bars(timeframe="5", count=150)
     if bars_tv and len(bars_tv) >= 70:
         return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
-    return fetch_yahoo_bars("5m", 5), "Yahoo(백업)"
+    if prefer_source != "oanda" and GOSUTOP_FEED.configured():
+        bars_g = GOSUTOP_FEED.fetch_bars(interval="5m", limit=150)
+        if bars_g and len(bars_g) >= 70:
+            return bars_g, "고수탑 실시간 (NQ)"
+    # 지연 시세(Yahoo)는 실전 매매에서 절대 사용 금지 (15분 지연)
+    return [], "시세 연결 실패"
 
 
 def fetch_1h_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
+    bars_tv = fetch_tv_bars(timeframe="60", count=150)
+    if bars_tv and len(bars_tv) >= 70:
+        return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
     if prefer_source != "oanda" and GOSUTOP_FEED.configured():
         bars_g = GOSUTOP_FEED.fetch_bars(interval="1h", limit=150)
         if bars_g and len(bars_g) >= 70:
             return bars_g, "고수탑 실시간 (NQ)"
-    bars_tv = fetch_tv_bars(timeframe="60", count=150)
-    if bars_tv and len(bars_tv) >= 70:
-        return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
-    return fetch_yahoo_bars("60m", 14), "Yahoo(백업)"
+    return [], "시세 연결 실패"
 
 
 _DAILY_SR_CACHE: dict[str, tuple[list[float], list[float]]] = {}
