@@ -237,12 +237,18 @@ def load_bot_state() -> dict:
         "consec_losses": 0,
         "last_update_id": 0,
         "active_signal": None,
+        "active_1h_signal": None,
+        "basis_offset": 43.5,
+        "manual_offset": False,
+        "price_source": "oanda",
         "pending_tg_queue": [],
         "trades_today": 0,
         "daily_losses": 0,
         "kill_switch_notified": False,
         "swing_notified_date": "",
         "rollover_notified_date": "",
+        "last_1h_trade_date": "",
+        "last_1h_bar": "",
         "trade_date": (datetime.now(KST) - timedelta(hours=6)).date().isoformat(),
         "last_signal_bar": "",
     }
@@ -389,9 +395,10 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                             _clear_inline_buttons(chat_id, mid)
                         else:
                             state["active_signal"] = None
-                            _answer_callback(cb_id, "패스 처리됨!")
+                            state["trades_today"] = max(0, int(state.get("trades_today", 1)) - 1)
+                            _answer_callback(cb_id, "패스 처리됨! (금일 횟수 복원)")
                             _clear_inline_buttons(chat_id, mid)
-                            send_telegram("❌ [5분봉 패스 처리] 포지션 잠금을 풀었어요. 다음 새 신호를 기다립니다.")
+                            send_telegram("❌ [5분봉 패스 처리] 포지션 잠금을 풀고 금일 진입 횟수를 복원했어요. 다음 새 신호를 기다립니다.")
                     elif cb_data.startswith("entry_yes:1h"):
                         parts_cb = cb_data.split(":")
                         btn_sid = parts_cb[2] if len(parts_cb) >= 3 else ""
@@ -591,8 +598,11 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
         print(f"[명령 처리 오류] {exc}")
         _POLL_NET_ERR_COUNT += 1
         if _POLL_NET_ERR_COUNT >= 5:
-            print("♻️ [자가 복구] 네트워크 오류 5회 연속 발생 -> 5초 후 자동 재시작합니다.")
-            sys.exit(1)
+            if state.get("active_signal") or state.get("active_1h_signal"):
+                print("⚠️ [포지션 감시 우선] 텔레그램 네트워크 오류 5회 누적되었으나 포지션 보유 중이므로 재시작을 보류합니다.")
+            else:
+                print("♻️ [자가 복구] 네트워크 오류 5회 연속 발생 -> 5초 후 자동 재시작합니다.")
+                sys.exit(1)
 
 
 # ---------------- TradingView 무료 0초 실시간 WebSocket ----------------
@@ -2318,6 +2328,7 @@ def main() -> None:
                     lim_sl = round_tick(lim_entry - SL_POINTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_POINTS)
                     lim_be = round_tick(lim_entry + BREAKEVEN_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BREAKEVEN_TRIGGER_PTS)
                     lim_tr = round_tick(lim_entry + TRAIL_START_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - TRAIL_START_PTS)
+                    view_state = state if (sig_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
                     msg = (
                         f"🚨 [{sig.get('signal_style', '🛡️ 안전한 시그널')}] #{trades_today} {sig['direction']}\n"
                         f"• 신호 등급: {grade_tag}\n"
@@ -2325,11 +2336,11 @@ def main() -> None:
                         f"━━━━━━━━━━━━━━\n"
                         f"• 기법 모드: {plan['mode_name']}\n"
                         f"• 권장 수량: {plan['product']} 1계약 고정\n"
-                        f"• 추천 지정가 ({lim_label}): {to_hts(lim_entry, state)} (10분 내 미체결 시 ❌ No)\n"
-                        f"• 신호 발생가 참고: {to_hts(sig['entry'], state)}\n"
-                        f"• 손절가 (-25pt): {to_hts(lim_sl, state)}\n"
-                        f"• 1차 본절 (+20pt): {to_hts(lim_be, state)} 도달 시 +2pt 이동\n"
-                        f"• 2차 추적 (+40pt): {to_hts(lim_tr, state)} 이후 고/저점 -15pt\n"
+                        f"• 추천 지정가 ({lim_label}): {to_hts(lim_entry, view_state)} (10분 내 미체결 시 ❌ No)\n"
+                        f"• 신호 발생가 참고: {to_hts(sig['entry'], view_state)}\n"
+                        f"• 손절가 (-25pt): {to_hts(lim_sl, view_state)}\n"
+                        f"• 1차 본절 (+20pt): {to_hts(lim_be, view_state)} 도달 시 +2pt 이동\n"
+                        f"• 2차 추적 (+40pt): {to_hts(lim_tr, view_state)} 이후 고/저점 -15pt\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"근거: {sig['regime']} · {sig['strategy']}\n"
                         f"흐름: {sig['bias']}\n\n"
