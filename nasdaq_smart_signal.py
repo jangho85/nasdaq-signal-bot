@@ -635,7 +635,9 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
             save_bot_state(state)
         _POLL_NET_ERR_COUNT = 0
     except Exception as exc:
-        print(f"[명령 처리 오류] {exc}")
+        err_s = str(exc)
+        if "timed out" not in err_s and "104" not in err_s and "Connection reset" not in err_s:
+            print(f"[명령 처리 오류] {exc}")
         _POLL_NET_ERR_COUNT += 1
         if _POLL_NET_ERR_COUNT >= 5:
             if state.get("active_signal") or state.get("active_1h_signal"):
@@ -1508,58 +1510,6 @@ def in_trading_window(now_kst: datetime) -> bool:
     return kst_hhmm >= 2335 or kst_hhmm <= 100
 
 
-def score_signal_with_jev(sig: dict, h1_ok: bool, h4_ok: bool) -> str:
-    """Jev AI(SystemOne)로 진입 신호 품질을 0.3초 만에 채점해 한 줄 요약을 반환한다."""
-    jev_key = str(_CFG.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY", "")).strip()
-    if not jev_key:
-        for p in (".jev_api_key", os.path.join(BASE_DIR, ".jev_api_key"), os.path.join(BASE_DIR, "..", ".jev_api_key")):
-            if os.path.exists(p):
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        jev_key = f.read().strip()
-                    if jev_key:
-                        break
-                except Exception:
-                    pass
-    if not jev_key:
-        return ""
-    try:
-        state_txt = (
-            f"NQ 5m {sig['raw_dir']} setup: regime={sig['regime']}, strategy={sig['strategy']}, "
-            f"ADX={sig.get('adx', 20)}, body_ratio={sig.get('body_ratio', 0.5)}, "
-            f"4H_aligned={h4_ok}, 1H_aligned={h1_ok}, bias={sig.get('bias', '')}."
-        )
-        payload = json.dumps({
-            "state": state_txt,
-            "model": "jev-latest",
-            "questions": {
-                "entry_prob": {
-                    "type": "noul",
-                    "instructions": "Is this a high-probability futures entry?",
-                    "criteria": {"true": "Strong trend, volume, and timeframe alignment", "false": "Weak or choppy setup"}
-                },
-                "quality": {
-                    "type": "score",
-                    "instructions": "Rate setup quality from 0 to 3",
-                    "criteria": ["Poor", "Fair", "Good", "Excellent"]
-                }
-            }
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            "https://api.typesafe.ai/v1/systemone",
-            data=payload,
-            headers={"Authorization": f"Bearer {jev_key}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
-            ans = json.loads(resp.read().decode("utf-8")).get("answers", {})
-            prob = float(ans.get("entry_prob", {}).get("noul", 0.0)) * 100.0
-            sc = float(ans.get("quality", {}).get("score", 0.0))
-            return f"• 🤖 Jev 판정: 진입확률 {prob:.0f}% · {sc:.2f}/3.0점\n"
-    except Exception:
-        return ""
-
-
 def get_15m_alignment(raw_dir: str) -> bool:
     """15분봉 20/60EMA 방향이 진입 방향과 일치하는지 반환 (승률 60.9% · PF 4.98 등급 기준)"""
     want = 1 if raw_dir == "LONG" else -1
@@ -2062,11 +2012,7 @@ def main() -> None:
                             send_reliable("🛑 [서킷 브레이커 발동 · 오늘은 쉬어가자!]\n금일 5분봉 손절 2회 도달로 오늘 밤 단타 신호를 자동 종료합니다.\n이런 날은 멈추고 쉬어가는 게 제일 크게 버는 거예요. 내일 본장에서 다시 뵙겠습니다!", state)
                     else:
                         state["active_signal"] = active_signal
-                        if time.time() - last_heartbeat_ts >= 600:
-                            cur_pnl = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
-                            side_kr = "롱" if dr == "LONG" else "숏"
-                            send_telegram(f"💓 [포지션 감시 중] {side_kr} {cur_pnl:+.2f}pt | HTS 현재가 {to_hts(cur_p, state)} | 손절가 {to_hts(float(active_signal['sl']), state)}")
-                            last_heartbeat_ts = time.time()
+                        last_heartbeat_ts = time.time()
                     save_bot_state(state)
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
@@ -2117,7 +2063,7 @@ def main() -> None:
                         grade_tag = f"🥇 우량 ({' · '.join(tags)})"
                     else:
                         grade_tag = f"⚡ 일반 ({' · '.join(tags)})"
-                    jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
+                    jev_line = ""
                     lim_entry = sig.get("limit_entry") or (round_tick(sig["entry"] - 10.0) if sig["raw_dir"] == "LONG" else round_tick(sig["entry"] + 10.0))
                     lim_label = "FVG 갭 경계" if sig.get("limit_entry") else "-10pt 눌림"
                     lim_sl = round_tick(lim_entry - SL_POINTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry + SL_POINTS)
@@ -2143,20 +2089,14 @@ def main() -> None:
                     else:
                         live_status_line = f"⚡ 현재가 {to_hts(live_now, view_state)} (지정가 도달! 즉시 진입 구간)"
                     m15_ok = get_15m_alignment(sig["raw_dir"])
-                    grade_short = "💎 특급(15m+ST)" if m15_ok else ("🥇 우량" if (h4_ok or adx_val >= 25.0) else "⚡ 일반")
-                    guide_short = "길게 우선" if (m15_ok or (h4_ok and h1_ok)) else ("추적 우선" if (h4_ok or adx_val >= 25.0) else "짧게 익절")
-                    jev_part = f"{jev_line}\n" if jev_line else ""
+                    grade_short = "💎특급(15m+ST)" if m15_ok else ("🥇우량" if (h4_ok or adx_val >= 25.0) else "⚡일반")
+                    side_icon = "🟢 롱" if sig["raw_dir"] == "LONG" else "🔴 숏"
+                    warn_chase = " 🚫추격금지" if dist_pts >= 20.0 else ""
                     msg = (
-                        f"🚨 [{sig.get('signal_style', '🛡️ 안전')}] #{trades_today} {sig['direction']} ({grade_short} · {guide_short})\n"
-                        f"👉 진입: {to_hts(lim_entry, view_state)} ({lim_label} · NQ 1계약)\n"
-                        f"{live_status_line}\n\n"
-                        f"{jev_part}"
-                        f"🛡️ 안정 손절: {to_hts(lim_sl, view_state)} (-25pt)\n"
-                        f"🔥 공격 손절: {to_hts(lim_sl_agg, view_state)} (-40pt)\n\n"
-                        f"🎯 짧게 익절: {to_hts(lim_short_tp, view_state)} (+30pt)\n"
-                        f"🚀 길게 익절: {to_hts(lim_long_tp, view_state)} (+{100 if (h4_ok and h1_ok) else 70}pt)\n"
-                        f"🔒 본절 +20pt({to_hts(lim_be, view_state)}) / 추적 +40,-15pt\n\n"
-                        f"❓ 진입하셨나요?"
+                        f"🚨 [{sig.get('signal_style', '안전')} · {grade_short}] #{trades_today} {side_icon}\n"
+                        f"👉 지정가: {to_hts(lim_entry, view_state)} (현재 {to_hts(live_now, view_state)}{warn_chase})\n"
+                        f"🛑 손절: {to_hts(lim_sl, view_state)} (-25) / {to_hts(lim_sl_agg, view_state)} (-40)\n"
+                        f"🎯 익절: {to_hts(lim_short_tp, view_state)} (+30) / {to_hts(lim_long_tp, view_state)} (+{100 if (h4_ok and h1_ok) else 70})"
                     )
                     print("\n" + msg)
                     sig_id_5m = str(int(time.time()))
@@ -2194,30 +2134,19 @@ def main() -> None:
                         lim_be = round_tick(lim_entry + BREAKEVEN_TRIGGER_PTS) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - BREAKEVEN_TRIGGER_PTS)
                         lim_short_tp = round_tick(lim_entry + 30.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 30.0)
                         lim_long_tp = round_tick(lim_entry + 100.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 100.0)
-                        jev_line = score_signal_with_jev(sig, h1_ok, h4_ok)
-                        jev_part = f"{jev_line}\n" if jev_line else ""
+                        jev_line = ""
+                        jev_part = ""
                         live_now_g = fetch_latest_price(prefer_source=sig_src) or sig["entry"]
                         dist_g = (live_now_g - lim_entry) if sig["raw_dir"] == "LONG" else (lim_entry - live_now_g)
                         if dist_g >= 30.0:
                             continue
-                        if dist_g >= 20.0:
-                            live_st_g = f"🚫 현재가 {to_hts(live_now_g, view_state)} (+{dist_g:.1f}pt 이탈 · 추격 금지)"
-                        elif dist_g > 0.0:
-                            live_st_g = f"💰 현재가 {to_hts(live_now_g, view_state)} (지정가까지 {dist_g:.1f}pt 대기)"
-                        else:
-                            live_st_g = f"⚡ 현재가 {to_hts(live_now_g, view_state)} (지정가 도달! 진입 구간)"
+                        side_icon_g = "🟢 롱" if sig["raw_dir"] == "LONG" else "🔴 숏"
+                        warn_g = " 🚫추격금지" if dist_g >= 20.0 else ""
                         msg = (
-                            f"💎 [장외 특급 타점 포착! · {sig['bar_time'][11:16]}]\n"
-                            f"• 기법: 💎 특급 · {sig.get('signal_style', '안전')} (1H일치 · ADX {adx_val:.1f})\n"
-                            f"👉 추천 진입: {to_hts(lim_entry, view_state)} ({lim_label} · {sig['direction']})\n"
-                            f"{live_st_g}\n\n"
-                            f"{jev_part}"
-                            f"🛡️ 안정 손절: {to_hts(lim_sl, view_state)} (-25pt)\n"
-                            f"🔥 공격 손절: {to_hts(lim_sl_agg, view_state)} (-40pt)\n\n"
-                            f"🎯 짧게 익절: {to_hts(lim_short_tp, view_state)} (+30pt)\n"
-                            f"🚀 길게 익절: {to_hts(lim_long_tp, view_state)} (+100pt)\n"
-                            f"🔒 본절 +20pt({to_hts(lim_be, view_state)}) / 추적 +40,-15pt\n\n"
-                            f"❓ 진입하셨나요?"
+                            f"💎 [장외 특급 · {sig.get('signal_style', '안전')} · {sig['bar_time'][11:16]}] {side_icon_g}\n"
+                            f"👉 지정가: {to_hts(lim_entry, view_state)} (현재 {to_hts(live_now_g, view_state)}{warn_g})\n"
+                            f"🛑 손절: {to_hts(lim_sl, view_state)} (-25) / {to_hts(lim_sl_agg, view_state)} (-40)\n"
+                            f"🎯 익절: {to_hts(lim_short_tp, view_state)} (+30) / {to_hts(lim_long_tp, view_state)} (+100)"
                         )
                         print("\n" + msg)
                         sig_id_gem = str(int(time.time()))
