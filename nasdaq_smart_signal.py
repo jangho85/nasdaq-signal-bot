@@ -125,7 +125,8 @@ def _cfg_int(key: str, default: int) -> int:
 
 
 # 서킷브레이커: 일일·주간 누적 실현손실 기준선(원). config.json 또는 환경변수로 조정
-DAILY_LOSS_LIMIT_KRW = _cfg_int("DAILY_LOSS_LIMIT_KRW", 1_000_000)
+# 일일 한도는 기존 '하루 2패 컷'(-25pt×2 = -134만원)보다 살짝 위에 두어 같은 순간에 경보가 겹치지 않게 한다
+DAILY_LOSS_LIMIT_KRW = _cfg_int("DAILY_LOSS_LIMIT_KRW", 1_500_000)
 WEEKLY_LOSS_LIMIT_KRW = _cfg_int("WEEKLY_LOSS_LIMIT_KRW", 3_000_000)
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
@@ -2559,7 +2560,7 @@ def check_loss_circuit(state: dict, now: datetime) -> None:
     """일일·주간 누적 실현손실이 기준선을 넘으면 경보 + 신규 진입 잠금.
 
     보유 포지션 추적(본절·트레일링·손절 알림)은 그대로 계속한다.
-    기준선: DAILY_LOSS_LIMIT_KRW(기본 100만원) / WEEKLY_LOSS_LIMIT_KRW(기본 300만원)
+    기준선: DAILY_LOSS_LIMIT_KRW(기본 150만원) / WEEKLY_LOSS_LIMIT_KRW(기본 300만원)
     """
     try:
         s = realized_summary(now)

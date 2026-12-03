@@ -21,7 +21,7 @@
 
 | 키 | 기본값 | 설명 |
 | --- | --- | --- |
-| `DAILY_LOSS_LIMIT_KRW` | 1000000 | 하루 실현손실이 이 금액을 넘으면 경보 + 당일 신규 진입 잠금 |
+| `DAILY_LOSS_LIMIT_KRW` | 1500000 | 하루 실현손실이 이 금액을 넘으면 경보 + 당일 신규 진입 잠금 |
 | `WEEKLY_LOSS_LIMIT_KRW` | 3000000 | 이번 주 실현손실이 이 금액을 넘으면 경보 + 주간 신규 진입 잠금 |
 | `INDICATOR_ENGINE` | auto | `auto`(NumPy 있으면 가속) / `python`(순수 파이썬 강제) |
 | `UPGRADES` | - | 기존 전략 플래그(momentum_short_limit 만 기본 ON) |
