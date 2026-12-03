@@ -69,8 +69,8 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
                 else:
                     p5["pk"] = max(p5["pk"], h5)
                     g = p5["pk"] - p5["ep"]
-                    if g >= 40.0:
-                        p5["sl"] = max(p5["sl"], p5["pk"] - 15.0)
+                    if g >= 50.0:
+                        p5["sl"] = max(p5["sl"], p5["pk"] - 20.0)
                     elif g >= 20.0 and not p5.get("be"):
                         p5["sl"] = max(p5["sl"], p5["ep"] + 2.0); p5["be"] = True
                     if l5 <= p5["sl"]:
@@ -81,8 +81,8 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
                 else:
                     p5["pk"] = min(p5["pk"], l5)
                     g = p5["ep"] - p5["pk"]
-                    if g >= 40.0:
-                        p5["sl"] = min(p5["sl"], p5["pk"] + 15.0)
+                    if g >= 50.0:
+                        p5["sl"] = min(p5["sl"], p5["pk"] + 20.0)
                     elif g >= 20.0 and not p5.get("be"):
                         p5["sl"] = min(p5["sl"], p5["ep"] - 2.0); p5["be"] = True
                     if h5 >= p5["sl"]:
@@ -136,6 +136,10 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
                 rsi2_5 = float(last5.get("rsi2", 50.0))
                 if e20 > e60 and rsi2_5 <= 10.0 and c5 > vwap: sdir = "LONG"; style = "코너스RSI2"
                 elif e20 < e60 and rsi2_5 >= 90.0 and c5 < vwap: sdir = "SHORT"; style = "코너스RSI2"
+            if not sdir:
+                ibs_v = (c5 - l5) / max(0.01, h5 - l5)
+                if e20 > e60 and ibs_v <= 0.25 and c5 > vwap: sdir = "LONG"; style = "IBS눌림"
+                elif e20 < e60 and ibs_v >= 0.75 and c5 < vwap: sdir = "SHORT"; style = "IBS눌림"
             if sdir:
                 st_exp = "LONG" if int(last5.get("supertrend_dir", 1)) == 1 else "SHORT"
                 if sdir != st_exp:

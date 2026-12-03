@@ -114,8 +114,8 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state
 SL_POINTS = 25.0
 BREAKEVEN_TRIGGER_PTS = 20.0
 BREAKEVEN_LOCK_PTS = 2.0
-TRAIL_START_PTS = 40.0
-TRAIL_OFFSET_PTS = 15.0
+TRAIL_START_PTS = 50.0
+TRAIL_OFFSET_PTS = 20.0
 TRAIL_NOTIFY_STEP = 5.0  # 트레일링 손절선이 최소 5pt 이상 변할 때만 텔레그램 알림
 STALE_BAR_SEC = 420      # 마지막 봉 개시 후 7분(5분봉+2분) 초과 시 피드 정지로 보고 신호 보류
 VOLUME_MULT = 1.1
@@ -1570,6 +1570,21 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
             regime = "래리 코너스 RSI(2) 과매수 반락"
             direction, strategy = "SHORT", "역배열 중 RSI(2)≥90 과열 고점 지정가"
             signal_style = "🎯 코너스 RSI(2) (승률 46%)"
+            is_rsi2_sig = True
+
+    # 5번 분기: IBS (Internal Bar Strength) 추세 중 꼬리 눌림
+    if direction is None:
+        ibs_rng = max(0.001, high_p - low_p)
+        ibs_v = (price - low_p) / ibs_rng
+        if ema20 > ema60 and ibs_v <= 0.25 and price > vwap:
+            regime = "IBS 추세 중 꼬리 눌림"
+            direction, strategy = "LONG", "정배열+VWAP 위 IBS≤0.25 저가권 매수"
+            signal_style = "🎯 IBS 눌림 (5m 업그레이드)"
+            is_rsi2_sig = True
+        elif ema20 < ema60 and ibs_v >= 0.75 and price < vwap:
+            regime = "IBS 하락 중 꼬리 반등"
+            direction, strategy = "SHORT", "역배열+VWAP 아래 IBS≥0.75 고가권 매도"
+            signal_style = "🎯 IBS 눌림 (5m 업그레이드)"
             is_rsi2_sig = True
 
     if direction is None:
