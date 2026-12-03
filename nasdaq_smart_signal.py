@@ -1252,6 +1252,16 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
     )
 
 
+H1_ENTRY_WINDOW = (2330, 100)   # 1H 신규 진입 허용 창구 (KST HHMM, 자정 넘김) — 실전 매매 창구 23:30~01:00
+
+
+def in_1h_entry_window(now_kst: datetime) -> bool:
+    """1H 신규 진입 창구 여부. 01:00 정각 봉 마감(00시봉) 판정은 01:00대 1분 안에서만 허용."""
+    hhmm = now_kst.hour * 100 + now_kst.minute
+    start, end = H1_ENTRY_WINDOW
+    return hhmm >= start or hhmm <= end
+
+
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
@@ -1310,7 +1320,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
         if hit:
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
-            log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True)
+            log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True,
+                            note=f"rule={sig1h.get('rule', 'unknown')}")
             side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
             send_reliable(f"🔔 [1시간봉 데이스윙 청산] {side_kr}\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
             state["active_1h_signal"] = None
@@ -1319,7 +1330,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         save_bot_state(state)
         return
 
-    # 재호님 실전 원칙(2026-12-02): 낮장 신규 진입 완전 차단, 밤 본장 23:30 ~ 01:30 KST 전용 (5분봉과 독립 수신)
+    # 재호님 실전 원칙: 낮장 신규 진입 완전 차단, 실전 매매 창구 23:30 ~ 01:00 KST 전용 (COLLABORATION.md 4-2)
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
     s_date = (now_kst - timedelta(hours=8)).date().isoformat()
     _brief_due = (
@@ -1429,7 +1440,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         except Exception:
             pass
 
-    if not (kst_hhmm >= 2330 or kst_hhmm <= 130):
+    if not in_1h_entry_window(now_kst):
         return
     if _risk_locked(state, now_kst):
         return  # 일일·주간 손실한도 잠금 중: 신규 진입 보류(보유 포지션 추적은 위에서 이미 처리)
@@ -1508,6 +1519,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     c, pc = last["close"], prev["close"]
     sig_dir = None
     reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
+    rule_1h = "prevday_break"   # 진입 규칙 식별자(매매일지 note) — 규칙별 성적 분리 판정용
     if pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
         sig_dir = "LONG"
     elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
@@ -1516,9 +1528,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if last["ema20"] > last["ema60"] and float(last["low"]) <= last["ema20"] + 15.0 and c > last["ema20"] and c > float(last["open"]):
             sig_dir = "LONG"
             reason_1h = "🧬 EMA20 지지 반등 (EMA20>60 추세 눌림)"
+            rule_1h = "ema20_pullback"
         elif last["ema20"] < last["ema60"] and float(last["high"]) >= last["ema20"] - 15.0 and c < last["ema20"] and c < float(last["open"]):
             sig_dir = "SHORT"
             reason_1h = "🧬 EMA20 저항 반락 (EMA20<60 추세 반락)"
+            rule_1h = "ema20_pullback"
     if sig_dir is None:
         hh_d, hl_d = get_past_daily_sr_levels(ds[-1])
         _off_sr = float(state.get("basis_offset", 0.0))  # Yahoo(CME) 레벨 -> OANDA 가격 공간
@@ -1527,9 +1541,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if hl_d and any(last["low"] <= lv + 20 and c > lv and c > last["open"] and (c - last["open"]) >= 15 for lv in hl_d):
             sig_dir = "LONG"
             reason_1h = "과거 일봉 주요 지지선 반등 + 1시간봉 양봉"
+            rule_1h = "daily_sr"
         elif hh_d and any(last["high"] >= lv - 20 and c < lv and c < last["open"] and (last["open"] - c) >= 15 for lv in hh_d):
             sig_dir = "SHORT"
             reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
+            rule_1h = "daily_sr"
     if sig_dir is None:
         compute_indicators(bars)
         st_1h = int(bars[-1].get("supertrend_dir", 1))
@@ -1537,9 +1553,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if c > float(last["open"]) + 0.5 * prev_rng_1h and st_1h == 1:
             sig_dir = "LONG"
             reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 롱"
+            rule_1h = "larry"
         elif c < float(last["open"]) - 0.5 * prev_rng_1h and st_1h == -1:
             sig_dir = "SHORT"
             reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 숏"
+            rule_1h = "larry"
     if not sig_dir:
         return
 
@@ -1569,7 +1587,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     msg = build_1h_entry_message(badge, grade_1h, entry, sl, sl_pts_1h, state)
     sig_id_1h = str(int(time.time()))
     ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("1h", sig_id_1h))
-    log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok)
+    log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok, note=f"rule={rule_1h} | {reason_1h}")
     queue_entry_chart(sig_dir, entry, sl, float(state.get("basis_offset", 43.5)), timeframe="60")
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
@@ -1577,6 +1595,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
         "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False, "last_chk": time.time(),
+        "rule": rule_1h,
     }
     save_bot_state(state)
 
@@ -2595,10 +2614,12 @@ def _agg(rows: list[dict], krw_per_unit: float) -> dict:
 
 
 def _split_day_week(rows: list[dict], now: datetime) -> tuple[list[dict], list[dict]]:
+    # 청산 시각도 현재 시각과 같은 '06:00 경계 세션'으로 환산해 비교한다.
+    # (23:30~01:00 창구는 자정을 넘기므로, 00:20 청산은 전날 세션 손익이다)
     sess = _sess_date_str(now)
     wk = _week_start(now - timedelta(hours=6))
-    day_rows = [r for r in rows if r["ts"].date().isoformat() == sess]
-    wk_rows = [r for r in rows if r["ts"] >= wk]
+    day_rows = [r for r in rows if _sess_date_str(r["ts"]) == sess]
+    wk_rows = [r for r in rows if r["ts"] - timedelta(hours=6) >= wk]
     return day_rows, wk_rows
 
 
@@ -2848,41 +2869,81 @@ def send_trade_log_telegram(caption: str = "📄 오늘 매매 로그 (trade_log
 
 
 import threading as _threading
-_SYNC_LOCK = _threading.Lock()
+_SYNC_COND = _threading.Condition()
+_SYNC_PENDING: list = [None]      # 아직 올리지 못한 '가장 최신' 포지션 스냅샷 1개만 보관
+_SYNC_STARTED = [False]
+_SYNC_RETRY_DELAYS = (5.0, 15.0, 45.0, 120.0)
+
+
+def _put_live_position(gh_tok: str, pos_snap: dict) -> bool:
+    """GitHub Contents API로 logs/live_position.json 1회 업로드. 성공 여부를 돌려준다."""
+    api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/live_position.json"
+    headers = {
+        "Authorization": f"Bearer {gh_tok}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "nasdaq-signal-bot",
+        "Content-Type": "application/json",
+    }
+    try:
+        sha = None
+        try:
+            req_get = urllib.request.Request(api_url, headers=headers, method="GET")
+            with urllib.request.urlopen(req_get, timeout=10) as r:
+                sha = json.loads(r.read().decode("utf-8")).get("sha")
+        except urllib.error.HTTPError as he:
+            if he.code != 404:
+                return False
+        body = {**pos_snap, "updated_at": datetime.now(KST).isoformat()}
+        b64 = base64.b64encode(json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
+        payload = {"message": "Sync live_position.json", "content": b64, "branch": "main"}
+        if sha:
+            payload["sha"] = sha
+        req_put = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
+        with urllib.request.urlopen(req_put, timeout=10) as resp:
+            return resp.status in (200, 201)
+    except Exception as exc:
+        print(f"[포지션 동기화 실패] {type(exc).__name__}")
+        return False
+
+
+def _live_position_sync_loop() -> None:
+    """단일 워커: 항상 '가장 최신' 스냅샷만 올린다.
+
+    기존에는 변경마다 스레드를 새로 띄워 Lock 획득 순서가 보장되지 않았고(묵은 스냅샷이
+    나중에 덮어쓸 수 있음), 실패해도 재시도가 없어 Kkomi가 틀린 포지션을 볼 수 있었다.
+    """
+    attempt = 0
+    last = None
+    while True:
+        with _SYNC_COND:
+            while _SYNC_PENDING[0] is None:
+                _SYNC_COND.wait()
+            snap = _SYNC_PENDING[0]
+        if snap is not last:
+            attempt, last = 0, snap   # 새 스냅샷이면 재시도 횟수 초기화
+        gh_tok = str(_CFG.get("GITHUB_TOKEN", "")).strip()
+        ok = bool(gh_tok) and _put_live_position(gh_tok, snap)
+        with _SYNC_COND:
+            if _SYNC_PENDING[0] is snap:
+                if ok or not gh_tok or attempt >= len(_SYNC_RETRY_DELAYS):
+                    _SYNC_PENDING[0] = None   # 성공 / 토큰 없음 / 재시도 소진 → 다음 변경을 기다린다
+                    continue
+                delay = _SYNC_RETRY_DELAYS[attempt]
+                attempt += 1
+                _SYNC_COND.wait(timeout=delay)   # 그사이 더 새 스냅샷이 오면 깨어나 그것을 올린다
+            # else: 업로드 중에 더 새 스냅샷이 들어옴 → 루프 처음으로 가서 바로 그것을 올린다
+
 
 def sync_live_position_async(pos_snap: dict) -> None:
     """보유 포지션 변동 시 GitHub(logs/live_position.json)에 비동기 업로드해 어시스트와 공유"""
-    gh_tok = str(_CFG.get("GITHUB_TOKEN", "")).strip()
-    if not gh_tok:
+    if not str(_CFG.get("GITHUB_TOKEN", "")).strip():
         return
-    def _worker():
-        with _SYNC_LOCK:
-            try:
-                api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/live_position.json"
-                headers = {
-                    "Authorization": f"Bearer {gh_tok}",
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": "nasdaq-signal-bot",
-                    "Content-Type": "application/json",
-                }
-                sha = None
-                try:
-                    req_get = urllib.request.Request(api_url, headers=headers, method="GET")
-                    with urllib.request.urlopen(req_get, timeout=10) as r:
-                        sha = json.loads(r.read().decode("utf-8")).get("sha")
-                except urllib.error.HTTPError as he:
-                    if he.code != 404:
-                        return
-                body = {**pos_snap, "updated_at": datetime.now(KST).isoformat()}
-                b64 = base64.b64encode(json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
-                payload = {"message": "Sync live_position.json", "content": b64, "branch": "main"}
-                if sha:
-                    payload["sha"] = sha
-                req_put = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
-                urllib.request.urlopen(req_put, timeout=10).read()
-            except Exception:
-                pass
-    _threading.Thread(target=_worker, daemon=True).start()
+    with _SYNC_COND:
+        _SYNC_PENDING[0] = json.loads(json.dumps(pos_snap, ensure_ascii=False, default=str))  # 이후 상태 변경과 분리된 사본
+        if not _SYNC_STARTED[0]:
+            _threading.Thread(target=_live_position_sync_loop, name="pos-sync", daemon=True).start()
+            _SYNC_STARTED[0] = True
+        _SYNC_COND.notify()
 
 
 def upload_trade_log_github() -> tuple[bool, str]:
@@ -2942,6 +3003,27 @@ def backup_current_script() -> str | None:
         print(f"[백업 오류] {e}")
         return None
 
+UPDATE_CODE_FILES = ("nasdaq_smart_signal.py", "cl_signal_bot.py", "nasdaq_swing_long.py", "chart_renderer.py", "paper_trader.py")
+_BAD_UPDATE_REV = [""]   # 문법 오류로 거부한 원격 커밋 (같은 커밋을 30분마다 다시 받지 않도록)
+
+
+def _first_compile_error(base_dir: str) -> str | None:
+    """코드 파일을 컴파일해 보고, 첫 오류의 '파일명:줄'을 돌려준다(정상이면 None)."""
+    import py_compile
+    for _pyf in UPDATE_CODE_FILES:
+        _p = os.path.join(base_dir, _pyf)
+        if not os.path.exists(_p):
+            continue
+        try:
+            py_compile.compile(_p, doraise=True)
+        except py_compile.PyCompileError as exc:
+            line = getattr(exc.exc_value, "lineno", "?")
+            return f"{_pyf}:{line}"
+        except Exception as exc:
+            return f"{_pyf}: {type(exc).__name__}"
+    return None
+
+
 def check_and_auto_update(force: bool = False, active_signal=None) -> None:
     global LAST_UPDATE_CHECK
     now_ts = time.time()
@@ -2969,13 +3051,24 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
             if force:
                 send_telegram("✅ 현재 코드가 이미 최신 버전입니다. (로그 파일만 변경됨)")
             return
+        if remote_rev == _BAD_UPDATE_REV[0]:
+            if force:
+                send_telegram(f"⛔ 최신 커밋 {remote_rev[:7]}은 문법 오류로 이미 거부된 버전입니다. 수정 커밋을 기다립니다.")
+            return
         bname = backup_current_script()
         subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", "origin/main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        import py_compile
-        for _pyf in ("nasdaq_smart_signal.py", "cl_signal_bot.py", "nasdaq_swing_long.py", "chart_renderer.py"):
-            _p = os.path.join(BASE_DIR, _pyf)
-            if os.path.exists(_p):
-                py_compile.compile(_p, doraise=True)
+        bad = _first_compile_error(BASE_DIR)
+        if bad:
+            # 새 코드가 깨졌으면 디스크를 즉시 직전 정상 커밋으로 되돌린다.
+            # (그대로 두면 지금 프로세스는 살아 있어도 다음 재시작부터 즉사 반복)
+            subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", local_rev], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            _BAD_UPDATE_REV[0] = remote_rev
+            send_telegram(
+                f"⛔ [업데이트 거부] {remote_rev[:7]} 문법 오류({bad})\n"
+                f"• 기존 정상 버전 {local_rev[:7]}로 되돌렸고, 봇은 계속 동작합니다."
+            )
+            print(f"[자동 업데이트 거부] {remote_rev[:7]} 컴파일 실패: {bad} -> {local_rev[:7]} 복구")
+            return
         if force:
             msg = "🔄 봇 코드 자동 업데이트 완료\n"
             if bname:
