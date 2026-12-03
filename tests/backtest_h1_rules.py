@@ -3,6 +3,7 @@
 
 실행:
     python3 tests/backtest_h1_rules.py nq_1h.csv [--lower nq_5m.csv] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+    python3 tests/backtest_h1_rules.py nq_1h.csv --sunday-fix [...]   # 서머타임 월요일 보정 기존·A·B 3줄 비교
 CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volume]
 
 실전(nasdaq_smart_signal.process_1h_dayswing) 판정 순서: prevday_break -> ema20_pullback -> daily_sr -> larry.
@@ -16,7 +17,7 @@ CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volu
 --lower 가 없으면 22시봉 판정은 뺀다(낙관 편향 방지).
 
 [근사 주의] daily_sr 는 실전(Yahoo 일봉 - basis_offset)과 달리, 같은 CSV(CFD 가격 공간)의 1H 봉을
-세션(dt-8h) 일봉으로 묶어 계산한 근사다. 규칙은 get_past_daily_sr_levels 와 동일(현재 세션 이전 일봉 중
+세션(dt-8h, --sunday-fix 비교 시 off/merge/skip 별 h1_day_key) 일봉으로 묶어 계산한 근사다. 규칙은 get_past_daily_sr_levels 와 동일(현재 세션 이전 일봉 중
 최근 5일 최고/최저 + 최근 60일 2-2 스윙 고/저). 실전과 레벨이 수 pt 다를 수 있다.
 """
 import argparse
@@ -49,7 +50,16 @@ def load_csv(path):
 
 
 def sess_of(dt):
+    """진입 1회 제한 세션 = 실전 s_date (KST-8h)."""
     return (dt - timedelta(hours=8)).date()
+
+
+SUNDAY_FIX = "off"   # 실전 PREVDAY_SUNDAY_FIX 와 같은 뜻 (off / merge / skip). --sunday-fix 로 비교
+
+
+def day_of(dt):
+    """전일 고저·일봉 S/R 의 '하루' = 실전 h1_day_key 와 동일."""
+    return bot.h1_day_key(dt, SUNDAY_FIX)
 
 
 def prepare(bars):
@@ -68,7 +78,7 @@ def prepare(bars):
         b["atr14"] = sum(trs[-14:]) / min(len(trs), 14)
     day_hl, order = {}, []
     for b in bars:
-        s = sess_of(b["dt"])
+        s = day_of(b["dt"])
         if s not in day_hl:
             day_hl[s] = [b["high"], b["low"]]
             order.append(s)
@@ -180,7 +190,7 @@ def _window_view(bars, i):
     bot.compute_indicators(win)
     day_hl, order = {}, []
     for b in win:
-        sd = sess_of(b["dt"])
+        sd = day_of(b["dt"])
         if sd not in day_hl:
             day_hl[sd] = [b["high"], b["low"]]
             order.append(sd)
@@ -195,9 +205,9 @@ def judge(bars, ctx, i):
     win, day_hl, order = _window_view(bars, i)
     b, p = win[-1], win[-2]
     c = b["close"]
-    s = sess_of(b["dt"])
+    s = day_of(b["dt"])
     out = {}
-    if len(order) >= 2:
+    if len(order) >= 2 and not (SUNDAY_FIX == "skip" and order[-2].weekday() == 6):
         prev_hi, prev_lo = day_hl[order[-2]]
         pc = p["close"]
         if pc <= prev_hi and c > prev_hi and b["w_e20"] > b["w_e60"]:
@@ -357,18 +367,63 @@ def run(bars, lower, lo, hi):
     return "\n".join(lines), results, base
 
 
+SUNDAY_FIX_ROWS = (("기존 (off)", "off"), ("A안 월요일 합치기 (merge)", "merge"), ("B안 일요일 전일이면 쉼 (skip)", "skip"))
+
+
+def run_sunday_fix(bars, lower, lo, hi, rules=None):
+    """서머타임 월요일 보정 비교: 같은 규칙 조합에서 '하루' 기준만 off/merge/skip 으로 바꿔 3줄 비교표."""
+    global SUNDAY_FIX
+    rules = frozenset(rules or bot.H1_DEFAULT_RULES)
+    saved = SUNDAY_FIX
+    results, trades = [], {}
+    try:
+        for label, mode in SUNDAY_FIX_ROWS:
+            SUNDAY_FIX = mode
+            work = [dict(b) for b in bars]
+            ctx = prepare(work)
+            i_from = next((i for i, b in enumerate(work) if b["dt"] >= lo), len(work))
+            i_to = next((i for i, b in enumerate(work) if b["dt"] >= hi), len(work))
+            tr = simulate(work, i_from, i_to, rules, lower, ctx)
+            trades[mode] = tr
+            results.append((label, stats(tr)))
+    finally:
+        SUNDAY_FIX = saved
+    base_keys = {(t["dt"], t["side"]) for t in trades["off"]}
+    mid = lo + (hi - lo) / 2
+    halves = ["| 안 | 전반 순손익(원) | 후반 순손익(원) | 기존과 다른 거래 수 | 그중 월요일 밤 |", "| --- | --- | --- | --- | --- |"]
+    for label, mode in SUNDAY_FIX_ROWS:
+        tr = trades[mode]
+        h1 = stats([t for t in tr if t["dt"] < mid])
+        h2 = stats([t for t in tr if t["dt"] >= mid])
+        diff = {(t["dt"], t["side"]) for t in tr} ^ base_keys
+        mon = sum(1 for d, _ in diff if bot.h1_day_key(d, "off").weekday() == 0)
+        halves.append(f"| {label} | {h1.get('net_krw', 0):+,}원 | {h2.get('net_krw', 0):+,}원 | {len(diff)}건 | {mon}건 |")
+    lines = [f"[서머타임 월요일 보정 비교] 규칙: {', '.join(r for r in RULE_ORDER if r in rules)}",
+             f"구간: {lo:%Y-%m-%d} ~ {hi:%Y-%m-%d}"]
+    if lower is None:
+        lines.append("※ 하위 봉(--lower) 없음: 23:30 판정이 필요한 22시봉 판정은 모든 줄에서 제외했습니다.")
+    lines += [table(results), "", "[전반·후반 일관성]", "\n".join(halves),
+              "※ 사전 등록 판정: 순손익(원)이 기존보다 줄면 기각. 차이가 거래 몇 건 수준이면 켜지 않음."]
+    return "\n".join(lines), results
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("csv")
     ap.add_argument("--from", dest="d_from")
     ap.add_argument("--to", dest="d_to")
     ap.add_argument("--lower", help="같은 기간 1분/5분봉 CSV. 있으면 22시봉의 23:30 판정과 00:00·01:00 현재가를 재현")
+    ap.add_argument("--sunday-fix", action="store_true",
+                    help="서머타임 월요일 보정 비교표만 출력: 현재 기본 규칙(H1_DEFAULT_RULES)으로 off(기존)·merge(A)·skip(B) 3줄")
     args = ap.parse_args(argv)
     bars = load_csv(args.csv)
     lower = Lower(load_csv(args.lower)) if args.lower else None
     lo = datetime.strptime(args.d_from, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_from else bars[0]["dt"]
     hi = datetime.strptime(args.d_to, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_to else bars[-1]["dt"] + timedelta(hours=1)
-    text, _, _ = run(bars, lower, lo, hi)
+    if args.sunday_fix:
+        text, _ = run_sunday_fix(bars, lower, lo, hi)
+    else:
+        text, _, _ = run(bars, lower, lo, hi)
     print(text)
     return text
 
