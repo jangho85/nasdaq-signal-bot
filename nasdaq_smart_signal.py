@@ -144,6 +144,30 @@ def _cfg_bool(key: str, default: bool) -> bool:
 # 기본 OFF = 승률 40%대 5분봉 진입/청산 알림을 보내지 않고 1H·1D·1W 정예 신호만 발송.
 # 보유 중인 기존 5분봉 포지션은 청산까지 계속 추적한다. 켜려면 config.json에 "ENABLE_5M_ALERTS": true
 ENABLE_5M_ALERTS = _cfg_bool("ENABLE_5M_ALERTS", False)
+
+# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 4개 모두(기존과 동일)
+H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
+
+
+def _cfg_rules(key: str, default: tuple) -> frozenset:
+    """config.json 리스트 또는 환경변수 콤마 목록 → 규칙 집합. 모르는 이름은 버리고, 비어 있으면 기본값."""
+    v = _CFG.get(key)
+    if v is None or v == "":
+        v = os.getenv(key)
+    if v is None or v == "":
+        return frozenset(default)
+    items = v if isinstance(v, (list, tuple)) else str(v).split(",")
+    names = [str(x).strip().lower() for x in items if str(x).strip()]
+    unknown = [x for x in names if x not in default]
+    if unknown:
+        print(f"⚠️ [{key}] 알 수 없는 규칙 이름 무시: {unknown} (가능: {list(default)})")
+    picked = frozenset(x for x in names if x in default)
+    if not picked:
+        print(f"⚠️ [{key}] 유효한 규칙이 없어 기본값(전체 ON)으로 동작합니다.")
+    return picked or frozenset(default)
+
+
+H1_RULES = _cfg_rules("H1_RULES", H1_RULE_ORDER)
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================
@@ -1389,6 +1413,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 else:
                     l_ep = cur_open_a - 0.5 * prev_rng_a
                     larry_line = f"🔴 숏 이탈 {to_hts(l_ep, view_a)} (손절 {to_hts(l_ep + sl_d, view_a)} / -{sl_d:.0f}pt)"
+                if "larry" not in H1_RULES:
+                    larry_line = "⏸️ 래리 규칙 OFF (H1_RULES) — 오늘 밤 래리 신호 없음"
                 sw_line, lg_line = "없음", "없음"
                 sw_s = lg_s = None
                 try:
@@ -1414,7 +1440,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 _mg_items = []
                 if day_active:
                     _mg_items.append(("낮장(1H EMA60)", sl_d))
-                _mg_items.append(("본장 돌파(래리)", sl_d))
+                if "larry" in H1_RULES:
+                    _mg_items.append(("본장 돌파(래리)", sl_d))
                 if sw_s:
                     _mg_items.append(("일봉 스윙", float(sw_s["sl_dist"])))
                 if lg_s:
@@ -1481,7 +1508,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     prev_hi, prev_lo = day_hl[ds[-2]]
     last, prev = bars[-1], bars[-2]
     # 1H 선행 예고: 1H EMA20 도달 25pt 전 미리 지정가 예약 안내 (하루 1회)
-    if state.get("last_1h_prealert_date") != s_date:
+    if state.get("last_1h_prealert_date") != s_date and "ema20_pullback" in H1_RULES:
         live_1h = fetch_latest_price(prefer_source=feed_src)
         if live_1h is not None:
             e20_1h, e60_1h = float(last["ema20"]), float(last["ema60"])
@@ -1520,11 +1547,13 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig_dir = None
     reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
     rule_1h = "prevday_break"   # 진입 규칙 식별자(매매일지 note) — 규칙별 성적 분리 판정용
-    if pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
+    if "prevday_break" not in H1_RULES:
+        pass
+    elif pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
         sig_dir = "LONG"
     elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
         sig_dir = "SHORT"
-    if sig_dir is None:
+    if sig_dir is None and "ema20_pullback" in H1_RULES:
         if last["ema20"] > last["ema60"] and float(last["low"]) <= last["ema20"] + 15.0 and c > last["ema20"] and c > float(last["open"]):
             sig_dir = "LONG"
             reason_1h = "🧬 EMA20 지지 반등 (EMA20>60 추세 눌림)"
@@ -1533,7 +1562,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             sig_dir = "SHORT"
             reason_1h = "🧬 EMA20 저항 반락 (EMA20<60 추세 반락)"
             rule_1h = "ema20_pullback"
-    if sig_dir is None:
+    if sig_dir is None and "daily_sr" in H1_RULES:
         hh_d, hl_d = get_past_daily_sr_levels(ds[-1])
         _off_sr = float(state.get("basis_offset", 0.0))  # Yahoo(CME) 레벨 -> OANDA 가격 공간
         hh_d = [x - _off_sr for x in hh_d]
@@ -1546,7 +1575,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             sig_dir = "SHORT"
             reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
             rule_1h = "daily_sr"
-    if sig_dir is None:
+    if sig_dir is None and "larry" in H1_RULES:
         compute_indicators(bars)
         st_1h = int(bars[-1].get("supertrend_dir", 1))
         prev_rng_1h = float(prev["high"]) - float(prev["low"])
@@ -2822,6 +2851,8 @@ def build_status_message(state: dict, cached_bias: tuple) -> str:
         f"• 적용 기법 모드: {plan['mode_name']}",
         f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약",
         f"• 5분봉 단타 알림: {'ON (5분봉 포함)' if ENABLE_5M_ALERTS else 'OFF (고승률 1H·스윙·장기 집중)'}",
+        f"• 1H 진입 규칙: {' · '.join(r for r in H1_RULE_ORDER if r in H1_RULES)}"
+        + ("" if len(H1_RULES) == len(H1_RULE_ORDER) else " (일부 OFF)"),
         f"• 1회 손절(-25pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)",
         f"• 선물 가격 보정: {float(state.get('basis_offset', 0.0)):+.2f}pt (HTS 기준)",
         f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}",
