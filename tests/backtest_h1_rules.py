@@ -8,7 +8,7 @@ CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volu
 실전(nasdaq_smart_signal.process_1h_dayswing) 판정 순서: prevday_break -> ema20_pullback -> daily_sr -> larry.
 조합(표의 행): 1) 4개 모두(기준)  2~5) 각 규칙 하나씩 뺀 4개 조합  6) larry 단독.
 
-공통 조건 (COLLABORATION.md 3장): NQ 1계약, 1pt = 26,800원, 왕복 수수료 6,700원, 세션(-8h)당 1회,
+공통 조건 (COLLABORATION.md 3장): NQ 1계약, 1pt = 26,800원, 왕복 수수료 6,700원, 진입 1회 제한 세션 = KST-8h(실전 s_date),
 손절 min(90, max(45, round(ATR14x1.1))) · +35pt 본절(entry±5) · +80pt 부터 peak∓35 추적 · 목표가 청산 없음,
 같은 1H 봉 안에서는 손절 먼저(보수적).
 
@@ -16,7 +16,7 @@ CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volu
 --lower 가 없으면 22시봉 판정은 뺀다(낙관 편향 방지).
 
 [근사 주의] daily_sr 는 실전(Yahoo 일봉 - basis_offset)과 달리, 같은 CSV(CFD 가격 공간)의 1H 봉을
-세션(dt-8h) 일봉으로 묶어 계산한 근사다. 규칙은 get_past_daily_sr_levels 와 동일(현재 세션 이전 일봉 중
+CME 거래일(미 동부 18시 시작, 서머타임 반영) 일봉으로 묶어 계산한 근사다. 전일 고저도 같은 CME 거래일 기준. 규칙은 get_past_daily_sr_levels 와 동일(현재 세션 이전 일봉 중
 최근 5일 최고/최저 + 최근 60일 2-2 스윙 고/저). 실전과 레벨이 수 pt 다를 수 있다.
 """
 import argparse
