@@ -1,0 +1,74 @@
+{
+  "updated_at": "2026-12-03T11:55:00+09:00",
+  "total_trades": 27,
+  "wins": 17,
+  "losses": 10,
+  "total_pt": 327.65,
+  "total_krw": 8781020,
+  "pos_5m": {
+    "dir": "LONG",
+    "style": "FVG갭",
+    "ep": 27458.5,
+    "sl": 27433.5,
+    "pk": 27464.8,
+    "be": false
+  },
+  "pos_1h": null,
+  "recent": [
+    {
+      "closed_at": "2026-12-03 12:04:14",
+      "horizon": "1H",
+      "style": "1H추세눌림",
+      "dir": "LONG",
+      "entry": "27475.5",
+      "exit": "27480.5",
+      "pnl_pt": "4.5",
+      "pnl_krw": "120600",
+      "reason": "1H본절/추적"
+    },
+    {
+      "closed_at": "2026-12-03 11:34:42",
+      "horizon": "5m",
+      "style": "코너스RSI2",
+      "dir": "LONG",
+      "entry": "27444.75",
+      "exit": "27497.75",
+      "pnl_pt": "52.75",
+      "pnl_krw": "1413700",
+      "reason": "본절/추적청산"
+    },
+    {
+      "closed_at": "2026-12-03 11:23:32",
+      "horizon": "5m",
+      "style": "공격장악",
+      "dir": "LONG",
+      "entry": "27500.55",
+      "exit": "27502.55",
+      "pnl_pt": "1.75",
+      "pnl_krw": "46900",
+      "reason": "손절/추적청산"
+    },
+    {
+      "closed_at": "2026-12-03 11:06:01",
+      "horizon": "1H",
+      "style": "1H래리돌파",
+      "dir": "LONG",
+      "entry": "27302.25",
+      "exit": "27461.55",
+      "pnl_pt": "158.8",
+      "pnl_krw": "4255840",
+      "reason": "1H본절/추적"
+    },
+    {
+      "closed_at": "2026-12-03 11:06:01",
+      "horizon": "5m",
+      "style": "공격장악",
+      "dir": "LONG",
+      "entry": "27475.05",
+      "exit": "27509.95",
+      "pnl_pt": "34.65",
+      "pnl_krw": "928620",
+      "reason": "본절/추적청산"
+    }
+  ]
+}
