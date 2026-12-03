@@ -1252,6 +1252,16 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
     )
 
 
+H1_ENTRY_WINDOW = (2330, 100)   # 1H 신규 진입 허용 창구 (KST HHMM, 자정 넘김) — 실전 매매 창구 23:30~01:00
+
+
+def in_1h_entry_window(now_kst: datetime) -> bool:
+    """1H 신규 진입 창구 여부. 01:00 정각 봉 마감(00시봉) 판정은 01:00대 1분 안에서만 허용."""
+    hhmm = now_kst.hour * 100 + now_kst.minute
+    start, end = H1_ENTRY_WINDOW
+    return hhmm >= start or hhmm <= end
+
+
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
@@ -1319,7 +1329,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         save_bot_state(state)
         return
 
-    # 재호님 실전 원칙(2026-12-02): 낮장 신규 진입 완전 차단, 밤 본장 23:30 ~ 01:30 KST 전용 (5분봉과 독립 수신)
+    # 재호님 실전 원칙: 낮장 신규 진입 완전 차단, 실전 매매 창구 23:30 ~ 01:00 KST 전용 (COLLABORATION.md 4-2)
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
     s_date = (now_kst - timedelta(hours=8)).date().isoformat()
     _brief_due = (
@@ -1429,7 +1439,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         except Exception:
             pass
 
-    if not (kst_hhmm >= 2330 or kst_hhmm <= 130):
+    if not in_1h_entry_window(now_kst):
         return
     if _risk_locked(state, now_kst):
         return  # 일일·주간 손실한도 잠금 중: 신규 진입 보류(보유 포지션 추적은 위에서 이미 처리)
