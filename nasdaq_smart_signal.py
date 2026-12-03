@@ -111,7 +111,9 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", _CFG.get("TELEGRAM_BOT_TOKE
 TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", _CFG.get("TELEGRAM_CHAT_ID") or "")).strip()
 DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW") or _CFG.get("DEFAULT_MARGIN_KRW") or 400000)
 # 실차트 5,000봉 검증으로 이긴 momentum_short_limit(-3pt)만 기본 ON, 나머지는 OFF
-UPG = {"chase_filter": False, "macro_day_skip": False, "momentum_short_limit": True, "time_stop_alert": False, "atr_risk": False}
+# larry_intrabar: 1H 래리를 '봉 마감 후 종가 진입' 대신 '봉 시작 시 스톱 예약'으로 (가설 H1 · Holdout 전 기본 OFF)
+UPG = {"chase_filter": False, "macro_day_skip": False, "momentum_short_limit": True, "time_stop_alert": False, "atr_risk": False,
+       "larry_intrabar": False}
 UPG.update({k: bool(v) for k, v in (_CFG.get("UPGRADES") or {}).items() if k in UPG})
 
 
@@ -1262,8 +1264,131 @@ def in_1h_entry_window(now_kst: datetime) -> bool:
     return hhmm >= start or hhmm <= end
 
 
+LARRY_K = 0.5                    # 래리 변동성 돌파 계수 (당봉 시가 ± K × 직전봉 레인지)
+LARRY_ARM_HOURS = (23, 0)        # 스톱 예약을 거는 1H 봉(KST 시작 시각): 23시봉은 23:30, 00시봉은 00:00에 예약
+
+
+def h1_sl_pts(atr: float) -> float:
+    """1H 손절폭: ATR(14)×1.1, 45~90pt (기존 1H 진입과 동일 규칙)."""
+    return min(90.0, max(45.0, float(round(float(atr) * 1.1))))
+
+
+def larry_stop_levels(bar_open: float, prev_high: float, prev_low: float, st_dir: int, atr: float, k: float = LARRY_K) -> dict | None:
+    """당봉 시가 기준 래리 스톱 진입가·손절가 (순수 함수 · 미래 봉 참조 없음).
+
+    방향은 '직전 마감봉' 슈퍼트렌드로 정한다(기존 래리 규칙과 같은 필터).
+    """
+    rng = float(prev_high) - float(prev_low)
+    if rng <= 0 or st_dir not in (1, -1):
+        return None
+    sl_pts = h1_sl_pts(atr)
+    if st_dir == 1:
+        stop = round_tick(float(bar_open) + k * rng)
+        return {"dir": "LONG", "stop": stop, "sl": round_tick(stop - sl_pts), "sl_pts": sl_pts, "rng": rng}
+    stop = round_tick(float(bar_open) - k * rng)
+    return {"dir": "SHORT", "stop": stop, "sl": round_tick(stop + sl_pts), "sl_pts": sl_pts, "rng": rng}
+
+
+def build_larry_stop_message(lv: dict, bar_open: float, expire_kst: datetime, state: dict) -> str:
+    side = "🟢 롱 · 역지정가 매수" if lv["dir"] == "LONG" else "🔴 숏 · 역지정가 매도"
+    sign = "+" if lv["dir"] == "LONG" else "-"
+    return (
+        f"⏱️ [1시간봉 래리 스톱 예약] {side}\n"
+        f"👉 스톱 진입: {to_hts(lv['stop'], state)} (당봉 시가 {to_hts(bar_open, state)} {sign} {LARRY_K}×직전봉 {lv['rng']:.0f}pt)\n\n"
+        f"🛡️ 손절: {to_hts(lv['sl'], state)} (-{lv['sl_pts']:.0f}pt)\n"
+        f"🎯 목표: +50pt (짧게) · +150pt (길게)\n"
+        f"🔒 보호: +35pt 본절 · +80pt부터 -35pt 추적\n"
+        f"⏰ 유효: {expire_kst.strftime('%H:%M')}까지 (미체결 시 취소) · 진입 시 손절·목표 동시 예약\n"
+        f"{need_margin_line(lv['sl_pts'])}\n\n"
+        f"❓ 예약하셨나요?"
+    )
+
+
+def _arm_larry_stop(now_kst: datetime, state: dict) -> bool:
+    """[가설 H1] 23시봉·00시봉 시작 시 래리 스톱 주문을 예약 안내하고 PENDING 으로 추적. 예약했으면 True."""
+    bar_open_dt = now_kst.replace(minute=0, second=0, microsecond=0)
+    if bar_open_dt.hour not in LARRY_ARM_HOURS:
+        return False
+    key = bar_open_dt.isoformat()
+    if state.get("last_larry_arm_bar") == key:
+        return False
+    raw, feed_src = fetch_1h_bars()
+    done = [b for b in raw if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
+    forming = [b for b in raw if b["dt"] == bar_open_dt]
+    if len(done) < 70 or not forming or done[-1]["dt"] != bar_open_dt - timedelta(hours=1):
+        return False  # 시세 미수신·봉 누락: 다음 주기 재시도 (키 미기록)
+    state["last_larry_arm_bar"] = key
+    compute_indicators(done)
+    trs = [
+        max(float(b["high"]) - float(b["low"]), abs(float(b["high"]) - float(done[i - 1]["close"])), abs(float(b["low"]) - float(done[i - 1]["close"])))
+        for i, b in enumerate(done) if i > 0
+    ]
+    atr = sum(trs[-14:]) / min(len(trs), 14)
+    prev = done[-1]
+    bar_open = float(forming[0]["open"])
+    lv = larry_stop_levels(bar_open, float(prev["high"]), float(prev["low"]), int(prev.get("supertrend_dir", 0)), atr)
+    if not lv:
+        save_bot_state(state)
+        return False
+    live = fetch_latest_price(prefer_source=feed_src)
+    if live is None or (lv["dir"] == "LONG" and live >= lv["stop"]) or (lv["dir"] == "SHORT" and live <= lv["stop"]):
+        save_bot_state(state)
+        print(f"[래리 스톱 스킵] 현재가 {live} 가 이미 스톱 {lv['stop']} 을 지나 있음(추격 금지)")
+        return False
+    src_tag = classify_feed_source(feed_src)
+    if not state.get("manual_offset", False):
+        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+    expire_dt = bar_open_dt + timedelta(hours=1)
+    sid = str(int(time.time()))
+    ok = send_reliable(build_larry_stop_message(lv, bar_open, expire_dt, state), state, reply_markup=entry_confirm_markup("1h", sid))
+    log_trade_event("1H_STOP_ORDER", lv["dir"], lv["stop"], state, sl_oanda=lv["sl"], telegram_ok=ok,
+                    note=f"rule=larry_stop | open={bar_open:.2f} rng={lv['rng']:.1f}")
+    now_ts = time.time()
+    state["active_1h_signal"] = {
+        "signal_id": sid, "status": "PENDING", "rule": "larry_stop",
+        "dir": lv["dir"], "entry": lv["stop"], "sl": lv["sl"], "last_notified_sl": lv["sl"], "peak": lv["stop"],
+        "be_notified": False, "source": src_tag, "is_switch": False,
+        "created_at": now_ts, "expires_at": expire_dt.timestamp(), "last_chk": now_ts,
+    }
+    save_bot_state(state)
+    return True
+
+
+def _track_pending_1h_stop(now_kst: datetime, state: dict, sig1h: dict) -> None:
+    """PENDING 래리 스톱: 체결(1틱 터치) 시 OPEN 전환, 봉 마감까지 미체결이면 취소."""
+    created = float(sig1h.get("created_at", time.time()))
+    since = created - (created % 60) + 60.0   # 예약 전 가격이 섞인 분봉 제외
+    cur_p, hi, lo = _live_price_and_range(since)
+    if cur_p is None:
+        return
+    stop = float(sig1h["entry"])
+    if sig1h["dir"] == "LONG":
+        filled = max(cur_p, hi if hi is not None else cur_p) >= stop
+    else:
+        filled = min(cur_p, lo if lo is not None else cur_p) <= stop
+    if filled:
+        t_fill = time.time()
+        sig1h["status"] = "OPEN"
+        sig1h["filled_at"] = t_fill
+        sig1h["last_chk"] = t_fill - (t_fill % 60) + 60.0  # 체결 분봉의 체결 전 고저 제외
+        sig1h["peak"] = stop
+        state["active_1h_signal"] = sig1h
+        state["last_1h_trade_date"] = (now_kst - timedelta(hours=8)).date().isoformat()
+        ok = send_reliable(f"✅ [1시간봉 래리 스톱 체결] HTS {to_hts(stop, state)} 도달! 지금부터 본절·추적 손절 추적", state)
+        log_trade_event("1H_FILLED", sig1h["dir"], stop, state, sl_oanda=float(sig1h["sl"]), telegram_ok=ok, note="rule=larry_stop")
+        save_bot_state(state)
+    elif time.time() >= float(sig1h.get("expires_at", created + 3600.0)):
+        log_trade_event("1H_EXPIRED", sig1h["dir"], cur_p, state, sl_oanda=float(sig1h["sl"]), telegram_ok=True, note="rule=larry_stop")
+        send_reliable(f"⌛ [래리 스톱 미체결 취소] {to_hts(stop, state)} 봉 마감까지 미도달 → 예약 주문 취소하세요", state)
+        state["active_1h_signal"] = None
+        save_bot_state(state)
+
+
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig1h = state.get("active_1h_signal")
+    if sig1h is not None and sig1h.get("status") == "PENDING":
+        _track_pending_1h_stop(now_kst, state, sig1h)
+        return
     if sig1h is not None:
         # 현재가·직전 확인 이후 1분봉 고저를 1회 수집으로 함께 구한다(기존 2회 순차 호출 병합)
         cur_p, ext_hi, ext_lo = _live_price_and_range(float(sig1h.get("last_chk", time.time() - 60.0)))
@@ -1448,6 +1573,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     if state.get("active_signal") is not None or _cl_active():
         return  # 1계약 고정: 5분봉 포지션(또는 오일 포지션)이 있으면 1H 신규 진입 보류
+    if UPG.get("larry_intrabar") and _arm_larry_stop(now_kst, state):
+        return
     bars, feed_src = fetch_1h_bars()
     bars = [b for b in bars if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
     if len(bars) < 70 or (now_kst - bars[-1]["dt"]).total_seconds() > 7800:
@@ -1546,7 +1673,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             sig_dir = "SHORT"
             reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
             rule_1h = "daily_sr"
-    if sig_dir is None:
+    if sig_dir is None and not UPG.get("larry_intrabar"):  # 스톱 예약 모드에선 종가 래리 진입 중복 방지
         compute_indicators(bars)
         st_1h = int(bars[-1].get("supertrend_dir", 1))
         prev_rng_1h = float(prev["high"]) - float(prev["low"])
