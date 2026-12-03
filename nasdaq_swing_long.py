@@ -39,17 +39,26 @@ def load_tg_config() -> tuple[str, str]:
     return token, chat_id
 
 
+_SEND_FAIL = [0]
+COST_PT = 2.0  # 백테스트 왕복 슬리피지·수수료 가정 (NQ pt)
+
+
 def send_telegram(msg: str) -> bool:
     token, chat_id = load_tg_config()
     if not token or not chat_id:
+        _SEND_FAIL[0] += 1
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode("utf-8")
     try:
         req = urllib.request.Request(url, data=data, method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8")).get("ok", False)
+            ok = bool(json.loads(resp.read().decode("utf-8")).get("ok", False))
+        if not ok:
+            _SEND_FAIL[0] += 1
+        return ok
     except Exception:
+        _SEND_FAIL[0] += 1
         return False
 
 
@@ -242,7 +251,9 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
     return None
 
 
-def check_and_notify() -> None:
+def check_and_notify() -> bool:
+    """알림 점검. 전송 실패가 있었으면 False (호출자가 같은 창 안에서 재시도할 수 있음)."""
+    _SEND_FAIL[0] = 0
     dbars = fetch_yahoo_bars("1d", "2y")
     wbars = fetch_yahoo_bars("1wk", "5y")
     state = {}
@@ -281,7 +292,8 @@ def check_and_notify() -> None:
             f"👉 지정가: {sw['limit_entry']:,.2f} (NQ 1계약)\n\n"
             f"🛡️ 손절: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
             f"🎯 본절 이동: {sw['be_trigger']:,.2f} (+2×ATR)\n"
-            f"🚀 추적 시작: {sw['trail_trigger']:,.2f} (+3×ATR)\n\n"
+            f"🚀 추적 시작: {sw['trail_trigger']:,.2f} (+3×ATR)\n"
+            f"🚪 청산: 일봉 종가가 60EMA 반대편으로 마감 시(백테스트 규칙)\n\n"
             f"⚠️ FOMC·CPI 전날 보류"
         )
         if send_telegram(msg):
@@ -301,10 +313,13 @@ def check_and_notify() -> None:
             state["last_long"] = f"{lg['time']}_{lg['side']}"
         print("LONG_SIGNAL:", lg)
 
+    # 신호가 있는데 상태에 기록되지 않았다면 전송 실패 → False (같은 창에서 재시도)
+    _unsent = bool(sw and state.get("last_swing") != f"{sw['time']}_{sw['side']}") or bool(lg and state.get("last_long") != f"{lg['time']}_{lg['side']}")
     tmp = SWING_STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
     os.replace(tmp, SWING_STATE_FILE)
+    return _SEND_FAIL[0] == 0 and not _unsent
 
 
 def backtest_5y() -> None:
@@ -332,6 +347,7 @@ def backtest_5y() -> None:
                     "trough": pending_order["limit"],
                     "a": pending_order["a"],
                     "idx": i,
+                    "fresh": True,
                 }
                 pending_order = None
             elif i - pending_order["created"] > 2:
@@ -339,8 +355,10 @@ def backtest_5y() -> None:
 
         if pos:
             pa = pos["a"]
+            fresh = pos.pop("fresh", False)  # 체결 봉: 체결 전 고저가 섞여 있어 피크/트로프 갱신 제외(손절만 점검)
             if pos["dir"] == 1:
-                pos["peak"] = max(pos["peak"], b["h"])
+                if not fresh:
+                    pos["peak"] = max(pos["peak"], b["h"])
                 if pos["peak"] - pos["entry"] >= 2.0 * pa:
                     pos["sl"] = max(pos["sl"], pos["entry"] + 0.1 * pa)
                 if pos["peak"] - pos["entry"] >= 3.0 * pa:
@@ -352,7 +370,8 @@ def backtest_5y() -> None:
                     swing_trades.append({"dir": "LONG", "pnl": b["c"] - pos["entry"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
                     pos = None
             else:
-                pos["trough"] = min(pos["trough"], b["l"])
+                if not fresh:
+                    pos["trough"] = min(pos["trough"], b["l"])
                 if pos["entry"] - pos["trough"] >= 2.0 * pa:
                     pos["sl"] = min(pos["sl"], pos["entry"] - 0.1 * pa)
                 if pos["entry"] - pos["trough"] >= 3.0 * pa:
@@ -387,11 +406,15 @@ def backtest_5y() -> None:
                 long_trades.append({"dir": "SHORT", "pnl": lpos["entry"] - b["c"], "days": (i - lpos["idx"]) * 7, "exit": b["time"].strftime("%Y-%m-%d")})
                 lpos = None
         if not lpos and (abs(w_ema10[i] - w_ema30[i]) / w_ema30[i] * 100.0 if w_ema30[i] else 0.0) <= 5.0:
-            if b["c"] > w_ema10[i] and w_ema10[i] > w_ema30[i]:
+            _prev_up = wbars[i - 1]["c"] > w_ema10[i - 1] and w_ema10[i - 1] > w_ema30[i - 1]
+            _prev_dn = wbars[i - 1]["c"] < w_ema10[i - 1] and w_ema10[i - 1] < w_ema30[i - 1]
+            if b["c"] > w_ema10[i] and w_ema10[i] > w_ema30[i] and not _prev_up:
                 lpos = {"dir": 1, "entry": b["c"], "idx": i}
-            elif b["c"] < w_ema10[i] and w_ema10[i] < w_ema30[i]:
+            elif b["c"] < w_ema10[i] and w_ema10[i] < w_ema30[i] and not _prev_dn:
                 lpos = {"dir": -1, "entry": b["c"], "idx": i}
 
+    for _t in swing_trades + long_trades:
+        _t["pnl"] -= COST_PT  # 왕복 비용 반영
     for name, trs in [("스윙 D번 (ADX>=20 + 지정가 + 트레일링)", swing_trades), ("장기 (주봉 EMA10/30 추세)", long_trades)]:
         wins = [t["pnl"] for t in trs if t["pnl"] > 0]
         losses = [t["pnl"] for t in trs if t["pnl"] <= 0]
@@ -403,14 +426,29 @@ def backtest_5y() -> None:
         avg_d = sum(t["days"] for t in trs) / len(trs) if trs else 0
         longs = [t for t in trs if t["dir"] == "LONG"]
         shorts = [t for t in trs if t["dir"] == "SHORT"]
+        if not trs:
+            print(f"[{name}] 거래 없음")
+            continue
         print(f"[{name}] N={len(trs)} (L:{len(longs)} / S:{len(shorts)}), WR={len(wins)/len(trs)*100:.1f}%, Net={net:+.1f}pt, PF={pf:.2f}, MDD={mdd:.1f}pt, Avg={avg_d:.1f}d")
         print("  최근 5건:", [(t["exit"], t["dir"], round(t["pnl"], 1)) for t in trs[-5:]])
     print("오늘 스윙 지정가 신호:", evaluate_swing_signal(dbars))
     print("이번주 장기 지정가 신호:", evaluate_long_signal(wbars))
 
 
+def check_yahoo() -> None:
+    """Yahoo NQ=F 일봉의 타임스탬프 규칙/마지막 봉 완성 여부를 육안 확인 (최초 1회 실행 권장)."""
+    for itv, rng in (("1d", "10d"), ("1wk", "2mo")):
+        bs = fetch_yahoo_bars(itv, rng)
+        print(f"--- {itv} 마지막 4봉 (KST / ET)")
+        for b in bs[-4:]:
+            print(b["time"].strftime("%Y-%m-%d %H:%M KST"), "|", b["time"].astimezone(ET).strftime("%Y-%m-%d %H:%M ET"), "| O/H/L/C", b["o"], b["h"], b["l"], b["c"])
+    print("now:", datetime.now(KST).strftime("%Y-%m-%d %H:%M KST"), "|", datetime.now(ET).strftime("%Y-%m-%d %H:%M ET"))
+
+
 if __name__ == "__main__":
-    if "--notify" in sys.argv:
+    if "--check-yahoo" in sys.argv:
+        check_yahoo()
+    elif "--notify" in sys.argv:
         check_and_notify()
     else:
         backtest_5y()

@@ -128,8 +128,9 @@ def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | N
         if "ema20" in b: vals.append(float(b["ema20"]) + offset)
         if "vwap" in b: vals.append(float(b["vwap"]) + offset)
     if active_signal:
-        for k in ("entry_price", "sl"):
-            if active_signal.get(k): vals.append(float(active_signal[k]) + offset)
+        _ep0 = active_signal.get("entry_price") or active_signal.get("entry")  # 봇 상태는 "entry" 키 사용
+        if _ep0: vals.append(float(_ep0) + offset)
+        if active_signal.get("sl"): vals.append(float(active_signal["sl"]) + offset)
     lo_p = min(vals) - 12.0
     hi_p = max(vals) + 12.0
     if hi_p <= lo_p:
@@ -177,7 +178,7 @@ def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | N
 
     # Active position lines
     if active_signal:
-        ep = float(active_signal.get("entry_price", 0)) + offset
+        ep = float(active_signal.get("entry_price") or active_signal.get("entry") or 0) + offset
         sl = float(active_signal.get("sl", 0)) + offset
         if ep > 0:
             line(PAD_L, py(ep), PAD_L + cw, py(ep), (245, 245, 245), thick=1)
@@ -219,7 +220,7 @@ def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | N
     text(PAD_L, H - 20, "EMA20", (255, 196, 61))
     text(PAD_L + 45, H - 20, "EMA60", (72, 138, 255))
     text(PAD_L + 90, H - 20, "VWAP", (196, 113, 255))
-    text(PAD_L + 135, H - 20, "LONG/SHORT ENTRY", (210, 220, 235))
+    text(PAD_L + 135, H - 20, "ARROWS = REFERENCE ONLY / NOT BOT SIGNAL", (210, 220, 235))
 
     # Encode RGB buffer to PNG
     raw = bytearray()
