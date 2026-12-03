@@ -142,19 +142,39 @@ def test_arm_and_track():
     if msg:
         print("    ---- 예약 알림 ----\n    " + msg.replace("\n", "\n    "))
 
-    # 체결
-    p, sent2, logs2 = Patch(), [], []
-    st_fill = {**st, "active_1h_signal": dict(pos)}
-    try:
-        common_patches(p, bars, forming["close"], sent2, logs2)
-        p("_live_price_and_range", lambda since: (want_stop + 1.0, want_stop + 2.0, want_stop - 3.0))
-        bot.process_1h_dayswing(now + timedelta(minutes=10), st_fill)
-    finally:
-        p.restore()
+    # ---- 이하 PENDING 추적: 1분봉(_tv_fetch_timed)을 합성해 넣는다
+    def m1(t0, n, fn):
+        base = t0 - (t0 % 60)
+        return [{"dt": datetime.fromtimestamp(base + 60 * k, KST), "open": fn(k), "high": fn(k) + 1, "low": fn(k) - 1, "close": fn(k), "volume": 1}
+                for k in range(n)]
+
+    def track(pend, bars_1m, live_rng=None):
+        p, sent_t, logs_t = Patch(), [], []
+        st_t = {**st, "active_1h_signal": dict(pend), "last_1h_trade_date": ""}
+        try:
+            common_patches(p, bars, forming["close"], sent_t, logs_t)
+            p("_tv_fetch_timed", lambda tf, cnt, sym=None: (bars_1m, "OANDA:NAS100USD"))
+            if live_rng:
+                p("_live_price_and_range", live_rng)
+            bot.process_1h_dayswing(now + timedelta(minutes=10), st_t)
+        finally:
+            p.restore()
+        return st_t, sent_t, logs_t
+
+    t_now = time.time()
+    live_pend = dict(pos, created_at=t_now - 600, expires_at=t_now + 1800)
+    # 예약 5분 뒤 스톱 터치 → 체결
+    st_fill, sent2, logs2 = track(live_pend, m1(t_now - 600, 11, lambda k: want_stop - 20 + (25 if k == 5 else 0)))
     pf = st_fill.get("active_1h_signal") or {}
     check("스톱 터치 → OPEN 전환", pf.get("status") == "OPEN" and pf.get("peak") == want_stop, str(pf))
     check("체결 시 오늘 1H 1회 소진 기록", st_fill.get("last_1h_trade_date") == "2026-12-02", st_fill.get("last_1h_trade_date"))
-    check("1H_FILLED 기록", any(l[0] == "1H_FILLED" for l in logs2), str(logs2))
+    check("1H_FILLED 기록 (확인 요청 없음)", any(l[0] == "1H_FILLED" and "arm_minute" not in l[3] for l in logs2), str(logs2))
+    check("체결 분봉부터 손절 판정(last_chk = 체결 분)", pf.get("last_chk") == pf.get("filled_at"), str(pf))
+
+    # 예약 분봉에서만 닿음 → 체결로 보되 HTS 확인 요청 + 버튼
+    st_arm, sent_arm, logs_arm = track(live_pend, m1(t_now - 600, 11, lambda k: want_stop - 20 + (25 if k == 0 else 0)))
+    check("예약 직후 같은 분 터치 → OPEN + HTS 확인 요청",
+          (st_arm.get("active_1h_signal") or {}).get("status") == "OPEN" and any("HTS 체결 여부를 확인" in m for m in sent_arm), str(sent_arm))
 
     # 체결 후엔 기존 1H 추적 로직(손절)으로 넘어간다
     p, sent3, logs3 = Patch(), [], []
@@ -166,18 +186,21 @@ def test_arm_and_track():
         p.restore()
     check("OPEN 이후 손절 → 1H_EXIT rule=larry_stop", any(l[0] == "1H_EXIT" and l[3] == "rule=larry_stop" for l in logs3), str(logs3))
 
-    # 미체결 취소
-    p, sent4, logs4 = Patch(), [], []
-    pend = dict(pos, expires_at=time.time() - 1)
-    st_exp = {**st, "active_1h_signal": pend}
-    try:
-        common_patches(p, bars, forming["close"], sent4, logs4)
-        p("_live_price_and_range", lambda since: (want_stop - 10.0, want_stop - 5.0, want_stop - 15.0))
-        bot.process_1h_dayswing(now + timedelta(minutes=30), st_exp)
-    finally:
-        p.restore()
-    check("봉 마감까지 미체결 → 취소", st_exp.get("active_1h_signal") is None and any(l[0] == "1H_EXPIRED" for l in logs4), str(logs4))
+    # 미체결 취소 (유효시각 경과 · 1분봉으로 미도달 확인됨)
+    exp_pend = dict(pos, created_at=t_now - 4000, expires_at=t_now - 2200)
+    st_exp, sent4, logs4 = track(exp_pend, m1(t_now - 4000, 66, lambda k: want_stop - 20))
+    check("봉 마감까지 미체결 → 취소", st_exp.get("active_1h_signal") is None and any(l[0] == "1H_EXPIRED" and "unverified" not in l[3] for l in logs4), str(logs4))
     check("미체결이면 오늘 1H 기회 유지(다음 봉 재예약 가능)", st_exp.get("last_1h_trade_date") in (None, ""), str(st_exp.get("last_1h_trade_date")))
+
+    # 유효시각 '이후'의 터치는 체결이 아니다
+    st_late, _, logs_late = track(exp_pend, m1(t_now - 4000, 66, lambda k: want_stop - 20 + (25 if k >= 35 else 0)))
+    check("봉 마감 후 터치는 체결 아님 → 취소", st_late.get("active_1h_signal") is None and not any(l[0] == "1H_FILLED" for l in logs_late), str(logs_late))
+
+    # 시세 끊김으로 확인 불가 → 만료하되 오늘 1H 잠금 + 확인 요청
+    st_unk, sent_unk, logs_unk = track(exp_pend, [])
+    check("시세 없이 만료 → 확인 요청 + 오늘 1H 잠금(2계약 방지)",
+          st_unk.get("active_1h_signal") is None and st_unk.get("last_1h_trade_date") == "2026-12-02"
+          and any("확인 필요" in m for m in sent_unk), str(sent_unk))
 
 
 def test_guards():
@@ -189,41 +212,78 @@ def test_guards():
     now0 = datetime(2026, 12, 3, 0, 0, 20, tzinfo=KST)
     st0, _, logs0, _ = arm(now0, None or uptrend_bars(now0.replace(minute=0, second=0))[-1]["close"])
     check("00시봉 00:00 예약", (st0.get("active_1h_signal") or {}).get("status") == "PENDING", str(logs0))
+    st_none, _, logs_none, _ = arm(now, None, bars)
+    check("시세 일시 실패 → 키 미기록(다음 주기 재시도)", st_none.get("last_larry_arm_bar") in (None, "") and st_none.get("active_1h_signal") is None, str(st_none))
+    # 종가 규칙(전일 고점 돌파)이 같은 주기에 먼저 판정되고, 진입했으면 래리 예약은 하지 않는다
+    import test_runtime_fixes as rf
+    now_pb = datetime(2026, 12, 3, 0, 0, 30, tzinfo=KST)
+    pb_done = rf._bars_prevday_breakout(now_pb)
+    pb_forming = dict(pb_done[-1], dt=now_pb.replace(minute=0, second=0), open=pb_done[-1]["close"])
+    st_pb, _, logs_pb, _ = arm(now_pb, pb_done[-1]["close"], pb_done + [pb_forming])
+    check("ON 에서도 종가 규칙(전일 고저) 먼저 판정 · 래리 예약 생략",
+          (st_pb.get("active_1h_signal") or {}).get("rule") == "prevday_break" and not any(l[0] == "1H_STOP_ORDER" for l in logs_pb), str(logs_pb))
     now1 = datetime(2026, 12, 3, 1, 0, 20, tzinfo=KST)
     st1, _, logs1, _ = arm(now1, uptrend_bars(now1.replace(minute=0, second=0))[-1]["close"])
     check("01시봉은 예약 안 함(창구 01:00 마감)", not any(l[0] == "1H_STOP_ORDER" for l in logs1), str(logs1))
 
 
-def test_backtest_tool():
-    print("\n[⑥] 비교표 생성기")
-    start = datetime(2026, 9, 1, 0, 0, tzinfo=KST)
-    rows, price = [], 20_000.0
+def _synth_csvs(days=60):
+    """1분봉을 먼저 만들고 1시간봉으로 묶는다(두 CSV가 서로 일치)."""
     import math
-    for i in range(24 * 60):
-        dt = start + timedelta(hours=i)
-        drift = 4.0 * math.sin(i / 37.0) + 1.5
+    start = datetime(2026, 9, 1, 0, 0, tzinfo=KST)
+    m_rows, h_rows, price = [], [], 20_000.0
+    for hi in range(24 * days):
+        h0 = start + timedelta(hours=hi)
+        drift = 4.0 * math.sin(hi / 37.0) + 1.5 + (30.0 if h0.hour in (23, 0) else 0.0)
         o = price
-        c = price + drift + (30.0 if dt.hour == 23 else 0.0)
-        h, l = max(o, c) + 18.0, min(o, c) - 14.0
-        rows.append([dt.strftime("%Y-%m-%d %H:%M:%S"), o, h, l, c, 100])
+        hh, ll = -1e9, 1e9
+        for k in range(60):
+            a = o + drift * k / 60.0
+            b = o + drift * (k + 1) / 60.0
+            wig = 9.0 * math.sin((hi * 60 + k) / 3.0)
+            mh, ml = max(a, b) + abs(wig), min(a, b) - abs(wig) * 0.8
+            hh, ll = max(hh, mh), min(ll, ml)
+            m_rows.append([(h0 + timedelta(minutes=k)).strftime("%Y-%m-%d %H:%M:%S"), a, mh, ml, b, 1])
+        c = o + drift
+        h_rows.append([h0.strftime("%Y-%m-%d %H:%M:%S"), o, hh, ll, c, 60])
         price = c
-    fd, path = tempfile.mkstemp(suffix=".csv")
-    os.close(fd)
-    try:
+    paths = []
+    for rows in (h_rows, m_rows):
+        fd, path = tempfile.mkstemp(suffix=".csv")
+        os.close(fd)
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["time", "open", "high", "low", "close", "volume"])
             w.writerows(rows)
+        paths.append(path)
+    return paths
+
+
+def test_backtest_tool():
+    print("\n[⑥] 비교표 생성기")
+    h_path, m_path = _synth_csvs()
+    try:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            a, b = bt.main([path, "--from", "2026-10-01"])
-        out = buf.getvalue()
+            a0, b0 = bt.main([h_path, "--from", "2026-10-01"])
+        out0 = buf.getvalue()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            a1, b1 = bt.main([h_path, "--from", "2026-10-01", "--lower", m_path])
+        out1 = buf.getvalue()
+        bars = bt.load_csv(h_path)
+        bt.prepare(bars)
+        b_no_lower = bt.strat_b(bars, 0, len(bars), None)
     finally:
-        os.remove(path)
-    check("기존·신규 모두 거래 발생", a.get("n", 0) > 0 and b.get("n", 0) > 0, f"A={a.get('n')} B={b.get('n')}")
-    check("표에 원화 순손익(수수료 차감)", "원 |" in out and "순손익" in out, out)
-    check("세션당 1회 원칙", all(v <= 1 for v in _per_session(bt.strat_b, path=None)), "")
-    print("    " + out.replace("\n", "\n    "))
+        os.remove(h_path)
+        os.remove(m_path)
+    check("하위 봉 없이도 기존·신규 모두 거래 발생", a0.get("n", 0) > 0 and b0.get("n", 0) > 0, f"A={a0.get('n')} B={b0.get('n')}")
+    check("하위 봉 없으면 23:30 판정 봉 제외 안내", "판정에서 뺐습니다" in out0, out0)
+    check("하위 봉 없으면 B 에 23시봉 거래 없음", all(t["dt"].hour != 23 for t in b_no_lower), str([t["dt"] for t in b_no_lower][:5]))
+    check("하위 봉(--lower) 사용 시 표 생성", a1.get("n", 0) > 0 and b1.get("n", 0) > 0 and "판정에서 뺐습니다" not in out1, out1)
+    check("표에 원화 순손익(수수료 차감)", "원 |" in out1 and "순손익" in out1, out1)
+    check("세션당 1회 원칙", all(v <= 1 for v in _per_session(bt.strat_b)), "")
+    print("    " + out1.replace("\n", "\n    "))
 
 
 def _per_session(fn, path=None):
