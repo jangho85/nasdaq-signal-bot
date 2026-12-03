@@ -227,7 +227,8 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
     if gap > 5.0:
         return None
 
-    if b["c"] > w_ema12[i] and w_ema12[i] > w_ema26[i] and not (prev["c"] > w_ema12[i - 1] and w_ema12[i - 1] > w_ema26[i - 1]):
+    v60_pct = ((b["c"] - w_ema60[i]) / w_ema60[i] * 100.0) if w_ema60[i] else 0.0
+    if b["c"] > w_ema12[i] and w_ema12[i] > w_ema26[i] and not (prev["c"] > w_ema12[i - 1] and w_ema12[i - 1] > w_ema26[i - 1]) and v60_pct <= 15.0:
         limit_p = round(b["c"], 2)
         return {
             "horizon": "장기 (2~3개월 · EMA12/26)",
