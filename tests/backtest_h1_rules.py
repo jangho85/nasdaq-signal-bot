@@ -105,24 +105,41 @@ def daily_sr_levels(ctx, s):
     return ctx["sr"][s]
 
 
-def run_exit(bars, i0, side, entry, sl, first_bar_partial):
-    """i0 봉부터 청산까지 1H 봉으로 추적. (청산 봉 index, 손익 pt). 같은 봉 안에서는 손절 먼저."""
-    peak = entry
-    be_done = False
+def _step(b, side, entry, st, partial):
+    """봉 1개 처리. st = {sl, peak, be}. 청산이면 손익 pt, 아니면 None. 봉 안에서는 손절 먼저(보수적).
+
+    갭으로 손절선을 넘겨 시작하면 시가 체결(실전도 그 가격으로 기록)."""
+    sl = st["sl"]
+    if side == "LONG" and b["low"] <= sl:
+        return min(b["open"], sl) - entry
+    if side == "SHORT" and b["high"] >= sl:
+        return entry - max(b["open"], sl)
+    fav = b["close"] if partial else (b["high"] if side == "LONG" else b["low"])
+    st["peak"] = max(st["peak"], fav) if side == "LONG" else min(st["peak"], fav)
+    gain = (st["peak"] - entry) if side == "LONG" else (entry - st["peak"])
+    if gain >= 80.0:
+        st["sl"] = max(sl, bot.round_tick(st["peak"] - 35.0)) if side == "LONG" else min(sl, bot.round_tick(st["peak"] + 35.0))
+    elif gain >= 35.0 and not st["be"]:
+        be = bot.round_tick(entry + 5.0) if side == "LONG" else bot.round_tick(entry - 5.0)
+        st["sl"] = max(sl, be) if side == "LONG" else min(sl, be)
+        st["be"] = True
+    return None
+
+
+def run_exit(bars, i0, side, entry, sl, first_bar_partial, pre=None):
+    """(pre 하위봉 →) i0 봉부터 청산까지 추적. (청산 봉 index, 손익 pt).
+
+    pre: 진입 직후 남은 1H 구간의 하위봉(예: 22시봉 신호를 23:30 진입 → 23:30~24:00 5분봉).
+         여기서 청산되면 청산 봉 index 는 i0 - 1."""
+    st = {"sl": sl, "peak": entry, "be": False}
+    for b in pre or []:
+        r = _step(b, side, entry, st, False)
+        if r is not None:
+            return i0 - 1, r
     for i in range(i0, len(bars)):
-        b = bars[i]
-        adverse = b["low"] if side == "LONG" else b["high"]
-        fav = (b["close"] if first_bar_partial and i == i0 else (b["high"] if side == "LONG" else b["low"]))
-        if (side == "LONG" and adverse <= sl) or (side == "SHORT" and adverse >= sl):
-            return i, (sl - entry) if side == "LONG" else (entry - sl)
-        peak = max(peak, fav) if side == "LONG" else min(peak, fav)
-        gain = (peak - entry) if side == "LONG" else (entry - peak)
-        if gain >= 80.0:
-            sl = max(sl, bot.round_tick(peak - 35.0)) if side == "LONG" else min(sl, bot.round_tick(peak + 35.0))
-        elif gain >= 35.0 and not be_done:
-            be = bot.round_tick(entry + 5.0) if side == "LONG" else bot.round_tick(entry - 5.0)
-            sl = max(sl, be) if side == "LONG" else min(sl, be)
-            be_done = True
+        r = _step(bars[i], side, entry, st, first_bar_partial and i == i0)
+        if r is not None:
+            return i, r
     last = bars[-1]["close"]
     return len(bars) - 1, (last - entry) if side == "LONG" else (entry - last)
 
@@ -143,28 +160,53 @@ class Lower:
         last = self.bars[k]
         return last["close"] if (t - (last["dt"] + self.tf)) <= timedelta(minutes=10) else None
 
+    def between(self, t_from, t_to):
+        return self.bars[bisect.bisect_left(self.ts, t_from):bisect.bisect_left(self.ts, t_to)]
+
+
+LIVE_WINDOW = 150   # 실전 fetch_1h_bars 가 받는 1H 봉 수
+
+
+def _window_view(bars, i):
+    """실전과 같게: i 번 봉까지 최근 150봉만으로 EMA20/60·슈퍼트렌드·세션 고저를 다시 계산."""
+    win = [dict(b) for b in bars[max(0, i - LIVE_WINDOW + 1):i + 1]]
+    e20 = e60 = None
+    k20, k60 = 2.0 / 21.0, 2.0 / 61.0
+    for b in win:
+        c = b["close"]
+        e20 = c if e20 is None else c * k20 + e20 * (1.0 - k20)
+        e60 = c if e60 is None else c * k60 + e60 * (1.0 - k60)
+        b["w_e20"], b["w_e60"] = e20, e60
+    bot.compute_indicators(win)
+    day_hl, order = {}, []
+    for b in win:
+        sd = sess_of(b["dt"])
+        if sd not in day_hl:
+            day_hl[sd] = [b["high"], b["low"]]
+            order.append(sd)
+        else:
+            day_hl[sd][0] = max(day_hl[sd][0], b["high"])
+            day_hl[sd][1] = min(day_hl[sd][1], b["low"])
+    return win, day_hl, order
+
 
 def judge(bars, ctx, i):
-    """i 번 봉 마감 시점의 규칙 판정 (과거·현재 봉만 사용). 켜진 규칙 필터는 호출 측. -> {rule: side} 판정 순서대로."""
-    b, p = bars[i], bars[i - 1]
+    """i 번 봉 마감 시점의 규칙 판정 (과거·현재 봉만 사용). 켜진 규칙 필터는 호출 측. -> {rule: side}."""
+    win, day_hl, order = _window_view(bars, i)
+    b, p = win[-1], win[-2]
     c = b["close"]
     s = sess_of(b["dt"])
-    ds = ctx["sessions"]
     out = {}
-    idx = ctx.setdefault("_idx", {})
-    if not idx:
-        idx.update({d: n for n, d in enumerate(ds)})
-    k = idx[s]
-    if k >= 1:
-        prev_hi, prev_lo = ctx["day_hl"][ds[k - 1]]
+    if len(order) >= 2:
+        prev_hi, prev_lo = day_hl[order[-2]]
         pc = p["close"]
-        if pc <= prev_hi and c > prev_hi and b["h_e20"] > b["h_e60"]:
+        if pc <= prev_hi and c > prev_hi and b["w_e20"] > b["w_e60"]:
             out["prevday_break"] = "LONG"
-        elif pc >= prev_lo and c < prev_lo and b["h_e20"] < b["h_e60"]:
+        elif pc >= prev_lo and c < prev_lo and b["w_e20"] < b["w_e60"]:
             out["prevday_break"] = "SHORT"
-    if b["h_e20"] > b["h_e60"] and b["low"] <= b["h_e20"] + 15.0 and c > b["h_e20"] and c > b["open"]:
+    if b["w_e20"] > b["w_e60"] and b["low"] <= b["w_e20"] + 15.0 and c > b["w_e20"] and c > b["open"]:
         out["ema20_pullback"] = "LONG"
-    elif b["h_e20"] < b["h_e60"] and b["high"] >= b["h_e20"] - 15.0 and c < b["h_e20"] and c < b["open"]:
+    elif b["w_e20"] < b["w_e60"] and b["high"] >= b["w_e20"] - 15.0 and c < b["w_e20"] and c < b["open"]:
         out["ema20_pullback"] = "SHORT"
     hh, ll = daily_sr_levels(ctx, s)
     if ll and any(b["low"] <= lv + 20 and c > lv and c > b["open"] and (c - b["open"]) >= 15 for lv in ll):
@@ -193,7 +235,7 @@ def simulate(bars, i_from, i_to, rules, lower=None, ctx=None):
         h = b["dt"].hour
         close_at = b["dt"] + timedelta(hours=1)
         sess = sess_of(close_at)
-        if h in (22, 23, 0) and sess not in used and not (h == 22 and lower is None) and i + 1 < len(bars):
+        if h in (22, 23, 0) and sess not in used and not (h == 22 and lower is None) and i + 2 < len(bars):
             sig = judge(bars, ctx, i)
             pick = next(((r, sig[r]) for r in RULE_ORDER if r in rules and r in sig), None)
             if pick:
@@ -204,13 +246,20 @@ def simulate(bars, i_from, i_to, rules, lower=None, ctx=None):
                     if px is None or abs(px - b["close"]) > max(15.0, 0.3 * atr):
                         i += 1
                         continue   # 실전과 같은 '묵은 신호' 스킵
-                entry = bot.round_tick(b["close"])
                 sl_pts = sl_pts_of(atr)
-                sl = bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts)
-                j, pnl = run_exit(bars, i + 1, side, entry, sl, h == 22)
+                if h == 22:
+                    # 실제 주문은 23:30 → 그 가격으로 진입하고, 23:30~24:00 은 하위봉으로 추적
+                    entry = bot.round_tick(px)
+                    sl = bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts)
+                    pre = lower.between(close_at + timedelta(minutes=30), close_at + timedelta(hours=1))
+                    j, pnl = run_exit(bars, i + 2, side, entry, sl, False, pre=pre)
+                else:
+                    entry = bot.round_tick(b["close"])
+                    sl = bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts)
+                    j, pnl = run_exit(bars, i + 1, side, entry, sl, False)
                 trades.append({"dt": close_at, "side": side, "pnl": pnl, "rule": rule, "bar_i": i})
                 used.add(sess)
-                i = j + 1
+                i = max(j, i + 1)   # 청산 봉 마감 시점도 실전처럼 다시 판정
                 continue
         i += 1
     return trades
@@ -293,7 +342,18 @@ def run(bars, lower, lo, hi):
     lines = [f"구간: {lo:%Y-%m-%d} ~ {hi:%Y-%m-%d} · 봉 {i_to - i_from}개 (워밍업 포함 전체 {len(bars)}개)"]
     if lower is None:
         lines.append("※ 하위 봉(--lower) 없음: 23:30 판정이 필요한 22시봉 판정은 모든 조합에서 제외했습니다.")
-    lines += [table(results), "", "[① 조합 규칙별 기여]", rule_breakdown(base)]
+    mid = bars[(i_from + i_to) // 2]["dt"] if i_to > i_from else lo
+    halves = ["| 조합 | 전반 순손익(원) | 후반 순손익(원) | ①과 다른 거래 수 |", "| --- | --- | --- | --- |"]
+    base_keys = {(t["dt"], t["side"]) for t in base}
+    for label, rules in combos():
+        tr = simulate(bars, i_from, i_to, rules, lower, ctx)
+        h1 = stats([t for t in tr if t["dt"] < mid])
+        h2 = stats([t for t in tr if t["dt"] >= mid])
+        diff = len({(t["dt"], t["side"]) for t in tr} ^ base_keys)
+        halves.append(f"| {label} | {h1.get('net_krw', 0):+,}원 | {h2.get('net_krw', 0):+,}원 | {diff}건 |")
+    lines += [table(results), "", "[① 조합 규칙별 기여]", rule_breakdown(base), "",
+              "[전반·후반 일관성 — 조합 6개 중 최고를 고르는 다중비교 편향 점검]", "\n".join(halves),
+              "※ 채택 후보는 미리 1개만 정하고, 전반·후반 모두 ①보다 나을 때만 채택을 권장합니다."]
     return "\n".join(lines), results, base
 
 
