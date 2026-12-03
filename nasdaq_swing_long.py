@@ -41,6 +41,39 @@ def load_tg_config() -> tuple[str, str]:
 
 _SEND_FAIL = [0]
 COST_PT = 2.0  # 백테스트 왕복 슬리피지·수수료 가정 (NQ pt)
+PT_VAL_KRW = 26_800  # NQ 1계약 1pt 원화 가치 (nasdaq_smart_signal.PT_KRW 와 동일)
+
+
+def need_margin_line(sl_pts: float) -> str:
+    """진입 알림 하단의 '필요 로스컷 여유폭' 한 줄 (1계약 · 1pt = 26,800원)."""
+    pts = abs(float(sl_pts))
+    return f"⚠️ 필요 여유폭: 최소 -{pts:.0f}pt (1계약 약 {int(round(pts * PT_VAL_KRW)):,}원)"
+
+
+def build_swing_message(sw: dict) -> str:
+    badge = "🟢 롱" if sw["side"] == "LONG" else "🔴 숏"
+    return (
+        f"🌊 [일봉 스윙] {badge} (지정가 2일 유효)\n"
+        f"👉 지정가: {sw['limit_entry']:,.2f} (NQ 1계약)\n\n"
+        f"🛡️ 손절: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
+        f"🎯 본절 이동: {sw['be_trigger']:,.2f} (+2×ATR)\n"
+        f"🚀 추적 시작: {sw['trail_trigger']:,.2f} (+3×ATR)\n"
+        f"🚪 청산: 일봉 종가가 60EMA 반대편으로 마감 시(백테스트 규칙)\n"
+        f"{need_margin_line(sw['sl_dist'])}\n\n"
+        f"⚠️ FOMC·CPI 전날 보류"
+    )
+
+
+def build_long_message(lg: dict) -> str:
+    badge = "🟢 롱" if lg["side"] == "LONG" else "🔴 숏"
+    sl_pts = abs(float(lg["limit_entry"]) - float(lg["sl_ref"]))
+    return (
+        f"🏔️ [주봉 장기] {badge} (대추세)\n"
+        f"👉 진입가: {lg['limit_entry']:,.2f} (NQ 1계약)\n\n"
+        f"🛡️ 방어선: {lg['sl_ref']:,.2f}\n"
+        f"🚀 청산: 10주선 2주 연속 이탈 시\n"
+        f"{need_margin_line(sl_pts)}\n"
+    )
 
 
 def send_telegram(msg: str) -> bool:
@@ -355,29 +388,14 @@ def check_and_notify() -> bool:
     lg = evaluate_long_signal(wbars)
 
     if sw and state.get("last_swing") != f"{sw['time']}_{sw['side']}":
-        badge = "🟢 롱" if sw["side"] == "LONG" else "🔴 숏"
-        msg = (
-            f"🌊 [일봉 스윙] {badge} (지정가 2일 유효)\n"
-            f"👉 지정가: {sw['limit_entry']:,.2f} (NQ 1계약)\n\n"
-            f"🛡️ 손절: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
-            f"🎯 본절 이동: {sw['be_trigger']:,.2f} (+2×ATR)\n"
-            f"🚀 추적 시작: {sw['trail_trigger']:,.2f} (+3×ATR)\n"
-            f"🚪 청산: 일봉 종가가 60EMA 반대편으로 마감 시(백테스트 규칙)\n\n"
-            f"⚠️ FOMC·CPI 전날 보류"
-        )
+        msg = build_swing_message(sw)
         if send_telegram(msg):
             state["last_swing"] = f"{sw['time']}_{sw['side']}"
         print("SWING_SIGNAL:", sw)
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
         state["long_pos"] = {"side": lg["side"], "time": lg["time"], "entry": lg["limit_entry"]}
-        badge = "🟢 롱" if lg["side"] == "LONG" else "🔴 숏"
-        msg = (
-            f"🏔️ [주봉 장기] {badge} (대추세)\n"
-            f"👉 진입가: {lg['limit_entry']:,.2f} (NQ 1계약)\n\n"
-            f"🛡️ 방어선: {lg['sl_ref']:,.2f}\n"
-            f"🚀 청산: 10주선 2주 연속 이탈 시\n"
-        )
+        msg = build_long_message(lg)
         if send_telegram(msg):
             state["last_long"] = f"{lg['time']}_{lg['side']}"
         print("LONG_SIGNAL:", lg)
