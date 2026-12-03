@@ -248,5 +248,5 @@ def run_cl_cycle(now_kst: datetime, fetch_tv_bars, compute_indicators, send_tg) 
         f"🛢️ [오일 5m 단타 · {reason}] {emoji_dir}\n"
         f"👉 진입 지정가: {_fmt_cl(c, offset)}\n"
         f"🛡️ 손절: {_fmt_cl(sl, offset)} (-$0.25 · -33.5만)\n"
-        f"🎯 목표: 본절 {_fmt_cl(tp_short, offset)} (+$0.35) · 추적 {_fmt_cl(tp_long, offset)} (+$0.80)"
+        f"🎯 목표: +$0.35 (본절) · +$0.80 (추적)"
     )

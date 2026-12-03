@@ -1059,7 +1059,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     f"👉 예약 지정가: {to_hts(e20_1h, view_1h)} (1H EMA20 · 현재 {live_1h - e20_1h:.1f}pt 남음)\n"
                     f"💰 현재가: {to_hts(live_1h, view_1h)}\n"
                     f"🛡️ 손절: {to_hts(sl_p, view_1h)} (-{dyn_sl_p:.0f}pt)\n"
-                    f"🎯 목표: 짧게 {to_hts(e20_1h + 50.0, view_1h)} (+50pt) · 길게 {to_hts(e20_1h + 150.0, view_1h)} (+150pt)",
+                    f"🎯 목표: +50pt (짧게) · +150pt (길게)",
                     state,
                 )
             elif e20_1h < e60_1h and 0.0 < (e20_1h - live_1h) <= 25.0:
@@ -1071,7 +1071,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     f"👉 예약 지정가: {to_hts(e20_1h, view_1h)} (1H EMA20 · 현재 {e20_1h - live_1h:.1f}pt 남음)\n"
                     f"💰 현재가: {to_hts(live_1h, view_1h)}\n"
                     f"🛡️ 손절: {to_hts(sl_p, view_1h)} (-{dyn_sl_p:.0f}pt)\n"
-                    f"🎯 목표: 짧게 {to_hts(e20_1h - 50.0, view_1h)} (+50pt) · 길게 {to_hts(e20_1h - 150.0, view_1h)} (+150pt)",
+                    f"🎯 목표: +50pt (짧게) · +150pt (길게)",
                     state,
                 )
     if last["dt"].isoformat() == state.get("last_1h_bar"):
@@ -1130,9 +1130,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         f"⏱️ [1시간봉] {badge} ({grade_1h})\n"
         f"👉 진입: {to_hts(entry, state)} (NQ 1계약)\n\n"
         f"🛡️ 손절: {to_hts(sl, state)} (-{int(sl_pts_1h)}pt)\n"
-        f"🎯 짧게 익절: {to_hts(tp_short_1h, state)} (+50pt)\n"
-        f"🚀 길게 익절: {to_hts(tp_long_1h, state)} (+150pt)\n"
-        f"🔒 본절 +35pt({to_hts(be_t, state)}) / 추적 +80,-35pt\n\n"
+        f"🎯 목표: +50pt (짧게) · +150pt (길게)\n"
+        f"🔒 보호: +35pt 본절 · +80pt부터 -35pt 추적\n\n"
         f"❓ 진입하셨나요?"
     )
     sig_id_1h = str(int(time.time()))
@@ -2258,8 +2257,8 @@ def main() -> None:
                     msg = (
                         f"🚨 [{sig.get('signal_style', '안전')} · {grade_short}] #{trades_today} {side_icon}\n"
                         f"👉 지정가: {to_hts(lim_entry, view_state)} (현재 {to_hts(live_now, view_state)}{warn_chase})\n"
-                        f"🛑 손절: {to_hts(lim_sl, view_state)} (-25) / {to_hts(lim_sl_agg, view_state)} (-40)\n"
-                        f"🎯 익절: {to_hts(lim_short_tp, view_state)} (+30) / {to_hts(lim_long_tp, view_state)} (+{100 if (h4_ok and h1_ok) else 70})"
+                        f"🛑 손절: {to_hts(lim_sl, view_state)} (-25pt) / {to_hts(lim_sl_agg, view_state)} (-40pt)\n"
+                        f"🎯 목표: +30pt (짧게) · +{100 if (h4_ok and h1_ok) else 70}pt (길게)"
                     )
                     print("\n" + msg)
                     sig_id_5m = str(int(time.time()))
@@ -2311,8 +2310,8 @@ def main() -> None:
                         msg = (
                             f"💎 [장외 특급 · {sig.get('signal_style', '안전')} · {sig['bar_time'][11:16]}] {side_icon_g}\n"
                             f"👉 지정가: {to_hts(lim_entry, view_state)} (현재 {to_hts(live_now_g, view_state)}{warn_g})\n"
-                            f"🛑 손절: {to_hts(lim_sl, view_state)} (-25) / {to_hts(lim_sl_agg, view_state)} (-40)\n"
-                            f"🎯 익절: {to_hts(lim_short_tp, view_state)} (+30) / {to_hts(lim_long_tp, view_state)} (+100)"
+                            f"🛑 손절: {to_hts(lim_sl, view_state)} (-25pt) / {to_hts(lim_sl_agg, view_state)} (-40pt)\n"
+                            f"🎯 목표: +30pt (짧게) · +100pt (길게)"
                         )
                         print("\n" + msg)
                         sig_id_gem = str(int(time.time()))
