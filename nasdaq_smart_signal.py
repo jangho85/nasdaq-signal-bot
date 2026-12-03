@@ -2860,41 +2860,81 @@ def send_trade_log_telegram(caption: str = "📄 오늘 매매 로그 (trade_log
 
 
 import threading as _threading
-_SYNC_LOCK = _threading.Lock()
+_SYNC_COND = _threading.Condition()
+_SYNC_PENDING: list = [None]      # 아직 올리지 못한 '가장 최신' 포지션 스냅샷 1개만 보관
+_SYNC_STARTED = [False]
+_SYNC_RETRY_DELAYS = (5.0, 15.0, 45.0, 120.0)
+
+
+def _put_live_position(gh_tok: str, pos_snap: dict) -> bool:
+    """GitHub Contents API로 logs/live_position.json 1회 업로드. 성공 여부를 돌려준다."""
+    api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/live_position.json"
+    headers = {
+        "Authorization": f"Bearer {gh_tok}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "nasdaq-signal-bot",
+        "Content-Type": "application/json",
+    }
+    try:
+        sha = None
+        try:
+            req_get = urllib.request.Request(api_url, headers=headers, method="GET")
+            with urllib.request.urlopen(req_get, timeout=10) as r:
+                sha = json.loads(r.read().decode("utf-8")).get("sha")
+        except urllib.error.HTTPError as he:
+            if he.code != 404:
+                return False
+        body = {**pos_snap, "updated_at": datetime.now(KST).isoformat()}
+        b64 = base64.b64encode(json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
+        payload = {"message": "Sync live_position.json", "content": b64, "branch": "main"}
+        if sha:
+            payload["sha"] = sha
+        req_put = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
+        with urllib.request.urlopen(req_put, timeout=10) as resp:
+            return resp.status in (200, 201)
+    except Exception as exc:
+        print(f"[포지션 동기화 실패] {type(exc).__name__}")
+        return False
+
+
+def _live_position_sync_loop() -> None:
+    """단일 워커: 항상 '가장 최신' 스냅샷만 올린다.
+
+    기존에는 변경마다 스레드를 새로 띄워 Lock 획득 순서가 보장되지 않았고(묵은 스냅샷이
+    나중에 덮어쓸 수 있음), 실패해도 재시도가 없어 Kkomi가 틀린 포지션을 볼 수 있었다.
+    """
+    attempt = 0
+    last = None
+    while True:
+        with _SYNC_COND:
+            while _SYNC_PENDING[0] is None:
+                _SYNC_COND.wait()
+            snap = _SYNC_PENDING[0]
+        if snap is not last:
+            attempt, last = 0, snap   # 새 스냅샷이면 재시도 횟수 초기화
+        gh_tok = str(_CFG.get("GITHUB_TOKEN", "")).strip()
+        ok = bool(gh_tok) and _put_live_position(gh_tok, snap)
+        with _SYNC_COND:
+            if _SYNC_PENDING[0] is snap:
+                if ok or not gh_tok or attempt >= len(_SYNC_RETRY_DELAYS):
+                    _SYNC_PENDING[0] = None   # 성공 / 토큰 없음 / 재시도 소진 → 다음 변경을 기다린다
+                    continue
+                delay = _SYNC_RETRY_DELAYS[attempt]
+                attempt += 1
+                _SYNC_COND.wait(timeout=delay)   # 그사이 더 새 스냅샷이 오면 깨어나 그것을 올린다
+            # else: 업로드 중에 더 새 스냅샷이 들어옴 → 루프 처음으로 가서 바로 그것을 올린다
+
 
 def sync_live_position_async(pos_snap: dict) -> None:
     """보유 포지션 변동 시 GitHub(logs/live_position.json)에 비동기 업로드해 어시스트와 공유"""
-    gh_tok = str(_CFG.get("GITHUB_TOKEN", "")).strip()
-    if not gh_tok:
+    if not str(_CFG.get("GITHUB_TOKEN", "")).strip():
         return
-    def _worker():
-        with _SYNC_LOCK:
-            try:
-                api_url = "https://api.github.com/repos/jangho85/nasdaq-signal-bot/contents/logs/live_position.json"
-                headers = {
-                    "Authorization": f"Bearer {gh_tok}",
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": "nasdaq-signal-bot",
-                    "Content-Type": "application/json",
-                }
-                sha = None
-                try:
-                    req_get = urllib.request.Request(api_url, headers=headers, method="GET")
-                    with urllib.request.urlopen(req_get, timeout=10) as r:
-                        sha = json.loads(r.read().decode("utf-8")).get("sha")
-                except urllib.error.HTTPError as he:
-                    if he.code != 404:
-                        return
-                body = {**pos_snap, "updated_at": datetime.now(KST).isoformat()}
-                b64 = base64.b64encode(json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
-                payload = {"message": "Sync live_position.json", "content": b64, "branch": "main"}
-                if sha:
-                    payload["sha"] = sha
-                req_put = urllib.request.Request(api_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
-                urllib.request.urlopen(req_put, timeout=10).read()
-            except Exception:
-                pass
-    _threading.Thread(target=_worker, daemon=True).start()
+    with _SYNC_COND:
+        _SYNC_PENDING[0] = json.loads(json.dumps(pos_snap, ensure_ascii=False, default=str))  # 이후 상태 변경과 분리된 사본
+        if not _SYNC_STARTED[0]:
+            _threading.Thread(target=_live_position_sync_loop, name="pos-sync", daemon=True).start()
+            _SYNC_STARTED[0] = True
+        _SYNC_COND.notify()
 
 
 def upload_trade_log_github() -> tuple[bool, str]:
