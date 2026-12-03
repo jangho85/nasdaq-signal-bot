@@ -239,7 +239,8 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
     b = dbars[i]
     prev = dbars[i - 1]
     a = atr14[i]
-    sl_dist = min(2.0 * a, SWING_SL_CAP_PT)
+    sl_dist_base = 2.0 * a
+    sl_dist_rsi2 = min(2.0 * a, SWING_SL_CAP_PT)
 
     if adx14[i] < 20.0:
         return None
@@ -249,7 +250,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
             touched = prev["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005
             if touched and b["c"] > ema20[i] and b["c"] > b["o"]:
                 limit_p = round(min(b["c"], ema20[i]), 2)
-                sl_p = round(limit_p - sl_dist, 2)
+                sl_p = round(limit_p - sl_dist_base, 2)
                 be_trigger = round(limit_p + 2.0 * a, 2)
                 trail_trigger = round(limit_p + 3.0 * a, 2)
                 return {
@@ -270,7 +271,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
             touched = prev["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995
             if touched and b["c"] < ema20[i] and b["c"] < b["o"]:
                 limit_p = round(max(b["c"], ema20[i]), 2)
-                sl_p = round(limit_p + sl_dist, 2)
+                sl_p = round(limit_p + sl_dist_base, 2)
                 be_trigger = round(limit_p - 2.0 * a, 2)
                 trail_trigger = round(limit_p - 3.0 * a, 2)
                 return {
@@ -297,7 +298,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
         and atr_pct <= SWING_MAX_ATR_PCT
     ):
         limit_p = round(b["c"], 2)
-        sl_p = round(limit_p - sl_dist, 2)
+        sl_p = round(limit_p - sl_dist_rsi2, 2)
         be_trigger = round(limit_p + 2.0 * a, 2)
         trail_trigger = round(limit_p + 3.0 * a, 2)
         return {
@@ -420,13 +421,35 @@ def check_and_notify() -> bool:
                         state["long_pos"] = None
                         state["last_long_exit"] = w_key
 
+    if len(dbars) >= 65:
+        d_eval = dbars[:-1] if dbars[-1]["time"].date() >= datetime.now(KST).date() else dbars
+        sp = state.get("swing_pos")
+        if sp and len(d_eval) >= 2:
+            d_last = d_eval[-1]
+            d_key = d_last["time"].strftime("%Y-%m-%d")
+            d_ema60 = ema_series([x["c"] for x in d_eval], 60)[-1]
+            sig_dt = datetime.strptime(sp["time"], "%Y-%m-%d").date()
+            # 대기 중 미체결(2거래일 초과) 또는 손절·EMA60 이탈 시 보유 해제
+            bars_since = sum(1 for x in d_eval if x["time"].date() > sig_dt)
+            if not sp.get("filled") and any(x["time"].date() > sig_dt and x["l"] <= sp["entry"] <= x["h"] for x in d_eval):
+                sp["filled"] = True
+            if not sp.get("filled") and bars_since > 2:
+                state["swing_pos"] = None
+            elif sp.get("filled"):
+                hit_sl = (d_last["l"] <= sp["sl"]) if sp["side"] == "LONG" else (d_last["h"] >= sp["sl"])
+                hit_ema = (d_last["c"] < d_ema60) if sp["side"] == "LONG" else (d_last["c"] > d_ema60)
+                if hit_sl or hit_ema:
+                    state["swing_pos"] = None
+                    state["last_swing_exit"] = d_key
+
     sw = evaluate_swing_signal(dbars)
     lg = evaluate_long_signal(wbars)
 
-    if sw and state.get("last_swing") != f"{sw['time']}_{sw['side']}":
+    if sw and not state.get("swing_pos") and state.get("last_swing") != f"{sw['time']}_{sw['side']}":
         msg = build_swing_message(sw)
         if send_telegram(msg):
             state["last_swing"] = f"{sw['time']}_{sw['side']}"
+            state["swing_pos"] = {"side": sw["side"], "time": sw["time"], "entry": sw["limit_entry"], "sl": sw["sl"], "filled": False}
         print("SWING_SIGNAL:", sw)
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
@@ -436,8 +459,8 @@ def check_and_notify() -> bool:
             state["last_long"] = f"{lg['time']}_{lg['side']}"
         print("LONG_SIGNAL:", lg)
 
-    # 신호가 있는데 상태에 기록되지 않았다면 전송 실패 → False (같은 창에서 재시도)
-    _unsent = bool(sw and state.get("last_swing") != f"{sw['time']}_{sw['side']}") or bool(lg and state.get("last_long") != f"{lg['time']}_{lg['side']}")
+    # 신호가 있는데 상태에 기록되지 않았다면 전송 실패 → False (보유 중 차단은 정상)
+    _unsent = bool(sw and not state.get("swing_pos") and state.get("last_swing") != f"{sw['time']}_{sw['side']}") or bool(lg and state.get("last_long") != f"{lg['time']}_{lg['side']}")
     tmp = SWING_STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -510,18 +533,19 @@ def backtest_5y() -> None:
 
         if not pos and not pending_order and adx14[i] >= 20.0:
             _gap = abs(ema20[i] - ema60[i]) / ema60[i] * 100.0 if ema60[i] else 0.0
-            _sl_d = min(2.0 * a, SWING_SL_CAP_PT)
+            _sl_base = 2.0 * a
+            _sl_rsi2 = min(2.0 * a, SWING_SL_CAP_PT)
             if _gap <= 4.5:
                 if ema20[i] > ema60[i] and (dbars[i - 1]["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005) and b["c"] > ema20[i] and b["c"] > b["o"]:
                     lim = min(b["c"], ema20[i])
-                    pending_order = {"dir": 1, "limit": lim, "sl": lim - _sl_d, "a": a, "created": i}
+                    pending_order = {"dir": 1, "limit": lim, "sl": lim - _sl_base, "a": a, "created": i}
                 elif ema20[i] < ema60[i] and (dbars[i - 1]["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995) and b["c"] < ema20[i] and b["c"] < b["o"]:
                     lim = max(b["c"], ema20[i])
-                    pending_order = {"dir": -1, "limit": lim, "sl": lim + _sl_d, "a": a, "created": i}
+                    pending_order = {"dir": -1, "limit": lim, "sl": lim + _sl_base, "a": a, "created": i}
             _atr_pct = (a / b["c"] * 100.0) if b["c"] else 999.0
             if not pending_order and _gap <= SWING_RSI2_MAX_GAP_PCT and st10[i] == 1 and ema20[i] > ema60[i] and rsi2[i] <= SWING_RSI2_TH and b["c"] > ema20[i] and _atr_pct <= SWING_MAX_ATR_PCT:
                 lim = b["c"]
-                pending_order = {"dir": 1, "limit": lim, "sl": lim - _sl_d, "a": a, "created": i}
+                pending_order = {"dir": 1, "limit": lim, "sl": lim - _sl_rsi2, "a": a, "created": i}
 
     w_closes = [b["c"] for b in wbars]
     w_ema10 = ema_series(w_closes, 10)
