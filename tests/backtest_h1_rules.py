@@ -49,7 +49,13 @@ def load_csv(path):
 
 
 def sess_of(dt):
+    """진입 1회 제한용 세션(실전 s_date 와 같은 KST-8h)."""
     return (dt - timedelta(hours=8)).date()
+
+
+def day_of(dt):
+    """전일 고저·일봉 S/R 용 '하루' (실전 cme_session_date 와 동일)."""
+    return bot.cme_session_date(dt)
 
 
 def prepare(bars):
@@ -68,7 +74,7 @@ def prepare(bars):
         b["atr14"] = sum(trs[-14:]) / min(len(trs), 14)
     day_hl, order = {}, []
     for b in bars:
-        s = sess_of(b["dt"])
+        s = day_of(b["dt"])
         if s not in day_hl:
             day_hl[s] = [b["high"], b["low"]]
             order.append(s)
@@ -180,7 +186,7 @@ def _window_view(bars, i):
     bot.compute_indicators(win)
     day_hl, order = {}, []
     for b in win:
-        sd = sess_of(b["dt"])
+        sd = day_of(b["dt"])
         if sd not in day_hl:
             day_hl[sd] = [b["high"], b["low"]]
             order.append(sd)
@@ -195,7 +201,7 @@ def judge(bars, ctx, i):
     win, day_hl, order = _window_view(bars, i)
     b, p = win[-1], win[-2]
     c = b["close"]
-    s = sess_of(b["dt"])
+    s = day_of(b["dt"])
     out = {}
     if len(order) >= 2:
         prev_hi, prev_lo = day_hl[order[-2]]
