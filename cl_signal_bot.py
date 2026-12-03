@@ -24,6 +24,7 @@ import json
 import os
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -156,8 +157,18 @@ def _refresh_cl_offset(now_kst: datetime, st: dict, fetch_tv_bars, send_tg=None)
     if now_ts - float(st.get("last_offset_ts", 0.0)) < 1800:
         return float(st.get("offset", 0.0))
     try:
-        b_cme = fetch_tv_bars("1", 40, symbol=CL_CME_SYM)
-        b_oan = fetch_tv_bars("1", 60, symbol=CL_TV_SYM)
+        # CME(오프셋 기준)와 OANDA(실사용 피드) 1분봉을 병렬로 받아 대기 시간을 줄인다
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="cl-off") as ex:
+            f_cme = ex.submit(fetch_tv_bars, "1", 40, CL_CME_SYM)
+            f_oan = ex.submit(fetch_tv_bars, "1", 60, CL_TV_SYM)
+            try:
+                b_cme = f_cme.result()
+            except Exception:
+                b_cme = None
+            try:
+                b_oan = f_oan.result()
+            except Exception:
+                b_oan = None
         if b_cme and b_oan:
             omap = {b["dt"]: b["close"] for b in b_oan}
             diffs = [b["close"] - omap[b["dt"]] for b in b_cme if b["dt"] in omap][-15:]
@@ -299,6 +310,58 @@ def _sess_hhmm_after_window(now_kst: datetime) -> bool:
     hhmm = now_kst.hour * 100 + now_kst.minute
     a, b = _entry_window()
     return b < hhmm < a  # 진입 창 밖 (예: 01:00 ~ 23:30)
+
+
+def status_snapshot(fetch_tv_bars, now_kst: datetime | None = None) -> dict:
+    """텔레그램 /오일 명령용 오일 봇 현황 스냅숏 (읽기 전용, 상태를 바꾸지 않는다)."""
+    now_kst = now_kst or datetime.now(KST)
+    st = _load_cl_state()
+    sess = _sess_date(now_kst)
+    sess_wd = (now_kst - timedelta(hours=6)).weekday()
+    offset = float(st.get("offset", 0.0))
+    price = None
+    src = ""
+    try:
+        b = fetch_tv_bars("1", 2, symbol=CL_TV_SYM)
+        if b:
+            price = float(b[-1]["close"])
+            src = CL_TV_SYM
+    except Exception:
+        price = None
+    hhmm = now_kst.hour * 100 + now_kst.minute
+    eia_avoid = False
+    try:
+        et = now_kst.astimezone(ET)
+        eia_avoid = et.weekday() == 2 and 930 <= et.hour * 100 + et.minute <= 1130
+    except Exception:
+        eia_avoid = False
+    st_pos = st.get("active_pos")
+    pos = None
+    if isinstance(st_pos, dict):
+        pos = {
+            "dir": st_pos.get("dir"),
+            "ep": float(st_pos.get("ep", 0.0)),
+            "sl": float(st_pos.get("sl", 0.0)),
+            "status": st_pos.get("status", "PENDING"),
+            "reason": st_pos.get("reason", ""),
+            "created_ts": float(st_pos.get("created_ts", 0.0)),
+            "pk": float(st_pos.get("pk", 0.0)),
+        }
+    return {
+        "price": price,
+        "source": src,
+        "offset": offset,
+        "pos": pos,
+        "daily_losses": int(st.get("daily_losses", {}).get(sess, 0)),
+        "in_window": _in_window(hhmm, _entry_window()),
+        "window": _entry_window(),
+        "eia_avoid": eia_avoid,
+        "sess": sess,
+        "weekday": sess_wd,
+        "last_5m_bar": st.get("last_5m_bar", ""),
+        "last_4h_bar": st.get("last_4h_bar", ""),
+        "last_1w_sig_bar": st.get("last_1w_sig_bar", ""),
+    }
 
 
 def run_cl_cycle(now_kst: datetime, fetch_tv_bars, compute_indicators, send_tg, block_new: bool = False) -> None:

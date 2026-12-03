@@ -48,8 +48,12 @@ FONT_5X7 = {
 }
 
 
-def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | None = None, out_path: str = "/tmp/nq_chart.png") -> str:
-    """Render last ~60 bars with EMA20/60, VWAP, and entry arrows to a PNG file."""
+def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | None = None, out_path: str = "/tmp/nq_chart.png", title: str = "NQ 5M", detect_signals: bool = True) -> str:
+    """Render last ~60 bars with EMA20/60, VWAP, and entry arrows to a PNG file.
+
+    title: 차트 상단 제목(ASCII 대문자/숫자만 지원) — 예 "NQ 5M", "NQ 1H"
+    detect_signals: 5분봉 3갈래 진입 화살표 표시 여부(1시간봉 등 다른 주기에서는 False)
+    """
     W, H = 900, 500
     PAD_L, PAD_R, PAD_T, PAD_B = 25, 95, 42, 36
     cw = W - PAD_L - PAD_R
@@ -154,7 +158,7 @@ def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | N
     # Header
     last_p = float(view[-1]["close"]) + offset
     last_t = view[-1]["dt"].strftime("%m/%d %H:%M")
-    text(PAD_L, 14, f"NQ 5M  {last_p:.2f}  {last_t} KST", (235, 242, 255), scale=2)
+    text(PAD_L, 14, f"{title}  {last_p:.2f}  {last_t} KST", (235, 242, 255), scale=2)
 
     # Indicators: EMA60 (blue), EMA20 (amber), VWAP (purple)
     for key, col in (("ema60", (72, 138, 255)), ("ema20", (255, 196, 61)), ("vwap", (196, 113, 255))):
@@ -188,7 +192,7 @@ def render_nq_chart_png(bars: list, offset: float = 0.0, active_signal: dict | N
             text(PAD_L + cw + 6, py(sl) - 3, f"SL {sl:.1f}", (255, 110, 110))
 
     # Detect 5m 3-way entry signals on view & draw arrows!
-    for i in range(2, n):
+    for i in (range(2, n) if detect_signals else ()):
         cur, prv, prv2 = view[i], view[i - 1], view[i - 2]
         c, o, h, l = float(cur["close"]), float(cur["open"]), float(cur["high"]), float(cur["low"])
         po, pc, ph, pl = float(prv["open"]), float(prv["close"]), float(prv["high"]), float(prv["low"])

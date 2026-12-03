@@ -10,6 +10,7 @@
 """
 
 import base64
+import concurrent.futures
 import csv
 import http.cookiejar
 import json
@@ -18,6 +19,7 @@ try:
 except Exception:
     nasdaq_swing_long = None
 import os
+import queue
 import random
 import re
 import shutil
@@ -39,10 +41,18 @@ import ssl
 import string
 import struct
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+
+# NumPy 가속은 "있으면 쓰고 없으면 순수 파이썬" 원칙 (Termux에 numpy가 없어도 임포트 에러 없음)
+try:
+    import numpy as np
+except Exception:  # pragma: no cover - 태블릿 미설치 환경
+    np = None
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -102,6 +112,23 @@ DEFAULT_MARGIN_KRW = int(os.getenv("DEFAULT_MARGIN_KRW") or _CFG.get("DEFAULT_MA
 # 실차트 5,000봉 검증으로 이긴 momentum_short_limit(-3pt)만 기본 ON, 나머지는 OFF
 UPG = {"chase_filter": False, "macro_day_skip": False, "momentum_short_limit": True, "time_stop_alert": False, "atr_risk": False}
 UPG.update({k: bool(v) for k, v in (_CFG.get("UPGRADES") or {}).items() if k in UPG})
+
+
+def _cfg_int(key: str, default: int) -> int:
+    try:
+        v = _CFG.get(key)
+        if v is None or v == "":
+            v = os.getenv(key)
+        return int(float(v)) if v is not None and v != "" else int(default)
+    except Exception:
+        return int(default)
+
+
+# 서킷브레이커: 일일·주간 누적 실현손실 기준선(원). config.json 또는 환경변수로 조정
+DAILY_LOSS_LIMIT_KRW = _cfg_int("DAILY_LOSS_LIMIT_KRW", 1_000_000)
+WEEKLY_LOSS_LIMIT_KRW = _cfg_int("WEEKLY_LOSS_LIMIT_KRW", 3_000_000)
+# 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
+INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================
 
 KST = timezone(timedelta(hours=9))
@@ -292,6 +319,107 @@ def send_telegram_photo(photo_path: str, caption: str = "") -> bool:
         return False
 
 
+# ==================== 백그라운드 워커 (텔레그램 파일·차트 전송) ====================
+# 실시간 감시 루프가 파일 업로드/차트 렌더링을 기다리지 않도록 queue.Queue 로 넘긴다.
+_BG_QUEUE: "queue.Queue" = queue.Queue(maxsize=80)
+_BG_STARTED = False
+_BG_LOCK = threading.Lock()
+
+
+def _bg_worker_loop() -> None:
+    while True:
+        fn, args, kwargs = _BG_QUEUE.get()
+        try:
+            fn(*args, **kwargs)
+        except Exception as exc:
+            print(f"[백그라운드 작업 오류] {exc}")
+        finally:
+            _BG_QUEUE.task_done()
+
+
+def start_bg_worker() -> None:
+    global _BG_STARTED
+    with _BG_LOCK:
+        if _BG_STARTED:
+            return
+        threading.Thread(target=_bg_worker_loop, name="bg-worker", daemon=True).start()
+        _BG_STARTED = True
+
+
+def enqueue_bg(fn, *args, **kwargs) -> bool:
+    """백그라운드 작업 추가. 큐가 가득 차면 감시 루프를 막지 않기 위해 건더뛴다."""
+    start_bg_worker()
+    try:
+        _BG_QUEUE.put_nowait((fn, args, kwargs))
+        return True
+    except Exception:
+        print("[백그라운드 큐 포화] 작업 생략")
+        return False
+
+
+def _chart_job(timeframe: str, title: str, count: int, entry: float, sl: float, caption: str, offset: float, notify_fail: bool = False) -> None:
+    """차트 생성 + 텔레그램 사진 전송 (백그라운드 워커 전용)."""
+    try:
+        import chart_renderer
+        bars, _used = _tv_fetch_timed(timeframe, count, TV_SYMBOL)
+        if not bars or len(bars) < 30:
+            print("[차트] 시세 부족으로 생략")
+            if notify_fail:
+                send_telegram("⚠️ 차트 데이터를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
+            return
+        compute_indicators(bars)
+        out_png = os.path.join(BASE_DIR, "logs", f"nq_chart_{timeframe}m.png")
+        active = {"entry": float(entry), "sl": float(sl)} if entry else None
+        chart_renderer.render_nq_chart_png(
+            bars, offset=float(offset), active_signal=active, out_path=out_png,
+            title=title, detect_signals=(timeframe == "5"),
+        )
+        if not caption:
+            cur = float(bars[-1]["close"]) + float(offset)
+            caption = f"📊 {title} 실시간 차트 ({cur:,.2f} · {bars[-1]['dt'].strftime('%H:%M')} 현재봉)"
+        if not send_telegram_photo(out_png, caption=caption):
+            print("[차트] 사진 전송 실패")
+            if notify_fail:
+                send_telegram("⚠️ 차트 이미지 전송에 실패했어요.")
+    except Exception as exc:
+        print(f"[차트] 생성/전송 오류: {exc}")
+        if notify_fail:
+            send_telegram(f"⚠️ 차트 생성 오류: {exc}")
+
+
+def queue_entry_chart(raw_dir: str, entry: float, sl: float, offset: float, timeframe: str = "5") -> None:
+    """진입 신호 차트를 백그라운드로 함게 보낸다(실패해도 텍스트 신호는 그대로)."""
+    try:
+        side = "롱" if raw_dir == "LONG" else "숏"
+        step = "5분봉" if timeframe == "5" else "1시간봉"
+        title = "NQ 5M" if timeframe == "5" else "NQ 1H"
+        cap = (f"📊 {step} 진입 신호 차트 · {side} · 진입 {float(entry) + float(offset):,.2f} "
+               f"· 손절 {float(sl) + float(offset):,.2f}")
+        enqueue_bg(_chart_job, timeframe, title, 120 if timeframe == "5" else 150,
+                   float(entry), float(sl), cap, float(offset))
+    except Exception as exc:
+        print(f"[차트 예약 오류] {exc}")
+
+
+def _log_sync_job(caption: str, upload_github: bool) -> None:
+    """06:05 매매로그 전송(최대 3회 시도) + GitHub 업로드 — 백그라운드 전용."""
+    ok, msg = False, ""
+    for attempt in range(3):
+        ok, msg = send_trade_log_telegram(caption)
+        if ok:
+            break
+        time.sleep(3.0 * (attempt + 1))
+    if not ok:
+        send_telegram(msg)
+    if upload_github:
+        try:
+            ok_g, msg_g = upload_trade_log_github()
+            if not ok_g:
+                send_telegram(msg_g)
+        except Exception as exc:
+            print(f"[로그 업로드 오류] {exc}")
+
+
 def load_bot_state() -> dict:
     defaults = {
         "margin_krw": DEFAULT_MARGIN_KRW,
@@ -360,14 +488,16 @@ def _pos_sync_digest(pos: dict | None) -> dict | None:
 
 
 _LAST_SYNCED_POS_SIG = json.dumps({"active_5m": None, "active_1h": None}, sort_keys=True)
+_STATE_LOCK = threading.Lock()   # 메인/백그라운드 스레드의 상태파일 동시 쓰기 방지
 
 def save_bot_state(state: dict) -> None:
     global _LAST_SYNCED_POS_SIG
     try:
         tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, STATE_FILE)
+        with _STATE_LOCK:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, STATE_FILE)
         pos_snap = {
             "active_5m": _pos_sync_digest(state.get("active_signal")),
             "active_1h": _pos_sync_digest(state.get("active_1h_signal")),
@@ -543,7 +673,10 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "━━━━━━━━━━━━━━\n"
                     "⚡ 자주 쓰는 핵심 명령 (터치 시 바로 실행)\n"
                     "• /차트 : 5분봉 차트 + 진입 화살표(시간 표시) 이미지\n"
-                    "• /상태 : 현재 포지션·실시간 시세·오프셋 확인\n"
+                    "• /상태 : 현재 포지션·실시간 시세·오프셋·시세 지연(ms) 확인\n"
+                    "• /오일 : WTI 시세·오프셋·보유/대기·EIA 회피 여부\n"
+                    "• /결산 : 오늘·이번 주 실전/모의 원화 손익·승률\n"
+                    "• /잠금해제 : 일일·주간 손실한도 잠금 해제\n"
                     "• /업데이트 : 깃허브 최신 버전 즉시 동기화\n"
                     "• /로그동기화 : 오늘 매매일지(trade_log.csv) 파일 받기\n"
                     "• /테스트 : 가상 신호 및 Yes/No 버튼 테스트\n\n"
@@ -560,25 +693,12 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "💡 팁: 채팅 입력창 왼쪽 아래 [/] 버튼을 누르면 모든 명령어가 메뉴로 뜹니다!"
                 )
             elif text in ("/차트", "차트", "/chart"):
-                try:
-                    import chart_renderer
-                    b_ch = fetch_tv_bars("5", 120)
-                    src_ch = "oanda"
-                    if not b_ch or len(b_ch) < 30:
-                        b_ch, src_ch = fetch_5m_bars()
-                    if not b_ch or len(b_ch) < 30:
-                        send_telegram("⚠️ 차트 데이터를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
-                    else:
-                        compute_indicators(b_ch)
-                        off_ch = fetch_nq_basis_offset(state.get("basis_offset", 43.5), price_source=src_ch)
-                        out_png = os.path.join(BASE_DIR, "logs", "nq_chart.png")
-                        chart_renderer.render_nq_chart_png(b_ch, offset=off_ch, active_signal=state.get("active_signal"), out_path=out_png)
-                        cur_p = float(b_ch[-1]["close"]) + off_ch
-                        cap = f"📊 NQ 5분봉 실시간 차트 ({cur_p:,.2f} · {b_ch[-1]['dt'].strftime('%H:%M')} 현재봉)"
-                        if not send_telegram_photo(out_png, caption=cap):
-                            send_telegram("⚠️ 차트 이미지 전송에 실패했어요.")
-                except Exception as exc_ch:
-                    send_telegram(f"⚠️ 차트 생성 오류: {exc_ch}")
+                _act = state.get("active_signal") or {}
+                enqueue_bg(
+                    _chart_job, "5", "NQ 5M", 120,
+                    float(_act.get("entry") or 0.0), float(_act.get("sl") or 0.0),
+                    "", float(state.get("basis_offset", 43.5)), True,
+                )
             elif text in ("/모의", "모의", "모의투자", "/paper"):
                 try:
                     req_p = urllib.request.Request(
@@ -615,13 +735,8 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
             elif text in ("/업데이트", "업데이트", "/update"):
                 check_and_auto_update(force=True, active_signal=None)
             elif text in ("/로그동기화", "로그동기화", "/sync"):
-                ok, msg_s = send_trade_log_telegram()
-                if _CFG.get("GITHUB_TOKEN"):
-                    ok_g, msg_g = upload_trade_log_github()
-                    msg_s = f"{msg_s}\n{msg_g}"
-                    send_telegram(msg_s)
-                elif not ok:
-                    send_telegram(msg_s)
+                send_telegram("📄 매매일지를 백그라운드에서 전송합니다…")
+                enqueue_bg(_log_sync_job, "📄 오늘 매매 로그 (trade_log.csv)", bool(_CFG.get("GITHUB_TOKEN")))
             elif text.startswith(("/깃허브토큰", "깃허브토큰")):
                 parts = text.split(maxsplit=1)
                 if len(parts) >= 2 and parts[1].strip() in ("해제", "끄기", "off", "OFF"):
@@ -655,19 +770,18 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 else:
                     send_telegram("❓ 사용법: `/jev 발급받은API키` (해제: `/jev 해제`)")
             elif text in ("/상태", "상태", "/status"):
-                plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
-                src_label = f"TradingView 실시간 ({TV_SYMBOL})"
-                send_telegram(
-                    f"📊 [현재 봇 상태]\n"
-                    f"• 시세 출처: {src_label}\n"
-                    f"• 설정 증거금: {state['margin_krw']:,}원\n"
-                    f"• 적용 기법 모드: {plan['mode_name']}\n"
-                    f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약\n"
-                    f"• 1회 손절(-25pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)\n"
-                    f"• 선물 가격 보정: {float(state.get('basis_offset', 0.0)):+.2f}pt (HTS 기준)\n"
-                    f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}\n"
-                    f"• 금일 거래: {state.get('trades_today', 0)}/{MAX_TRADES_PER_DAY} | 흐름: {cached_bias[0]}"
-                )
+                send_telegram(build_status_message(state, cached_bias))
+            elif text in ("/오일", "오일", "/oil", "/OIL"):
+                send_telegram(build_oil_message(datetime.now(KST)))
+            elif text in ("/결산", "결산", "/정산", "/summary"):
+                send_telegram(build_settlement_message(datetime.now(KST)))
+            elif text in ("/잠금해제", "잠금해제", "/unlock"):
+                state["risk_lock_day"] = ""
+                state["risk_lock_week"] = ""
+                state["circuit_day"] = ""
+                state["circuit_week"] = ""
+                save_bot_state(state)
+                send_telegram("🔓 [손실한도 잠금 해제] 신규 진입 잠금을 풀었습니다. 오늘 남은 시간은 스스로 판단해 진입하세요.")
             elif text.startswith(("오프셋", "/오프셋", "차이", "/차이")):
                 m = re.search(r"(-?\d+(?:\.\d+)?)", text)
                 if m:
@@ -757,10 +871,189 @@ def _tv_msg(func: str, args: list) -> str:
 
 
 _TV_STATS = {"ok": 0, "fail": 0}
+# 동시에 여는 TradingView 웹소켓 수를 3개로 제한 (병렬화로 인한 차단 방지)
+_TV_SEM = threading.BoundedSemaphore(3)
+# OANDA 피드가 응답하지 않을 때 자동으로 갈아타는 대체 심볼
+TV_FAILOVER = {
+    TV_SYMBOL: "CAPITALCOM:NAS100",
+    "OANDA:WTICOUSD": "CAPITALCOM:OIL_CRUDE",
+}
+_FAILOVER_COOLDOWN = 120.0   # 백업 사용 중에는 기본 심볼 재시도를 이 간격으로만
+_FAILOVER_STATE: dict = {}
+_ACTIVE_CFD_SYMBOL = TV_SYMBOL   # 현재 나스닥 가격을 읽고 있는 CFD 심볼(오프셋 기준)
+_TV_HEALTH_LOCK = threading.Lock()
+_TV_HEALTH = {
+    "last_ms": None, "last_src": "", "last_bar_age": None,
+    "oks": 0, "fails": 0, "samples": [], "by_symbol": {}, "events": [],
+}
+
+
+def _bar_age_sec(bars: list[dict]) -> float | None:
+    try:
+        return max(0.0, (datetime.now(KST) - bars[-1]["dt"]).total_seconds())
+    except Exception:
+        return None
+
+
+def _record_fetch(primary: str, used: str, ms: float, ok: bool, age) -> None:
+    with _TV_HEALTH_LOCK:
+        _TV_HEALTH["last_ms"] = round(ms, 1)
+        _TV_HEALTH["last_src"] = used
+        _TV_HEALTH["last_bar_age"] = None if age is None else int(age)
+        if ok:
+            _TV_HEALTH["oks"] += 1
+            samples = _TV_HEALTH["samples"]
+            samples.append(round(ms, 1))
+            if len(samples) > 30:
+                del samples[:-30]
+        else:
+            _TV_HEALTH["fails"] += 1
+        _TV_HEALTH["by_symbol"][primary] = {
+            "ms": round(ms, 1), "src": used, "ok": bool(ok), "ts": time.time(),
+            "bar_age": None if age is None else int(age),
+        }
+
+
+def _feed_event(msg: str) -> None:
+    with _TV_HEALTH_LOCK:
+        evs = _TV_HEALTH["events"]
+        evs.append(msg)
+        if len(evs) > 10:
+            del evs[:-10]
+
+
+def take_feed_events() -> list[str]:
+    """시세 전환/복구 알림을 메인 루프에서 꺼내 간다(텔레그램은 메인 스레드에서만 보낸다)."""
+    with _TV_HEALTH_LOCK:
+        evs = list(_TV_HEALTH["events"])
+        _TV_HEALTH["events"] = []
+    return evs
+
+
+def _health_summary() -> dict:
+    with _TV_HEALTH_LOCK:
+        samples = sorted(_TV_HEALTH["samples"])
+        p50 = samples[len(samples) // 2] if samples else None
+        return {
+            "last_ms": _TV_HEALTH["last_ms"],
+            "p50_ms": p50,
+            "last_src": _TV_HEALTH["last_src"] or TV_SYMBOL,
+            "last_bar_age": _TV_HEALTH["last_bar_age"],
+            "oks": _TV_HEALTH["oks"],
+            "fails": _TV_HEALTH["fails"],
+            "by_symbol": dict(_TV_HEALTH["by_symbol"]),
+            "failover": any(v.get("active") for v in _FAILOVER_STATE.values()),
+            "failover_primary": [k for k, v in _FAILOVER_STATE.items() if v.get("active")],
+        }
+
+
+def _tv_fetch_timed(timeframe: str = "5", count: int = 150, symbol: str = TV_SYMBOL):
+    """시세 수집 + 응답시간(ms)·최신봉 신선도 기록 + OANDA 실패 시 CAPITALCOM 자동 전환.
+
+    - 기본 심볼이 연속 2회 실패해야 백업으로 전환한다(순간 끊김에 의한 알림 남발 방지).
+    - 백업 사용 중에는 120초마다 기본 심볼을 다시 시도하고, 5초 이상 정상이면 복귀한다.
+    반환: (bars|None, 실제 사용한 심볼)
+    """
+    global _ACTIVE_CFD_SYMBOL
+    primary = symbol
+    alt = TV_FAILOVER.get(primary)
+    st = _FAILOVER_STATE.get(primary)
+    if st is None:
+        st = _FAILOVER_STATE[primary] = {
+            "active": False, "until": 0.0, "alt": alt, "fails": 0, "oks": 0, "since": 0.0,
+        }
+    use_alt = bool(alt and st["active"] and time.time() < st["until"])
+
+    t0 = time.perf_counter()
+    bars = _tv_fetch_raw(timeframe, count, alt if use_alt else primary)
+    ms = (time.perf_counter() - t0) * 1000.0
+
+    if bars:
+        used = alt if use_alt else primary
+        recover_msg = ""
+        if not use_alt:
+            with _TV_HEALTH_LOCK:
+                st["fails"] = 0
+                st["oks"] = int(st.get("oks", 0)) + 1
+            if st["active"] and time.time() - float(st.get("since", 0.0)) >= 5.0:
+                st["active"] = False
+                st["until"] = 0.0
+                recover_msg = f"✅ [시세 복구] {primary} 정상 응답 → 대체 시세({alt}) 해제"
+        if primary == TV_SYMBOL:
+            _ACTIVE_CFD_SYMBOL = used
+        _record_fetch(primary, used, ms, True, _bar_age_sec(bars))
+        if recover_msg:
+            _feed_event(recover_msg)
+        return bars, used
+
+    if use_alt:
+        st["until"] = time.time() + 15.0   # 백업도 실패 → 짧게 쉬고 다음 사이클에 재시도
+        _record_fetch(primary, alt, ms, False, None)
+        return None, alt
+
+    with _TV_HEALTH_LOCK:
+        st["fails"] = int(st.get("fails", 0)) + 1
+        n_fails = st["fails"]
+
+    if alt:
+        t1 = time.perf_counter()
+        alt_bars = _tv_fetch_raw(timeframe, count, alt)
+        alt_ms = (time.perf_counter() - t1) * 1000.0
+        if alt_bars:
+            switch_msg = ""
+            if not st["active"] and n_fails >= 2:
+                st["active"] = True
+                st["since"] = time.time()
+                st["until"] = time.time() + _FAILOVER_COOLDOWN
+                switch_msg = f"⚠️ [시세 자동 백업] {primary} 응답 없음 → {alt}로 전환 (HTS 가격과 대조하세요)"
+            elif st["active"]:
+                st["until"] = time.time() + _FAILOVER_COOLDOWN
+            if primary == TV_SYMBOL:
+                _ACTIVE_CFD_SYMBOL = alt
+            _record_fetch(primary, alt, alt_ms, True, _bar_age_sec(alt_bars))
+            if switch_msg:
+                _feed_event(switch_msg)
+            return alt_bars, alt
+        if st["active"]:
+            st["until"] = time.time() + 15.0
+        _record_fetch(primary, alt, ms, False, None)
+        return None, alt
+
+    _record_fetch(primary, primary, ms, False, None)
+    return None, primary
 
 
 def fetch_tv_bars(timeframe: str = "5", count: int = 150, symbol: str = TV_SYMBOL) -> list[dict] | None:
+    bars, _used = _tv_fetch_timed(timeframe, count, symbol)
+    return bars
+
+
+def _parallel_tv(specs: list[tuple], max_workers: int = 3) -> list[tuple]:
+    """여러 시세를 ThreadPoolExecutor로 동시에 받는다. specs=[(timeframe, count, symbol)]
+
+    반환은 입력 순서를 유지한 [(bars|None, 사용심볼)] 리스트.
+    """
+    if not specs:
+        return []
+    if len(specs) == 1:
+        tf, cnt, sym = specs[0]
+        return [_tv_fetch_timed(tf, cnt, sym)]
+    out: list = [None] * len(specs)
+    workers = max(1, min(len(specs), max_workers))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tv") as ex:
+        futs = {ex.submit(_tv_fetch_timed, tf, cnt, sym): i for i, (tf, cnt, sym) in enumerate(specs)}
+        for fut in concurrent.futures.as_completed(futs):
+            i = futs[fut]
+            try:
+                out[i] = fut.result()
+            except Exception:
+                out[i] = (None, specs[i][2])
+    return out
+
+
+def _tv_fetch_raw(timeframe: str = "5", count: int = 150, symbol: str = TV_SYMBOL) -> list[dict] | None:
     sock = None
+    got_slot = _TV_SEM.acquire(timeout=15)
     try:
         ctx = ssl.create_default_context()
         sock = ctx.wrap_socket(
@@ -854,6 +1147,11 @@ def fetch_tv_bars(timeframe: str = "5", count: int = 150, symbol: str = TV_SYMBO
                 sock.close()
             except Exception:
                 pass
+        try:
+            if got_slot:
+                _TV_SEM.release()
+        except Exception:
+            pass
 
 
 # ---------------- Yahoo Finance 비상 백업 ----------------
@@ -883,17 +1181,19 @@ def fetch_yahoo_bars(interval: str = "5m", days: int = 5) -> list[dict]:
 
 
 def fetch_5m_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
-    # 실시간 전용: OANDA TradingView 웹소켓(0초 실시간) 단독 사용
-    bars_tv = fetch_tv_bars(timeframe="5", count=150)
+    # 실시간 전용: TradingView 웹소켓(0초 실시간). OANDA 장애 시 CAPITALCOM로 자동 백업
+    bars_tv, used = _tv_fetch_timed("5", 150, TV_SYMBOL)
     if bars_tv and len(bars_tv) >= 70:
-        return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
+        label = "실시간" if used == TV_SYMBOL else "자동 백업"
+        return bars_tv, f"TradingView {label} ({used})"
     return [], "시세 연결 실패"
 
 
 def fetch_1h_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
-    bars_tv = fetch_tv_bars(timeframe="60", count=150)
+    bars_tv, used = _tv_fetch_timed("60", 150, TV_SYMBOL)
     if bars_tv and len(bars_tv) >= 70:
-        return bars_tv, f"TradingView 실시간 ({TV_SYMBOL})"
+        label = "실시간" if used == TV_SYMBOL else "자동 백업"
+        return bars_tv, f"TradingView {label} ({used})"
     return [], "시세 연결 실패"
 
 
@@ -925,7 +1225,8 @@ def get_past_daily_sr_levels(target_date) -> tuple[list[float], list[float]]:
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
-        cur_p = fetch_latest_price(prefer_source=sig1h.get("source"))
+        # 현재가·직전 확인 이후 1분봉 고저를 1회 수집으로 함께 구한다(기존 2회 순차 호출 병합)
+        cur_p, ext_hi, ext_lo = _live_price_and_range(float(sig1h.get("last_chk", time.time() - 60.0)))
         if cur_p is None:
             return
         dr = sig1h["dir"]
@@ -933,7 +1234,6 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         old_sl = float(sig1h["sl"])
         last_notified_sl = float(sig1h.get("last_notified_sl", old_sl))
         old_peak = float(sig1h["peak"])
-        ext_hi, ext_lo = fetch_1m_range_since(float(sig1h.get("last_chk", time.time() - 60.0)))
         sig1h["last_chk"] = time.time()
         if dr == "LONG":
             sig1h["peak"] = max(old_peak, cur_p, ext_hi if ext_hi is not None else cur_p)
@@ -1019,7 +1319,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 ]
                 atr_a = sum(trs_a[-14:]) / min(len(trs_a), 14)
                 sl_d = min(90.0, max(45.0, round(atr_a * 1.1)))
-                view_a = state if src_a == "oanda" else {**state, "basis_offset": 0.0}
+                view_a = state if _is_cfd(src_a) else {**state, "basis_offset": 0.0}
                 want_dir = 1 if e20a > e60a else -1
                 # 🌙 낮장 포지션 (하루 1회, 11개월 낮장 승률 60.0% · +3,674만 원 1등: 1H EMA60 + ST)
                 _c_a = float(last_a["close"])
@@ -1086,6 +1386,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
     if not (kst_hhmm >= 2330 or kst_hhmm <= 130):
         return
+    if _risk_locked(state, now_kst):
+        return  # 일일·주간 손실한도 잠금 중: 신규 진입 보류(보유 포지션 추적은 위에서 이미 처리)
     if state.get("last_1h_trade_date") == s_date:
         return
     if state.get("active_signal") is not None or _cl_active():
@@ -1129,7 +1431,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             e20_1h, e60_1h = float(last["ema20"]), float(last["ema60"])
             atr_1h = float(last.get("atr14", 55.0))
             dyn_sl_p = min(90.0, max(45.0, round(atr_1h * 1.1)))
-            view_1h = state if feed_src == "oanda" else {**state, "basis_offset": 0.0}
+            view_1h = state if _is_cfd(feed_src) else {**state, "basis_offset": 0.0}
             if e20_1h > e60_1h and 0.0 < (live_1h - e20_1h) <= 25.0:
                 state["last_1h_prealert_date"] = s_date
                 save_bot_state(state)
@@ -1228,6 +1530,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig_id_1h = str(int(time.time()))
     ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("1h", sig_id_1h))
     log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok)
+    queue_entry_chart(sig_dir, entry, sl, float(state.get("basis_offset", 43.5)), timeframe="60")
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
     state["active_1h_signal"] = {
@@ -1239,12 +1542,30 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
 
 def classify_feed_source(feed_name: str) -> str:
-    return "oanda"
+    return "capitalcom" if "CAPITALCOM" in (feed_name or "").upper() else "oanda"
+
+
+def _is_cfd(source: str) -> bool:
+    """오프셋(HTS 보정)을 그대로 적용해야 하는 CFD 시세인지 (OANDA·CAPITALCOM 모두 해당)."""
+    return (source or "oanda") in ("oanda", "capitalcom")
 
 
 def fetch_latest_price(prefer_source: str | None = None) -> float | None:
     bars_tv = fetch_tv_bars(timeframe="1", count=2)
     return bars_tv[-1]["close"] if bars_tv else None
+
+
+def _live_price_and_range(since_ts: float) -> tuple[float | None, float | None, float | None]:
+    """현재가와 (since_ts 이후 고가·저가)를 1분봉 1회 수집으로 동시에 구한다(기존 2회 호출 병합)."""
+    bars_tv, _src = _tv_fetch_timed("1", 12, TV_SYMBOL)
+    if not bars_tv:
+        return None, None, None
+    cur = float(bars_tv[-1]["close"])
+    cut = since_ts - (since_ts % 60)
+    sel = [b for b in bars_tv if b["dt"].timestamp() >= cut]
+    if not sel:
+        return cur, None, None
+    return cur, max(float(b["high"]) for b in sel), min(float(b["low"]) for b in sel)
 
 
 def fetch_1m_range_since(since_ts: float) -> tuple[float | None, float | None]:
@@ -1302,7 +1623,8 @@ def get_global_bias() -> tuple[str, int, str]:
     return bias, score, ", ".join(details)
 
 
-def compute_indicators(bars: list[dict], vwap_anchor_et: tuple = (9, 30)) -> None:
+def _compute_indicators_py(bars: list[dict], vwap_anchor_et: tuple = (9, 30)) -> None:
+    """기존 순수 파이썬 지표 계산 (NumPy 미설치·오류 시 폴백 / 결과값 기준선)"""
     ema20 = ema60 = None
     k20, k60 = 2.0 / 21.0, 2.0 / 61.0
     cum_pv = cum_vol = 0.0
@@ -1396,6 +1718,194 @@ def compute_indicators(bars: list[dict], vwap_anchor_et: tuple = (9, 30)) -> Non
             ag2 = (gains_2[i - 1] + gains_2[i]) / 2.0
             al2 = (losses_2[i - 1] + losses_2[i]) / 2.0
             bars[i]["rsi2"] = 100.0 - (100.0 / (1.0 + ag2 / al2)) if al2 > 0 else 100.0
+
+
+# ---------- NumPy 가속 경로 (위 순수 파이썬 계산과 값이 같아야 한다) ----------
+_IND_LAST_ENGINE = "python"
+_IND_LAST_MS = 0.0
+
+
+def _compute_indicators_np(bars: list[dict], vwap_anchor_et: tuple = (9, 30)) -> None:
+    """compute_indicators 와 동일한 수식·동일한 연산 순서를 NumPy 배열로 계산한다.
+
+    재귀식(EMA·Wilder ATR/ADX·Supertrend)은 순서를 바꾸면 값이 달라지므로 그대로 두고,
+    배열 연산(TR·DI·VWAP 누적·거래량 창·RSI2)만 벡터화한다. 모든 결과는 마지막에
+    한꺼번에 기록해 중간 예외가 나도 원본이 반쯤 덮이지 않게 한다.
+    """
+    n = len(bars)
+    if np is None or n < 2:
+        raise RuntimeError("numpy path unavailable")
+
+    O = np.array([b["open"] for b in bars], dtype=np.float64)
+    H = np.array([b["high"] for b in bars], dtype=np.float64)
+    L = np.array([b["low"] for b in bars], dtype=np.float64)
+    C = np.array([b["close"] for b in bars], dtype=np.float64)
+    V = np.array([b["volume"] for b in bars], dtype=np.float64)
+    closes = C.tolist()
+    highs = H.tolist()
+    lows = L.tolist()
+
+    # --- EMA20 / EMA60 (재귀식 그대로) ---
+    k20, k60 = 2.0 / 21.0, 2.0 / 61.0
+    ema20 = [0.0] * n
+    ema60 = [0.0] * n
+    e20 = e60 = closes[0]
+    ema20[0] = ema60[0] = closes[0]
+    for i in range(1, n):
+        c = closes[i]
+        e20 = c * k20 + e20 * (1.0 - k20)
+        e60 = c * k60 + e60 * (1.0 - k60)
+        ema20[i] = e20
+        ema60[i] = e60
+
+    # --- VWAP: ET 앵커(기본 09:30) 기준 날짜별 누적 ---
+    anchor = tuple(vwap_anchor_et)
+    tp = (H + L + C) / 3.0
+    dst_cache: dict = {}
+    day_keys: list = []
+    for b in bars:
+        utc = b["dt"].astimezone(timezone.utc)
+        et = utc - timedelta(hours=5)
+        d = et.date()
+        flag = dst_cache.get(d)
+        if flag is None:
+            flag = dst_cache[d] = us_dst_on_date(d)
+        if flag:
+            et = utc - timedelta(hours=4)
+        d = et.date()
+        day_keys.append(d if (et.hour, et.minute) >= anchor else d - timedelta(days=1))
+
+    pv = (tp * V).tolist()
+    vv = V.tolist()
+    cum_pv = [0.0] * n
+    cum_vol = [0.0] * n
+    cp = cv = 0.0
+    for i in range(n):
+        if i == 0 or day_keys[i] != day_keys[i - 1]:
+            cp = cv = 0.0
+        cp += pv[i]
+        cv += vv[i]
+        cum_pv[i] = cp
+        cum_vol[i] = cv
+    cum_pv_a = np.array(cum_pv, dtype=np.float64)
+    cum_vol_a = np.array(cum_vol, dtype=np.float64)
+    safe_cv = np.where(cum_vol_a > 0, cum_vol_a, 1.0)
+    vwap = np.where(cum_vol_a > 0, cum_pv_a / safe_cv, C)
+
+    # --- TR / Wilder ATR14 / DI / ADX14 ---
+    tr = np.zeros(n)
+    tr[1:] = np.maximum.reduce([H[1:] - L[1:], np.abs(H[1:] - C[:-1]), np.abs(L[1:] - C[:-1])])
+    up = np.zeros(n)
+    dn = np.zeros(n)
+    up[1:] = H[1:] - H[:-1]
+    dn[1:] = L[:-1] - L[1:]
+    p_dm = np.where((up > dn) & (up > 0), up, 0.0)
+    m_dm = np.where((dn > up) & (dn > 0), dn, 0.0)
+
+    tr_l = tr.tolist()
+    p_l = p_dm.tolist()
+    m_l = m_dm.tolist()
+    atr_arr = [0.0] * n
+    adx_arr = [20.0] * n
+    atr_val = pda = mda = adx_val = None
+    atr_arr[0] = highs[0] - lows[0]
+    for i in range(1, n):
+        if atr_val is None:
+            atr_val, pda, mda = tr_l[i], p_l[i], m_l[i]
+        else:
+            atr_val = (atr_val * 13 + tr_l[i]) / 14.0
+            pda = (pda * 13 + p_l[i]) / 14.0
+            mda = (mda * 13 + m_l[i]) / 14.0
+        p_di = 100.0 * (pda / atr_val) if atr_val > 0 else 0.0
+        m_di = 100.0 * (mda / atr_val) if atr_val > 0 else 0.0
+        dx = 100.0 * abs(p_di - m_di) / (p_di + m_di) if (p_di + m_di) > 0 else 0.0
+        adx_val = dx if adx_val is None else (adx_val * 13 + dx) / 14.0
+        adx_arr[i] = adx_val
+        atr_arr[i] = atr_val
+
+    # --- avg_vol: 직전 최대 20봉 중 큰 3개를 뺀 평균 ---
+    idx = np.arange(n)[:, None] - 20 + np.arange(20)[None, :]
+    valid = idx >= 0
+    window_vals = V[np.clip(idx, 0, n - 1)]
+    Vw = np.where(valid, window_vals, np.nan)
+    Vs = np.sort(Vw, axis=1)  # 오름차순 정렬(합산 순서를 파이썬과 동일하게 유지), NaN은 뒤로
+    ks = valid.sum(axis=1)
+    m_trim = np.where(ks > 5, ks - 3, ks)
+    safe_m = np.maximum(m_trim, 1)
+    cum_w = np.cumsum(Vs, axis=1)
+    take = np.maximum(m_trim - 1, 0)
+    sums = np.take_along_axis(cum_w, take[:, None], axis=1)[:, 0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        avg_vol = np.where(ks > 0, sums / safe_m, 0.0)
+
+    # --- Supertrend(10, 3.0) ---
+    pcs = np.empty(n)
+    pcs[0] = O[0]
+    pcs[1:] = C[:-1]
+    tr_st = np.maximum.reduce([H - L, np.abs(H - pcs), np.abs(L - pcs)]).tolist()
+    st_dir = [1] * n
+    f_up = [0.0] * n
+    f_dn = [0.0] * n
+    for i in range(n):
+        win = tr_st[max(0, i - 9): i + 1]
+        atr10 = sum(win) / min(len(win), 10)
+        hl2 = (highs[i] + lows[i]) / 2.0
+        b_up = hl2 + 3.0 * atr10
+        b_dn = hl2 - 3.0 * atr10
+        if i == 0:
+            f_up[i], f_dn[i], st_dir[i] = b_up, b_dn, 1
+        else:
+            f_up[i] = b_up if (b_up < f_up[i - 1] or closes[i - 1] > f_up[i - 1]) else f_up[i - 1]
+            f_dn[i] = b_dn if (b_dn > f_dn[i - 1] or closes[i - 1] < f_dn[i - 1]) else f_dn[i - 1]
+            if st_dir[i - 1] == 1:
+                st_dir[i] = -1 if closes[i] < f_dn[i] else 1
+            else:
+                st_dir[i] = 1 if closes[i] > f_up[i] else -1
+
+    # --- Larry Connors RSI(2) ---
+    d2 = np.zeros(n)
+    d2[1:] = C[1:] - C[:-1]
+    gains = np.maximum(d2, 0.0)
+    losses = np.maximum(-d2, 0.0)
+    rsi2 = np.full(n, 50.0)
+    if n > 2:
+        ag = (gains[1:-1] + gains[2:]) / 2.0
+        al = (losses[1:-1] + losses[2:]) / 2.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rr = 100.0 - (100.0 / (1.0 + ag / al))
+        rsi2[2:] = np.where(al > 0, rr, 100.0)
+
+    # --- 결과 기록 ---
+    vwap_l = vwap.tolist()
+    avg_l = avg_vol.tolist()
+    rsi_l = rsi2.tolist()
+    for i, b in enumerate(bars):
+        b["ema20"] = ema20[i]
+        b["ema60"] = ema60[i]
+        b["vwap"] = vwap_l[i]
+        b["adx"] = adx_arr[i]
+        b["avg_vol"] = avg_l[i]
+        b.setdefault("atr14", atr_arr[i])
+        b["supertrend_dir"] = st_dir[i]
+        b["rsi2"] = rsi_l[i]
+
+
+def compute_indicators(bars: list[dict], vwap_anchor_et: tuple = (9, 30)) -> None:
+    """지표 계산 진입점 — NumPy가 있으면 가속 경로, 없거나 실패하면 순수 파이썬."""
+    global _IND_LAST_ENGINE, _IND_LAST_MS
+    if np is not None and INDICATOR_ENGINE != "python" and len(bars) >= 2:
+        t0 = time.perf_counter()
+        try:
+            _compute_indicators_np(bars, vwap_anchor_et)
+            _IND_LAST_ENGINE = "numpy"
+            _IND_LAST_MS = (time.perf_counter() - t0) * 1000.0
+            return
+        except Exception as exc:
+            print(f"[지표 엔진] NumPy 경로 실패 → 순수 파이썬 폴백: {exc}")
+    t0 = time.perf_counter()
+    _compute_indicators_py(bars, vwap_anchor_et)
+    _IND_LAST_ENGINE = "python"
+    _IND_LAST_MS = (time.perf_counter() - t0) * 1000.0
 
 
 def get_pivot_and_swing_levels(bars: list[dict], upto_idx: int | None = None) -> tuple[dict | None, list[float], list[float]]:
@@ -1790,19 +2300,58 @@ def in_trading_window(now_kst: datetime) -> bool:
     return kst_hhmm >= 2335 or kst_hhmm <= 100
 
 
+def _ema_dir_from_closes(closes: list[float]) -> int | None:
+    """EMA20/60 방향(+1/-1) — 15m·1H·4H 정렬 판정 공통 계산."""
+    e20 = e60 = None
+    for c in closes:
+        c = float(c)
+        e20 = c if e20 is None else c * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
+        e60 = c if e60 is None else c * (2.0 / 61.0) + e60 * (1.0 - 2.0 / 61.0)
+    if e20 is None or e60 is None:
+        return None
+    return 1 if e20 > e60 else -1
+
+
+def _m15_ok_from_bars(b15: list[dict], want: int) -> bool:
+    if b15 and len(b15) >= 65:
+        d = _ema_dir_from_closes([b["close"] for b in b15[:-1]])
+        return d is not None and d == want
+    return False
+
+
+def _h4_ok_from_yahoo(b30: list[dict], want: int) -> bool:
+    if not b30 or len(b30) < 100:
+        return False
+    buckets: dict = {}
+    for b in b30:
+        dt = b["dt"]
+        bm = ((dt.hour * 60 + dt.minute) // 240) * 240
+        k = dt.replace(hour=bm // 60, minute=bm % 60, second=0, microsecond=0)
+        if k not in buckets:
+            buckets[k] = {"dt": k, "close": b["close"]}
+        else:
+            buckets[k]["close"] = b["close"]
+    b4h = sorted(buckets.values(), key=lambda x: x["dt"])[:-1]  # 진행 중인 4H 버킷 제외
+    if len(b4h) >= 62:
+        d = _ema_dir_from_closes([b["close"] for b in b4h])
+        return d is not None and d == want
+    return False
+
+
+def _htf_ok_from_bars(b1h: list[dict], b30: list[dict], want: int) -> tuple[bool, bool]:
+    h1_ok = False
+    if b1h and len(b1h) >= 65:
+        d = _ema_dir_from_closes([b["close"] for b in b1h[:-1]])  # 진행 중인 1H봉 제외
+        h1_ok = d is not None and d == want
+    return h1_ok, _h4_ok_from_yahoo(b30, want)
+
+
 def get_15m_alignment(raw_dir: str) -> bool:
     """15분봉 20/60EMA 방향이 진입 방향과 일치하는지 반환 (승률 60.9% · PF 4.98 등급 기준)"""
     want = 1 if raw_dir == "LONG" else -1
     try:
         b15 = fetch_tv_bars(timeframe="15", count=80)
-        if b15 and len(b15) >= 65:
-            e20 = e60 = None
-            for b in b15[:-1]:
-                c = b["close"]
-                e20 = c if e20 is None else c * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
-                e60 = c if e60 is None else c * (2.0 / 61.0) + e60 * (1.0 - 2.0 / 61.0)
-            if e20 is not None and e60 is not None:
-                return (1 if e20 > e60 else -1) == want
+        return _m15_ok_from_bars(b15 or [], want)
     except Exception:
         pass
     return False
@@ -1815,44 +2364,71 @@ def get_htf_alignment(raw_dir: str) -> tuple[bool, bool]:
     try:
         b1h, _ = fetch_1h_bars()
         if len(b1h) >= 65:
-            e20 = e60 = None
-            for b in b1h[:-1]:  # 진행 중인 1H봉 제외
-                c = b["close"]
-                e20 = c if e20 is None else c * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
-                e60 = c if e60 is None else c * (2.0 / 61.0) + e60 * (1.0 - 2.0 / 61.0)
-            h1_ok = (1 if e20 > e60 else -1) == want
+            h1_ok, _ = _htf_ok_from_bars(b1h, [], want)
     except Exception:
         pass
     try:
         b30 = fetch_yahoo_bars("60m", 30)
-        if len(b30) >= 100:
-            buckets = {}
-            for b in b30:
-                dt = b["dt"]
-                bm = ((dt.hour * 60 + dt.minute) // 240) * 240
-                k = dt.replace(hour=bm // 60, minute=bm % 60, second=0, microsecond=0)
-                if k not in buckets:
-                    buckets[k] = {"dt": k, "close": b["close"]}
-                else:
-                    buckets[k]["close"] = b["close"]
-            b4h = sorted(buckets.values(), key=lambda x: x["dt"])[:-1]  # 진행 중인 4H 버킷 제외
-            if len(b4h) >= 62:
-                e20 = e60 = None
-                for b in b4h:
-                    c = b["close"]
-                    e20 = c if e20 is None else c * (2.0 / 21.0) + e20 * (1.0 - 2.0 / 21.0)
-                    e60 = c if e60 is None else c * (2.0 / 61.0) + e60 * (1.0 - 2.0 / 61.0)
-                h4_ok = (1 if e20 > e60 else -1) == want
+        h4_ok = _h4_ok_from_yahoo(b30, want)
     except Exception:
         pass
     return h1_ok, h4_ok
 
 
-def fetch_nq_basis_offset(fallback: float = 38.5, price_source: str | None = None) -> float:
-    """TradingView CME_MINI:NQ1! vs OANDA:NAS100USD 동일 시각 1분봉 15개 중앙값으로 자동 보정"""
+def _alignment_bundle(raw_dir: str) -> tuple[bool, bool, bool, float | None]:
+    """1H·4H·15M 정렬과 현재가를 병렬 수집으로 한 번에 계산한다.
+
+    반환: (h1_ok, h4_ok, m15_ok, 현재가) — 각 값은 기존 get_htf_alignment/get_15m_alignment 와 동일 계산.
+    """
+    want = 1 if raw_dir == "LONG" else -1
+    b1h: list = []
+    b15: list = []
+    b1m: list = []
+    b30: list = []
     try:
-        cme = fetch_tv_bars(timeframe="1", count=15, symbol=(_CFG.get("NQ_BASIS_SYMBOL") or "CME_MINI:NQ1!"))
-        oanda = fetch_tv_bars(timeframe="1", count=30, symbol=TV_SYMBOL)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="align") as ex:
+            f_1h = ex.submit(_tv_fetch_timed, "60", 150, TV_SYMBOL)
+            f_15 = ex.submit(_tv_fetch_timed, "15", 80, TV_SYMBOL)
+            f_1m = ex.submit(_tv_fetch_timed, "1", 2, TV_SYMBOL)
+            f_4h = ex.submit(fetch_yahoo_bars, "60m", 30)
+            for fut, key in ((f_1h, "1h"), (f_15, "15m"), (f_1m, "1m")):
+                try:
+                    got = fut.result()
+                except Exception:
+                    got = None
+                bars = got[0] if isinstance(got, tuple) else got
+                if key == "1h":
+                    b1h = bars or []
+                elif key == "15m":
+                    b15 = bars or []
+                else:
+                    b1m = bars or []
+            try:
+                b30 = f_4h.result() or []
+            except Exception:
+                b30 = []
+    except Exception as exc:
+        print(f"[정렬 병렬수집 오류] {exc}")
+    h1_ok, h4_ok = _htf_ok_from_bars(b1h, b30, want)
+    m15_ok = _m15_ok_from_bars(b15, want)
+    live = float(b1m[-1]["close"]) if b1m else None
+    return h1_ok, h4_ok, m15_ok, live
+
+
+def fetch_nq_basis_offset(fallback: float = 38.5, price_source: str | None = None) -> float:
+    """TradingView CME_MINI:NQ1! vs 현재 사용 중인 CFD(NAS100) 동일 시각 1분봉 중앙값 자동 보정
+
+    두 시세를 병렬로 받아 대기 시간을 줄이고, OANDA 장애로 CAPITALCOM를 쓰는 중이면
+    그 심볼 기준으로 오프셋을 다시 계산해 HTS 가격 표시가 틀어지지 않게 한다.
+    """
+    cfd = _ACTIVE_CFD_SYMBOL or TV_SYMBOL
+    try:
+        res = _parallel_tv([
+            ("1", 15, (_CFG.get("NQ_BASIS_SYMBOL") or "CME_MINI:NQ1!")),
+            ("1", 30, cfd),
+        ])
+        cme = res[0][0]
+        oanda = res[1][0]
         if cme and oanda:
             o_map = {b["dt"]: b["close"] for b in oanda}
             diffs_m = [round_tick(b["close"] - o_map[b["dt"]]) for b in cme if b["dt"] in o_map]
@@ -1860,7 +2436,7 @@ def fetch_nq_basis_offset(fallback: float = 38.5, price_source: str | None = Non
             if diffs_m:
                 diffs_m.sort()
                 return round_tick(diffs_m[len(diffs_m) // 2])
-        print("[오프셋] 유효한 CME/OANDA 매칭 봉이 없어 이전 값 유지")
+        print("[오프셋] 유효한 CME/CFD 매칭 봉이 없어 이전 값 유지")
     except Exception as exc:
         print(f"[오프셋 오류] {exc}")
     return fallback
@@ -1868,6 +2444,275 @@ def fetch_nq_basis_offset(fallback: float = 38.5, price_source: str | None = Non
 
 def to_hts(price: float, state: dict) -> int:
     return int(round(float(price) + float(state.get("basis_offset", 43.5))))
+
+
+# ==================== 실현손익 집계 · 서킷브레이커 · 텔레그램 요약 ====================
+PT_KRW = 20 * USD_KRW          # NQ 1계약 1pt = 26,800원 (1계약 고정 원칙)
+CL_USD_KRW = 1_340_000         # CL 1계약 $1.00 = 134만 원 (cl_signal_bot.DOLLAR_KRW 와 동일)
+
+
+def _week_start(now: datetime) -> datetime:
+    d = now.date() - timedelta(days=now.weekday())
+    return datetime(d.year, d.month, d.day, tzinfo=KST)
+
+
+def _sess_date_str(now: datetime) -> str:
+    return (now - timedelta(hours=6)).date().isoformat()
+
+
+def _read_exit_rows(path: str | None = None) -> list[dict]:
+    """실전 매매일지(trade_log.csv)에서 실제 손익이 난 청산 행만 읽는다."""
+    path = path or TRADE_LOG_FILE
+    if not os.path.exists(path):
+        alt = os.path.join(BASE_DIR, "logs", "trade_log.csv")   # 저장소에 함께 올라온 사본
+        if os.path.exists(alt):
+            path = alt
+    rows: list[dict] = []
+    if not os.path.exists(path):
+        return rows
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                ev = (row.get("event") or "").strip().upper()
+                if ev not in ("EXIT", "1H_EXIT", "EOD_EXIT"):
+                    continue
+                try:
+                    ts = datetime.strptime((row.get("timestamp_kst") or "")[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+                    pnl = float(row.get("pnl_pts") or 0.0)
+                except Exception:
+                    continue
+                rows.append({"ts": ts, "pnl": pnl, "event": ev, "dir": row.get("direction", "")})
+    except Exception as exc:
+        print(f"[매매일지 읽기 오류] {exc}")
+    return rows
+
+
+def _read_cl_exit_rows() -> list[dict]:
+    path = os.path.join(BASE_DIR, "logs", "cl_trade_log.csv")
+    rows: list[dict] = []
+    if not os.path.exists(path):
+        return rows
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                if (row.get("event") or "").strip().upper() != "EXIT":
+                    continue
+                try:
+                    ts = datetime.strptime((row.get("timestamp_kst") or "")[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+                    pnl = float(row.get("pnl_usd") or 0.0)
+                except Exception:
+                    continue
+                rows.append({"ts": ts, "pnl": pnl})
+    except Exception:
+        pass
+    return rows
+
+
+def _read_paper_exit_rows() -> list[dict]:
+    path = os.path.join(BASE_DIR, "logs", "paper_trades.csv")
+    rows: list[dict] = []
+    if not os.path.exists(path):
+        return rows
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    ts = datetime.strptime((row.get("closed_at") or "")[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+                    krw = int(float(row.get("pnl_krw") or 0))
+                except Exception:
+                    continue
+                rows.append({"ts": ts, "pnl": krw})
+    except Exception:
+        pass
+    return rows
+
+
+def _agg(rows: list[dict], krw_per_unit: float) -> dict:
+    n = len(rows)
+    w = sum(1 for r in rows if float(r["pnl"]) > 0)
+    total = sum(float(r["pnl"]) for r in rows)
+    return {"n": n, "w": w, "l": n - w, "pts": round(total, 2), "krw": int(round(total * krw_per_unit))}
+
+
+def _split_day_week(rows: list[dict], now: datetime) -> tuple[list[dict], list[dict]]:
+    sess = _sess_date_str(now)
+    wk = _week_start(now - timedelta(hours=6))
+    day_rows = [r for r in rows if r["ts"].date().isoformat() == sess]
+    wk_rows = [r for r in rows if r["ts"] >= wk]
+    return day_rows, wk_rows
+
+
+def realized_summary(now: datetime) -> dict:
+    rows = _read_exit_rows()
+    day_rows, wk_rows = _split_day_week(rows, now)
+    return {"day": _agg(day_rows, PT_KRW), "week": _agg(wk_rows, PT_KRW)}
+
+
+def _risk_locked(state: dict, now: datetime) -> bool:
+    """일일·주간 손실한도 잠금 상태 (지난 세션·지난 주의 잠금은 자동으로 풀린다)."""
+    if state.get("risk_lock_day") == _sess_date_str(now):
+        return True
+    return state.get("risk_lock_week") == _week_start(now - timedelta(hours=6)).date().isoformat()
+
+
+def check_loss_circuit(state: dict, now: datetime) -> None:
+    """일일·주간 누적 실현손실이 기준선을 넘으면 경보 + 신규 진입 잠금.
+
+    보유 포지션 추적(본절·트레일링·손절 알림)은 그대로 계속한다.
+    기준선: DAILY_LOSS_LIMIT_KRW(기본 100만원) / WEEKLY_LOSS_LIMIT_KRW(기본 300만원)
+    """
+    try:
+        s = realized_summary(now)
+    except Exception as exc:
+        print(f"[서킷브레이커 집계 오류] {exc}")
+        return
+    sess = _sess_date_str(now)
+    wk_key = _week_start(now - timedelta(hours=6)).date().isoformat()
+    changed = False
+    if DAILY_LOSS_LIMIT_KRW > 0 and s["day"]["krw"] <= -DAILY_LOSS_LIMIT_KRW and state.get("circuit_day") != sess:
+        state["circuit_day"] = sess
+        state["risk_lock_day"] = sess
+        changed = True
+        a = s["day"]
+        send_reliable(
+            "🛑 [서킷브레이커 · 일일 손실 한도 도달]\n"
+            f"• 오늘 실현손익: {a['krw']:+,d}원 ({a['pts']:+.2f}pt) · {a['n']}전 {a['w']}승 {a['l']}패\n"
+            f"• 한도: -{DAILY_LOSS_LIMIT_KRW:,}원\n"
+            "• 신규 진입을 자동 잠갔습니다. 보유 포지션은 계속 추적합니다.\n"
+            "• 해제: /잠금해제 (다음 세션 06:00에 자동 해제)",
+            state,
+        )
+    if WEEKLY_LOSS_LIMIT_KRW > 0 and s["week"]["krw"] <= -WEEKLY_LOSS_LIMIT_KRW and state.get("circuit_week") != wk_key:
+        state["circuit_week"] = wk_key
+        state["risk_lock_week"] = wk_key
+        changed = True
+        a = s["week"]
+        send_reliable(
+            "🛑 [서킷브레이커 · 주간 손실 한도 도달]\n"
+            f"• 이번 주 실현손익: {a['krw']:+,d}원 ({a['pts']:+.2f}pt) · {a['n']}전 {a['w']}승 {a['l']}패\n"
+            f"• 한도: -{WEEKLY_LOSS_LIMIT_KRW:,}원\n"
+            "• 이번 주 신규 진입을 잠갔습니다. 이번 주는 쉬어가는 게 맞습니다.\n"
+            "• 해제: /잠금해제 (다음 주 월요일 06:00에 자동 해제)",
+            state,
+        )
+    if changed:
+        save_bot_state(state)
+
+
+def _fmt_settle(a: dict, unit: str = "pt") -> str:
+    """unit: "pt"(NQ 포인트+원) / "krw"(모의: 원화만) / "$"(오일: 달러+원)"""
+    if a["n"] == 0:
+        return "기록 없음"
+    wr = a["w"] / a["n"] * 100.0
+    if unit == "$":
+        return f"{a['n']}전 {a['w']}승 {a['l']}패 ({wr:.1f}%) · {a['pts']:+.2f}$ · {a['krw']:+,d}원"
+    if unit == "krw":
+        return f"{a['n']}전 {a['w']}승 {a['l']}패 ({wr:.1f}%) · {a['krw']:+,d}원"
+    return f"{a['n']}전 {a['w']}승 {a['l']}패 ({wr:.1f}%) · {a['pts']:+.2f}pt · {a['krw']:+,d}원"
+
+
+def build_settlement_message(now: datetime) -> str:
+    """텔레그램 /결산 — 오늘·이번 주 실전(trade_log) + 모의(paper_trades) 원화 손익·승률."""
+    try:
+        real = realized_summary(now)
+    except Exception as exc:
+        real = {"day": {"n": 0, "w": 0, "l": 0, "pts": 0.0, "krw": 0}, "week": {"n": 0, "w": 0, "l": 0, "pts": 0.0, "krw": 0}}
+        print(f"[결산 오류] {exc}")
+    try:
+        prows = _read_paper_exit_rows()
+        pd, pw = _split_day_week(prows, now)
+        paper = {"day": _agg(pd, 1.0), "week": _agg(pw, 1.0)}
+    except Exception:
+        paper = {"day": {"n": 0, "w": 0, "l": 0, "pts": 0.0, "krw": 0}, "week": {"n": 0, "w": 0, "l": 0, "pts": 0.0, "krw": 0}}
+    lines = [
+        "📊 [결산 · 오늘 / 이번 주]",
+        "■ 실전 (NQ 1계약 · 1pt = 26,800원)",
+        f"• 오늘: {_fmt_settle(real['day'])}",
+        f"• 이번 주(월~): {_fmt_settle(real['week'])}",
+        "■ 모의투자",
+        f"• 오늘: {_fmt_settle(paper['day'], 'krw')}",
+        f"• 이번 주: {_fmt_settle(paper['week'], 'krw')}",
+    ]
+    try:
+        crows = _read_cl_exit_rows()
+        if crows:
+            cd, cw = _split_day_week(crows, now)
+            lines.append("🛢️ 오일(참고)")
+            lines.append(f"• 오늘: {_fmt_settle(_agg(cd, CL_USD_KRW), '$')}")
+            lines.append(f"• 이번 주: {_fmt_settle(_agg(cw, CL_USD_KRW), '$')}")
+    except Exception:
+        pass
+    return "\n".join(lines)
+
+
+def build_oil_message(now: datetime) -> str:
+    """텔레그램 /오일 — WTI 시세·오프셋·보유/대기·EIA 회피 여부."""
+    try:
+        import cl_signal_bot
+        s = cl_signal_bot.status_snapshot(fetch_tv_bars, now)
+    except Exception as exc:
+        return f"⚠️ 오일 상태 조회 실패: {exc}"
+    off = float(s.get("offset", 0.0))
+    lines = ["🛢️ [오일(CL) 현재 상태]"]
+    if s.get("price") is None:
+        lines.append(f"• WTI 시세: 조회 실패 (오프셋 {off:+.2f}$)")
+    else:
+        lines.append(f"• WTI 시세: {float(s['price']) + off:.2f} (HTS 기준 · 오프셋 {off:+.2f}$)")
+    p = s.get("pos")
+    if not p:
+        lines.append("• 포지션: 없음 (신규 신호 대기)")
+    else:
+        stt = "지정가 대기" if p.get("status") == "PENDING" else "보유 중"
+        side = "🟢 롱" if p.get("dir") == "LONG" else "🔴 숏"
+        lines.append(f"• 포지션: {stt} {side} · 진입 {p['ep'] + off:.2f} · 손절 {p['sl'] + off:.2f}")
+        if p.get("reason"):
+            lines.append(f"  └ 사유: {p['reason']}")
+    lines.append(f"• 오늘 손실: {s.get('daily_losses', 0)}/2회 (2회면 당일 중단)")
+    w0, w1 = s.get("window", (2200, 130))
+    lines.append(f"• 신규 진입 창: {'열림 ✅' if s.get('in_window') else '닫힘'} ({w0:04d}~{w1:04d} KST)")
+    lines.append(f"• EIA 회피: {'⛔ 회피 중 (수 10:30 ET 전후)' if s.get('eia_avoid') else '정상'}")
+    if s.get("last_5m_bar"):
+        lines.append(f"• 마지막 5분봉 판정: {str(s['last_5m_bar'])[11:16]}")
+    return "\n".join(lines)
+
+
+def build_status_message(state: dict, cached_bias: tuple) -> str:
+    """텔레그램 /상태 — 포지션·증거금·오프셋 + 시세 지연시간·사용 소스·지표 엔진."""
+    plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
+    h = _health_summary()
+    # /상태는 나스닥(NQ) 시세 기준으로 표시한다 (오일 조회에 마지막으로 쓴 심볼이 섞이지 않게)
+    info = (h["by_symbol"] or {}).get(TV_SYMBOL)
+    if info:
+        src = info.get("src") or TV_SYMBOL
+        mode = "자동 백업" if src != TV_SYMBOL else "실시간"
+        last_ms = info.get("ms")
+        bar_age = info.get("bar_age")
+    else:
+        src = f"{TV_SYMBOL} · 아직 수신 전"
+        mode = "실시간"
+        last_ms = None
+        bar_age = None
+    ms_txt = "-" if last_ms is None else f"{last_ms:.0f}ms"
+    p50_txt = f" / 평균 {h['p50_ms']:.0f}ms" if h["p50_ms"] else ""
+    age_txt = "-" if bar_age is None else f"{bar_age}초 전"
+    eng = ("NumPy 가속" if _IND_LAST_ENGINE == "numpy" else "순수 파이썬") + (f" ({_IND_LAST_MS:.1f}ms)" if _IND_LAST_MS > 0 else "")
+    lines = [
+        "📊 [현재 봇 상태]",
+        f"• 시세 출처: TradingView {mode} ({src})",
+        f"• 시세 지연: {ms_txt}{p50_txt} · 최신봉 {age_txt}",
+        f"• 지표 엔진: {eng}",
+        f"• 설정 증거금: {state['margin_krw']:,}원",
+        f"• 적용 기법 모드: {plan['mode_name']}",
+        f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약",
+        f"• 1회 손절(-25pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)",
+        f"• 선물 가격 보정: {float(state.get('basis_offset', 0.0)):+.2f}pt (HTS 기준)",
+        f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}",
+        f"• 금일 거래: {state.get('trades_today', 0)}/{MAX_TRADES_PER_DAY} | 흐름: {cached_bias[0]}",
+    ]
+    if _risk_locked(state, datetime.now(KST)):
+        lines.append("• 🛑 손실한도 잠금 중 — 해제: /잠금해제")
+    return "\n".join(lines)
+
 
 
 
@@ -2048,16 +2893,17 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
 
 def main() -> None:
     print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
+    start_bg_worker()  # 텔레그램 파일·차트 전송용 백그라운드 워커
     state = load_bot_state()
     if state.get("active_signal") is None and state.get("active_1h_signal") is None:
         try:
             _, init_feed = fetch_5m_bars()
             init_src = classify_feed_source(init_feed)
             state["price_source"] = init_src
-            if init_src in ("gosutop", "yahoo"):
+            if not _is_cfd(init_src):
                 state["basis_offset"] = 0.0
             elif not state.get("manual_offset", False):
-                state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+                state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source=init_src)
             save_bot_state(state)
         except Exception as exc:
             print(f"[부팅 시세 초기화 오류] {exc}")
@@ -2089,14 +2935,24 @@ def main() -> None:
             state["trade_date"] = today
             save_bot_state(state)
 
+        # 일일·주간 손실 한도 서킷브레이커 (기준선 초과 시 경보 + 신규 진입 잠금)
+        try:
+            check_loss_circuit(state, now)
+        except Exception as exc:
+            print(f"[서킷브레이커 오류] {exc}")
+
+        # OANDA 끊김→CAPITALCOM 전환/복구 같은 시세 이벤트 알림
+        for _ev in take_feed_events():
+            send_reliable(_ev, state)
+
         if (now - last_offset_refresh).total_seconds() >= 15:
             if state.get("active_signal") is None and state.get("active_1h_signal") is None and not state.get("manual_offset", False):
                 try:
-                    cur_src = state.get("price_source", "gosutop")
-                    if cur_src in ("gosutop", "yahoo"):
+                    cur_src = state.get("price_source", "oanda")
+                    if not _is_cfd(cur_src):
                         state["basis_offset"] = 0.0
                     else:
-                        new_off = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+                        new_off = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source=cur_src)
                         if abs(new_off - float(state.get("basis_offset", 43.5))) >= 0.25:
                             if abs(new_off - float(state.get("basis_offset", 43.5))) >= 25.0:
                                 send_reliable(f"⚠️ [오프셋 급변] {float(state.get('basis_offset', 43.5)):+.1f} → {new_off:+.1f}pt\n롤오버/월물 불일치 가능 — HTS 가격과 대조 후 사용하세요.", state)
@@ -2113,28 +2969,27 @@ def main() -> None:
                     _, cur_feed = fetch_5m_bars()
                     cur_src = classify_feed_source(cur_feed)
                     state["price_source"] = cur_src
-                    if cur_src in ("gosutop", "yahoo"):
+                    if not _is_cfd(cur_src):
                         state["basis_offset"] = 0.0
                     elif not state.get("manual_offset", False):
-                        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+                        state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source=cur_src)
                     save_bot_state(state)
                 except Exception as exc:
                     print(f"[시세 갱신 오류] {exc}")
             last_bias_refresh = now
 
         if now.hour == 6 and 5 <= now.minute <= 20 and state.get("last_log_sync_date") != today:
-            ok_log, _ = send_trade_log_telegram(f"📄 [{today}] 간밤 매매 로그 (trade_log.csv)")
-            if _CFG.get("GITHUB_TOKEN"):
-                upload_trade_log_github()
-            if ok_log:
-                state["last_log_sync_date"] = today
-                save_bot_state(state)
+            # 파일 전송·GitHub 업로드는 백그라운드 워커에 넘겨 감시 루프를 막지 않는다
+            enqueue_bg(_log_sync_job, f"📄 [{today}] 간밤 매매 로그 (trade_log.csv)", bool(_CFG.get("GITHUB_TOKEN")))
+            state["last_log_sync_date"] = today
+            save_bot_state(state)
 
         if now.hour == 1 and 5 <= now.minute <= 20 and state.get("last_hb_date") != today:
             state["last_hb_date"] = today
             send_reliable(
                 f"🫀 [야간 점검] 5분봉 신호 {int(state.get('trades_today', 0))}건 · 손절 {int(state.get('daily_losses', 0))}회 · "
-                f"시세 성공 {_TV_STATS['ok']}/실패 {_TV_STATS['fail']} · 오프셋 {float(state.get('basis_offset', 0.0)):+.1f}pt",
+                f"시세 성공 {_TV_STATS['ok']}/실패 {_TV_STATS['fail']} · 지연 {(_health_summary()['last_ms'] or 0):.0f}ms · "
+                f"오프셋 {float(state.get('basis_offset', 0.0)):+.1f}pt",
                 state,
             )
             _TV_STATS["ok"] = _TV_STATS["fail"] = 0
@@ -2149,7 +3004,7 @@ def main() -> None:
             import cl_signal_bot
             cl_signal_bot.run_cl_cycle(
                 now, fetch_tv_bars, compute_indicators, lambda m: send_reliable(m, state),
-                block_new=bool(EXCLUSIVE_NQ_CL and (state.get("active_signal") or state.get("active_1h_signal"))),
+                block_new=bool((EXCLUSIVE_NQ_CL and (state.get("active_signal") or state.get("active_1h_signal"))) or _risk_locked(state, now)),
             )
         except Exception as exc:
             print(f"[오일 봇 오류] {exc}")
@@ -2202,11 +3057,14 @@ def main() -> None:
                     save_bot_state(state)
                     continue
 
-                cur_p = fetch_latest_price(prefer_source=active_signal.get("source"))
-                ext_hi = ext_lo = None
-                if cur_p is not None and active_signal.get("status", "OPEN") != "PENDING":
-                    ext_hi, ext_lo = fetch_1m_range_since(float(active_signal.get("last_chk", time.time() - 60.0)))
-                    active_signal["last_chk"] = time.time()
+                if active_signal.get("status", "OPEN") != "PENDING":
+                    # 보유 중: 현재가 + 직전 확인 이후 고저를 1회 수집으로 함께 처리
+                    cur_p, ext_hi, ext_lo = _live_price_and_range(float(active_signal.get("last_chk", time.time() - 60.0)))
+                    if cur_p is not None:
+                        active_signal["last_chk"] = time.time()
+                else:
+                    cur_p = fetch_latest_price(prefer_source=active_signal.get("source"))
+                    ext_hi = ext_lo = None
                 src_label = "고수탑" if active_signal.get("source") == "gosutop" else "TradingView"
                 if cur_p is None:
                     tv_fail_count += 1
@@ -2380,7 +3238,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[신호 추적 오류] {exc}")
 
-        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2 and state.get("active_1h_signal") is None and not _cl_active():
+        elif in_trading_window(now) and trades_today < MAX_TRADES_PER_DAY and int(state.get("daily_losses", 0)) < 2 and state.get("active_1h_signal") is None and not _cl_active() and not _risk_locked(state, now):
             try:
                 plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
                 sig = evaluate_market(now, cached_bias, vol_mult=plan["vol_mult"])
@@ -2390,7 +3248,7 @@ def main() -> None:
                         state["last_5m_prealert_bar"] = pre_sig.get("bar_time", "")
                         save_bot_state(state)
                         p_src = classify_feed_source(pre_sig.get("feed", ""))
-                        p_view = state if (p_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
+                        p_view = state if (_is_cfd(p_src) or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
                         p_lim = pre_sig.get("limit_override") or (round_tick(pre_sig["entry"] - 10.0) if pre_sig["raw_dir"] == "LONG" else round_tick(pre_sig["entry"] + 10.0))
                         send_reliable(
                             f"👀 [5분봉 마감 1분 전 · 호가창 준비만! (선진입 금지)]\n"
@@ -2403,15 +3261,16 @@ def main() -> None:
                     sig_src = classify_feed_source(sig.get("feed", ""))
                     if state.get("active_1h_signal") is None:
                         state["price_source"] = sig_src
-                        if sig_src in ("gosutop", "yahoo"):
+                        if not _is_cfd(sig_src):
                             state["basis_offset"] = 0.0
                         elif not state.get("manual_offset", False):
-                            state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
+                            state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source=sig_src)
                     trades_today += 1
                     state["trades_today"] = trades_today
                     state["last_signal_bar"] = sig.get("bar_time", "")
                     adx_val = float(sig.get("adx", 20.0))
-                    h1_ok, h4_ok = get_htf_alignment(sig["raw_dir"])
+                    # 1H·4H·15M 정렬 + 현재가를 병렬 수집 (기존 순차 3~4회 호출 → 1회 대기)
+                    h1_ok, h4_ok, m15_ok, live_now_par = _alignment_bundle(sig["raw_dir"])
                     tags = []
                     if h4_ok:
                         tags.append("4H일치")
@@ -2448,8 +3307,8 @@ def main() -> None:
                     lim_short_tp = round_tick(lim_entry + 30.0) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - 30.0)
                     lim_long_tp = round_tick(lim_entry + (100.0 if (h4_ok and h1_ok) else 70.0)) if sig["raw_dir"] == "LONG" else round_tick(lim_entry - (100.0 if (h4_ok and h1_ok) else 70.0))
                     tp_guide = "🚀 추세 대폭발 구간! (길게 목표가 우선)" if (h4_ok and h1_ok) else ("🥇 우량 탄력 구간 (추적 따라가기)" if (h4_ok or adx_val >= 25.0) else "⚡ 일반 구간 (짧게 목표가 익절 권장)")
-                    view_state = state if (sig_src == "oanda" or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
-                    live_now = fetch_latest_price(prefer_source=sig_src) or sig["entry"]
+                    view_state = state if (_is_cfd(sig_src) or state.get("active_1h_signal") is None) else {**state, "basis_offset": 0.0}
+                    live_now = live_now_par or sig["entry"]
                     dist_pts = (live_now - lim_entry) if sig["raw_dir"] == "LONG" else (lim_entry - live_now)
                     if dist_pts >= 30.0:
                         trades_today = max(0, trades_today - 1)
@@ -2463,7 +3322,6 @@ def main() -> None:
                         live_status_line = f"💰 현재가 {to_hts(live_now, view_state)} (지정가까지 {dist_pts:.1f}pt 눌림 대기)"
                     else:
                         live_status_line = f"⚡ 현재가 {to_hts(live_now, view_state)} (지정가 도달! 즉시 진입 구간)"
-                    m15_ok = get_15m_alignment(sig["raw_dir"])
                     grade_short = "💎특급(15m+ST)" if m15_ok else ("🥇우량" if (h4_ok or adx_val >= 25.0) else "⚡일반")
                     side_icon = "🟢 롱" if sig["raw_dir"] == "LONG" else "🔴 숏"
                     warn_chase = " 🚫추격금지" if dist_pts >= 20.0 else ""
@@ -2477,6 +3335,7 @@ def main() -> None:
                     sig_id_5m = str(int(time.time()))
                     ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("5m", sig_id_5m))
                     log_trade_event("ENTRY", sig["raw_dir"], lim_entry, state, sl_oanda=lim_sl, telegram_ok=ok, note=f"{sig['regime']} | {sig['strategy']} | pull-10pt")
+                    queue_entry_chart(sig["raw_dir"], lim_entry, lim_sl, float(view_state.get("basis_offset", 43.5)), timeframe="5")
                     last_heartbeat_ts = time.time()
                     state["active_signal"] = {
                         "signal_id": sig_id_5m,
