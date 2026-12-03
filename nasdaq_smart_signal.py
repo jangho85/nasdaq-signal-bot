@@ -2690,9 +2690,12 @@ def build_compound_guide(now: datetime) -> str:
     pace, n = _monthly_pace_pt(now)
     target_pt = 3_730.0          # NQ 1계약 1pt=26,800원 → 3,730pt ≈ 1억 원
     if pace is None:
-        return f"💡 억 단위 복리 참고: 월 1억 목표({target_pt:,.0f}pt) 기준 — 이번 달 실현 기록 없음 · 1계약 페이스부터 시작"
+        return f"💡 억 단위 복리 참고: 월 1억 목표({target_pt:,.0f}pt) 기준 — 이번 달 실현 기록 없음 · 목표 페이스(3,730pt/월)면 1계약"
     if pace <= 0:
-        return f"💡 억 단위 복리 참고: 월 1억 목표({target_pt:,.0f}pt) 기준 — 이번 달 페이스 {pace:+.0f}pt/월(적자) · 흑자 전환 후 계약 수 산출"
+        return (
+            f"💡 억 단위 복리 참고: 월 1억 목표({target_pt:,.0f}pt) 기준 — 이번 달 페이스 {pace:+.0f}pt/월(적자) "
+            f"→ 흑자 전환 후 계약 수 산출 · 목표 페이스(3,730pt/월)면 1계약"
+        )
     if pace >= target_pt:
         return f"💡 억 단위 복리 참고: 월 1억 목표({target_pt:,.0f}pt) 기준 — 이번 달 페이스 {pace:+.0f}pt/월({n}건) → 1계약으로 이미 도달"
     need = int(math.ceil(target_pt / pace))
