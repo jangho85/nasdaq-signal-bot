@@ -14,6 +14,8 @@
 import csv
 import json
 import os
+import shutil
+import sys
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -40,30 +42,62 @@ H1_STYLE = {
 
 COLS = ["closed_at", "horizon", "style", "dir", "entry", "exit", "pnl_pt", "pnl_krw", "reason",
         "opened_at", "in_main_window"]
+LEGACY_COLS = COLS[:9]          # 구 9컬럼(closed_at ~ reason) — 이 헤더일 때만 마이그레이션한다
+
+# 수집이 조용히 망가지는 것을 막기 위한 경고 보관함(최근 것만). step()이 state["warnings"]·events(WARN)로 내보낸다.
+WARNINGS: list = []
+WARNINGS_MAX = 20
+
+
+def _warn(msg: str) -> None:
+    """경고를 모으고 stderr에도 남긴다(텔레그램은 쓰지 않는다 — 이 모듈은 데이터 전용)."""
+    try:
+        if msg not in WARNINGS:
+            WARNINGS.append(msg)
+            del WARNINGS[:-WARNINGS_MAX]
+        sys.stderr.write(f"[paper_trader] {msg}\n")
+    except Exception:
+        pass
 
 
 # ── 실전 설정 읽기 ─────────────────────────────────────────────────────────
+def _import_live():
+    """실전 모듈 import — 테스트에서 실패를 흉내낼 수 있게 분리해 둔다."""
+    import nasdaq_smart_signal as live
+    return live
+
+
 def _live_cfg() -> dict:
     """실전 봇의 현재 1H 설정(진입 규칙·창구)을 그대로 읽어온다.
 
     실전 봇의 config.json/환경변수로 규칙이 바뀌면 모의투자 판정도 같이 따라가게 하는 것이 목적.
     테스트에서는 이 함수를 패치해 고정한다.
+
+    import 실패 시 기본값으로 계속 돌되 조용히 넘어가지 않는다(sync_ok=False + 경고).
+    특히 compute=None이면 슈퍼트렌트가 계산되지 않아 래리 숏이 나오지 않으므로,
+    동기화가 깨졌다는 사실을 events(WARN)·state["warnings"]·stderr로 남긴다.
     """
     try:
-        import nasdaq_smart_signal as live
+        live = _import_live()
         rules = tuple(r for r in live.H1_RULE_ORDER if r in live.H1_RULES)
         return {
             "rules": rules or H1_DEFAULT_RULES,
             "window": tuple(live.H1_ENTRY_WINDOW),
             "compute": live.compute_indicators,
             "round_tick": live.round_tick,
+            "sync_ok": True,
         }
-    except Exception:
+    except Exception as exc:
+        msg = (f"실전 설정 동기화 실패(nasdaq_smart_signal import): {type(exc).__name__}: {exc}"
+               " — 기본 규칙·기본 손절로 수집만 계속(래리 숏 판정 불가)")
+        _warn(msg)
         return {
             "rules": H1_DEFAULT_RULES,
             "window": H1_ENTRY_WINDOW,
             "compute": None,
             "round_tick": round_tick,
+            "sync_ok": False,
+            "sync_error": msg,
         }
 
 
@@ -73,9 +107,16 @@ def round_tick(price: float, tick: float = 0.25) -> float:
 
 
 def _as_kst(dt) -> datetime:
+    """KST aware 시각으로 맞춘다 — naive는 KST로 간주(replace), aware는 실제 변환(astimezone).
+
+    aware 시각(UTC 등)을 replace로 두면 15:00 UTC가 15:00 KST로 읽혀 창구 판정이 뒤집히므로
+    astimezone으로 바꾼다(UTC 15:00 → KST 00:00 → 창구 안).
+    """
     if dt is None:
         return datetime.now(KST)
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=KST)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=KST)
+    return dt.astimezone(KST)
 
 
 def in_entry_window(dt: datetime, window: tuple = H1_ENTRY_WINDOW) -> bool:
@@ -89,7 +130,11 @@ def in_main_window(now: datetime, bar_close: datetime | None = None, window: tup
     """본장 창구(23:30~01:00 KST) 진입 여부 라벨 — "True"/"False".
 
     모의는 5분 폴링이라 01:00 봉 마감(01:00:03)을 놓칠 수 있어, 봉 마감 시각이 창구 안이고
-    1주기(5분) 이내면 창구 진입으로 본다(실전이 그 시각에 잡았을 자리).
+    1주기(5분) 이내면 창구 진입으로 본다.
+
+    주의: True는 '창구 안에서 수집됐다'는 뜻일 뿐, 실전이 그 자리에서 진입했을 자리와 같지는 않다.
+    실전의 세션당 1회 제한·5분봉 보유 중 차단·손실 한도 잠금은 모의 수집에 반영되지 않으므로
+    창구 안 성적을 실전 기대치로 그대로 읽으면 과대평가될 수 있다.
     """
     ok = in_entry_window(now, window)
     if not ok and bar_close is not None:
@@ -121,23 +166,31 @@ def _save_state(st: dict, log_dir: str = LOG_DIR, state_path: str = STATE_PATH) 
     os.replace(tmp, state_path)
 
 
-def _migrate_csv(csv_path: str) -> bool:
-    """구 9컬럼 파일(closed_at ~ reason)에 opened_at·in_main_window 컬럼을 붙인다(원자적·1회성).
+def _backup_file(path: str) -> str:
+    """원본을 .bak으로 남긴다(이미 있으면 시각을 붙여 지우지 않는다)."""
+    bak = path + ".bak"
+    if os.path.exists(bak):
+        bak = f"{path}.{datetime.now(KST):%Y%m%d-%H%M%S}.bak"
+    shutil.copy2(path, bak)
+    return bak
 
-    기존 거래 기록은 값 그대로 보존하고, 새 컬럼만 빈 값으로 채운다(과거 진입 시각은 복원 불가).
+
+def _read_csv_rows(csv_path: str) -> tuple:
+    """CSV 읽기 — BOM(엑셀 'CSV UTF-8')은 utf-8-sig, 실패하면 cp949(엑셀 한글 기본)로 재시도.
+
+    반환 = (행 목록 | None, 사용한 encoding | None). 둘 다 실패하면 (None, None).
     """
-    if not os.path.exists(csv_path):
-        return False
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        rows = list(csv.reader(f))
-    if not rows:
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            csv.writer(f).writerow(COLS)
-        return True
-    header = rows[0]
-    if header == COLS:
-        return False
-    recs = [dict(zip(header, r)) for r in rows[1:]]
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            with open(csv_path, newline="", encoding=enc) as f:
+                return list(csv.reader(f)), enc
+        except UnicodeDecodeError:
+            continue
+    return None, None
+
+
+def _write_csv_file(csv_path: str, recs: list) -> None:
+    """COLS 헤더 + recs를 원자적으로 쓴다(.tmp → replace)."""
     tmp = csv_path + ".tmp"
     with open(tmp, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=COLS)
@@ -145,6 +198,54 @@ def _migrate_csv(csv_path: str) -> bool:
         for rec in recs:
             w.writerow({c: rec.get(c, "") or "" for c in COLS})
     os.replace(tmp, csv_path)
+
+
+def _migrate_csv(csv_path: str) -> bool:
+    """구 9컬럼 파일(closed_at ~ reason)에 opened_at·in_main_window 컬럼을 붙인다(원자적·1회성).
+
+    기존 거래 기록은 값 그대로 보존하고, 새 컬럼만 빈 값으로 채운다(과거 진입 시각은 복원 불가).
+    방어 규칙(클로드 리뷰 PR #9):
+      · BOM은 utf-8-sig로 읽어 첫 컬럼명을 지키고, cp949 파일도 읽어 살린다.
+      · 구 9컬럼 헤더를 확인했을 때만 변환한다 — 헤더가 없거나 모르는 포맷이면 값을 덮어쓰지 않고
+        원본을 .bak으로 남긴 뒤 새 CSV로 시작한다(수집 중단·반복 크래시 방지).
+      · 빈 줄은 건너뛰고, 11값이 섞인 행은 위치로 매핑해 opened_at을 잃지 않는다.
+    """
+    if not os.path.exists(csv_path):
+        return False
+    try:
+        if os.path.getsize(csv_path) == 0:
+            _write_csv_file(csv_path, [])
+            return True
+    except OSError:
+        return False
+    rows, enc = _read_csv_rows(csv_path)
+    if rows is None:
+        bak = _backup_file(csv_path)
+        _write_csv_file(csv_path, [])
+        _warn(f"CSV 디코딩 실패(utf-8/cp949 아님) — 원본을 {os.path.basename(bak)}으로 보존하고 새 CSV로 시작")
+        return True
+    rows = [r for r in rows if any((c or "").strip() for c in r)]   # 빈 줄 스킵
+    if not rows:
+        _write_csv_file(csv_path, [])
+        return True
+    header = [(c or "").strip().lstrip("\ufeff") for c in rows[0]]
+    if header == COLS:
+        return False
+    if header[:len(LEGACY_COLS)] != LEGACY_COLS:
+        # 헤더 없음/모르는 포맷 — 기존 값을 지우지 않는다. 원본은 .bak, 새 CSV로 이어쓴다.
+        bak = _backup_file(csv_path)
+        _write_csv_file(csv_path, [])
+        _warn(f"알 수 없는 CSV 헤더{header[:len(LEGACY_COLS)]} — 원본을 {os.path.basename(bak)}으로 보존하고 새 CSV로 시작")
+        return True
+    recs = []
+    n_old = len(LEGACY_COLS)
+    for r in rows[1:]:
+        if len(r) > n_old:
+            recs.append(dict(zip(COLS, r)))            # 10~11값 혼합 행 — 위치로 매핑(값 보존)
+        else:
+            recs.append(dict(zip(header[:n_old], r)))  # 구 9값 행 — 이름으로 매핑
+    _backup_file(csv_path)                            # 변환 전 원본 보존
+    _write_csv_file(csv_path, recs)
     return True
 
 
@@ -321,7 +422,7 @@ def _manage_1h(st: dict, last1: dict, offset: float, events: list, ldir: str, cp
             elif g >= 35.0 and not p1.get("be"):
                 p1["sl"] = min(p1["sl"], round_tick(p1["ep"] - 5.0))
                 p1["be"] = True
-            if h1 <= p1["sl"]:
+            if h1 >= p1["sl"]:
                 hit, ex, rsn = True, p1["sl"], "1H본절/추적"
     if hit:
         row = _close_row(p1, ex, "1H", rsn, offset, now)
@@ -393,6 +494,8 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
     events: list = []
     now = _as_kst(now)
     cfg = _live_cfg()
+    if not cfg.get("sync_ok", True):
+        events.append({"type": "WARN", "reason": cfg.get("sync_error", "실전 설정 동기화 실패")})
 
     # ── 1) 5분봉: 24시간 수집(보유 추적 → 대기 주문 체결 → 신규 시그널) ─────
     if bars_5m and len(bars_5m) >= 30:
@@ -467,6 +570,7 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
                                    "dir": sig_dir, "entry": round(ep + offset, 2), "sl": round(sl + offset, 2),
                                    "opened_at": opened_at, "in_main_window": win})
 
+    st["warnings"] = list(WARNINGS[-5:])
     _save_state(st, ldir, spath)
     st["events"] = events
     return st

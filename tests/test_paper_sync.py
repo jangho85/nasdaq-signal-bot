@@ -7,19 +7,24 @@
   ③ 1H 24시간 수집 + in_main_window(True/False) 라벨
   ④ 규칙별 판정: prevday_break · ema20_pullback · larry 각각 진입 / daily_sr 미진입
   ⑤ opened_at(YYYY-MM-DD HH:MM:SS) · in_main_window 기록 (진입·청산 모두)
-  ⑥ 청산 규칙: +35pt 본절(진입+5pt), +80pt부터 고점-35pt 추적, 손절 청산
+  ⑥ 청산 규칙: +35pt 본절(진입+5pt), +80pt부터 고점-35pt 추적, 손절 청산 — 롱·숏 모두
   ⑦ 기존 9컬럼 CSV 마이그레이션(기존 값 보존 + 새 컬럼 빈 값) 및 이어쓰기
-  ⑧ 텔레그램 미발송 (check.sh에 전송 호출 없음 · sys.exit(1)로 조용히 종료)
+  ⑧ 텔레그램 미발송 (check.sh에 전송 호출 없음 · sys.exit(1)로 조용히 종료) — check.sh 없으면 SKIP
   ⑨ check.sh 호출 호환: step(bars, b1h, offset, log_dir="state") 시그니처 · 요약 집계
+  ⑩ 1H 숏 청산(미청산·본절·추적·손절) — 부등호 회귀 방지
+  ⑪ CSV 방어 — BOM·cp949·헤더 없음/모르는 포맷(.bak 보존)·빈 줄·11값 혼합 행
+  ⑫ _live_cfg import 실패 → WARN 이벤트·state warnings(stderr)
+  ⑬ _as_kst — aware(UTC) 시각 astimezone 변환(UTC 15:00 → KST 00:00 → 창구 안)
 
 실행: python3 tests/test_paper_sync.py
 """
 import csv
 import inspect
+import json
 import os
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -28,7 +33,7 @@ import paper_trader as pt          # noqa: E402
 import nasdaq_smart_signal as bot  # noqa: E402
 
 KST = pt.KST
-PASS, FAIL = [], []
+PASS, FAIL, SKIP = [], [], []
 
 
 def check(name, cond, detail=""):
@@ -38,6 +43,11 @@ def check(name, cond, detail=""):
     else:
         FAIL.append(name)
         print(f"  ❌ {name}  {detail}")
+
+
+def skip(name):
+    SKIP.append(name)
+    print(f"  ⏭  SKIP: {name}")
 
 
 class Patch:
@@ -315,6 +325,10 @@ def test_no_telegram():
         check(f"paper_trader에 '{token}' 없음", token not in src.lower() if token != "sendMessage" else "sendmessage" not in src.lower(),
               token)
     csh = os.path.join(os.path.dirname(ROOT), "scheduled-actions", "⚡-나스닥-본장-실시간-어시스트", "check.sh")
+    if not os.path.exists(csh):
+        # 레포 밖(CI 등)에는 스케줄 액션이 없다 → 스위트를 중단시키지 않고 SKIP
+        skip("check.sh 없음(레포 밖 환경) — 텔레그램 미발송·호출 형태 검사 생략")
+        return
     text = open(csh, encoding="utf-8").read()
     check("check.sh에 텔레그램 전송 호출 없음", "sendMessage" not in text and "send_reliable" not in text, "전송 호출 발견")
     check("check.sh는 기록 후 sys.exit(1)로 조용히 종료", "sys.exit(1)" in text, "exit(1) 없음")
@@ -350,6 +364,236 @@ def test_compat():
     check("구 paper_state.json 하위 호환", st.get("last_1h_signal_bar") == "" and st.get("pos_1h") is None, str(st))
 
 
+# ── ⑩ 1H 숏 청산 (부등호 회귀 방지) ─────────────────────────────────────
+def _short_state(ldir, ep=20000.0, sl=20060.0):
+    """숏 포지션을 보유한 상태 파일을 직접 심는다(진입 판정과 분리해 청산 로직만 검증)."""
+    st = {"pos_5m": None, "pend_5m": None,
+          "pos_1h": {"dir": "SHORT", "style": "1H래리돌파", "rule": "larry", "ep": ep, "sl": sl,
+                     "pk": ep, "be": False, "opened_at": "2026-12-03 15:05:05",
+                     "in_main_window": "False", "entry_bar": "old"},
+          "last_5m_ts": "", "last_1h_ts": "old", "last_1h_signal_bar": ""}
+    pt._save_state(st, ldir, os.path.join(ldir, "paper_state.json"))
+
+
+def _step_1h(ldir, bars, ohlc, now):
+    """1H 봉을 하나 붙이고 step — 보유 추적만(신규 진입 규칙 없음)으로 호출한다."""
+    bars.append({"dt": bars[-1]["dt"] + timedelta(hours=1), "open": ohlc[0], "high": ohlc[1],
+                 "low": ohlc[2], "close": ohlc[3], "volume": 100})
+    p = Patch()
+    try:
+        p("_live_cfg", lambda: _cfg_with(()))
+        return pt.step([], bars, 0.0, log_dir=ldir, now=now)
+    finally:
+        p.restore()
+
+
+def test_h1_short_exits():
+    print("\n[⑩] 1H 숏 청산 — 미청산(회귀)·본절·추적·손절")
+    base = datetime(2026, 12, 3, 15, 5, 5, tzinfo=KST)
+    ep, sl0 = 20000.0, 20060.0
+
+    # (a) 회귀: 손절가를 안 건드린 봉은 청산되면 안 된다(예전 버그: h1 <= sl → 무조건 청산)
+    ldir = _tmp()
+    _short_state(ldir, ep, sl0)
+    bars = _bars_1h(base)
+    st = _step_1h(ldir, bars, (20010, 20020, 20000, 20010), base + timedelta(hours=1))
+    check("숏: 손절 미접촉 봉은 청산 안 함", st["pos_1h"] is not None and _rows(ldir) == [],
+          str(st.get("pos_1h")))
+    check("숏: 손절선 유지(20060)", st["pos_1h"] and st["pos_1h"]["sl"] == sl0, str(st.get("pos_1h")))
+
+    # (b) +40pt(저점 19960) → 본절 이동(진입-5pt = 19995), 같은 봉 고가 19990은 아직 미접촉
+    st = _step_1h(ldir, bars, (19985, 19990, 19960, 19970), base + timedelta(hours=2))
+    pos = st.get("pos_1h") or {}
+    check("숏 +35pt 도달 → 본절 이동(진입-5pt)", abs(pos.get("sl", 0) - 19995.0) < 1e-9, str(pos))
+    check("숏 본절 플래그 기록", pos.get("be") is True, str(pos))
+    check("숏 본절 단계에서는 청산 없음", pos and _rows(ldir) == [], str(_rows(ldir)))
+
+    # (c) +120pt(저점 19880) → 저점+35pt 추적 = 19915, 고가 19910은 미접촉
+    st = _step_1h(ldir, bars, (19890, 19910, 19880, 19900), base + timedelta(hours=3))
+    pos = st.get("pos_1h") or {}
+    check("숏 +80pt 이후 저점+35pt 추적", abs(pos.get("sl", 0) - 19915.0) < 1e-9, str(pos))
+    check("숏 추적 단계에서는 청산 없음", pos and _rows(ldir) == [], str(_rows(ldir)))
+
+    # (d) 추적 손절선(19915) 접촉 → 청산, 순손익 = +85pt - 0.5pt
+    st = _step_1h(ldir, bars, (19920, 19930, 19910, 19925), base + timedelta(hours=4))
+    rows = _rows(ldir)
+    check("숏 추적 손절선 청산", st["pos_1h"] is None and len(rows) == 1, str(rows))
+    check("숏 청산가 = 추적 손절선(19915)", rows and abs(float(rows[0]["exit"]) - 19915.0) < 1e-9, str(rows))
+    check("숏 청산 reason = 1H손절/추적(이미 추적선이 손절가)", rows and rows[0]["reason"] == "1H손절/추적", str(rows))
+    check("숏 순손익 = +85pt - 0.5pt 수수료", rows and abs(float(rows[0]["pnl_pt"]) - 84.5) < 1e-9, str(rows))
+    check("숏 청산 행 opened_at/in_main_window 보존", rows and rows[0]["opened_at"] == "2026-12-03 15:05:05"
+          and rows[0]["in_main_window"] == "False", str(rows))
+
+    # (e) 손절 시나리오 — 진입 20000·손절 20060 숏, 다음 봉 고가 20070 → 20060 청산(-60.5pt)
+    ldir2 = _tmp()
+    _short_state(ldir2, ep, sl0)
+    bars2 = _bars_1h(base)
+    st = _step_1h(ldir2, bars2, (20005, 20070, 20000, 20060), base + timedelta(hours=1))
+    rows2 = _rows(ldir2)
+    check("숏 손절 청산", st["pos_1h"] is None and len(rows2) == 1 and rows2[0]["reason"] == "1H손절/추적", str(rows2))
+    check("숏 손절가 = 20060", rows2 and abs(float(rows2[0]["exit"]) - 20060.0) < 1e-9, str(rows2))
+    check("숏 손절 손익 = -60.5pt(≈ -1,621,400원)", rows2 and abs(float(rows2[0]["pnl_pt"]) + 60.5) < 1e-9
+          and int(rows2[0]["pnl_krw"]) == int(round(-60.5 * pt.PT_VAL_KRW)), str(rows2))
+
+    # (f) 같은 봉에서 추적선 이동 후 즉시 이탈 — else 분기 두 번째 검사(h1 >= sl) 경로
+    ldir3 = _tmp()
+    _short_state(ldir3, ep, sl0)
+    bars3 = _bars_1h(base)
+    st = _step_1h(ldir3, bars3, (19950, 19960, 19880, 19900), base + timedelta(hours=1))
+    rows3 = _rows(ldir3)
+    check("숏 같은 봉 추적 이동 → 1H본절/추적으로 청산", st["pos_1h"] is None and rows3
+          and rows3[0]["reason"] == "1H본절/추적", str(rows3))
+    check("숏 같은 봉 추적 청산가 = 저점+35pt(19915)", rows3 and abs(float(rows3[0]["exit"]) - 19915.0) < 1e-9, str(rows3))
+
+
+# ── ⑪ CSV 방어 ────────────────────────────────────────────────────────────
+def _write_raw(path, text, encoding="utf-8"):
+    with open(path, "w", encoding=encoding, newline="") as f:
+        f.write(text)
+
+
+def _baks(ldir):
+    return sorted(f for f in os.listdir(ldir) if f.startswith("paper_trades.csv") and f.endswith(".bak"))
+
+
+def test_csv_defense():
+    print("\n[⑪] CSV 방어 — BOM·cp949·헤더 없음/모르는 포맷·빈 줄·혼합 행")
+    legacy_head = ",".join(pt.LEGACY_COLS)
+
+    # BOM(엑셀 "CSV UTF-8") — closed_at이 빈 값으로 밀리면 안 된다
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    _write_raw(path, legacy_head + "\r\n"
+                     "2026-12-02 23:38:34,1H,1H추세눌림,LONG,27377.45,27474.05,96.1,2575480,1H본절/추적\r\n",
+               encoding="utf-8-sig")
+    check("BOM 파일 마이그레이션 실행", pt._migrate_csv(path) is True, "False")
+    rows = _rows(ldir)
+    check("BOM: closed_at 보존", rows and rows[0]["closed_at"] == "2026-12-02 23:38:34", str(rows))
+    check("BOM: pnl_pt·reason 보존", rows and rows[0]["pnl_pt"] == "96.1" and rows[0]["reason"] == "1H본절/추적", str(rows))
+    check("BOM: 새 컬럼은 빈 값", rows and rows[0]["opened_at"] == "" and rows[0]["in_main_window"] == "", str(rows))
+
+    # cp949(엑셀 한글 기본) — UnicodeDecodeError로 step이 반복 크래시하지 않는다
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    _write_raw(path, legacy_head + "\r\n"
+                     "2026-12-02 23:38:34,1H,1H래리돌파,SHORT,27377.45,27281.35,95.6,2562080,1H본절/추적\r\n",
+               encoding="cp949")
+    check("cp949 파일 마이그레이션(크래시 없음)", pt._migrate_csv(path) is True, "False/예외")
+    rows = _rows(ldir)
+    check("cp949: 한글 style 보존", rows and rows[0]["style"] == "1H래리돌파" and rows[0]["dir"] == "SHORT", str(rows))
+    check("cp949: 기록 이어쓰기 가능", rows and pt._append_trade(
+        {"closed_at": "2026-12-04 00:10:00", "horizon": "1H", "style": "1H래리돌파", "dir": "SHORT",
+         "entry": 1.0, "exit": 0.5, "pnl_pt": 0.5, "pnl_krw": 13400, "reason": "1H손절/추적"}, ldir, path) is None
+        and len(_rows(ldir)) == 2, str(_rows(ldir)))
+
+    # 헤더 없는 파일 — 첫 데이터 행을 헤더로 삼켜 값 전부 소실하면 안 된다
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    raw = "2026-12-02 23:38:34,1H,1H래리돌파,LONG,27377.45,27474.05,96.1,2575480,1H본절/추적\r\n"
+    _write_raw(path, raw)
+    check("헤더 없음 → 마이그레이션 실행(중단 대신 새 CSV)", pt._migrate_csv(path) is True, "False")
+    baks = _baks(ldir)
+    check("헤더 없음: 원본 .bak 보존", len(baks) == 1
+          and open(os.path.join(ldir, baks[0]), encoding="utf-8").read() == raw.replace("\r\n", "\n"), str(baks))
+    with open(path, newline="", encoding="utf-8") as f:
+        head = f.readline().strip()
+    check("헤더 없음: 새 CSV는 COLS 헤더만", head == ",".join(pt.COLS) and _rows(ldir) == [], head)
+
+    # 모르는 포맷 — 기존 값 덮어쓰기 금지
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    _write_raw(path, "a,b,c\r\n1,2,3\r\n")
+    check("모르는 헤더 → 마이그레이션 중단 대신 .bak 보존", pt._migrate_csv(path) is True and len(_baks(ldir)) == 1,
+          str(_baks(ldir)))
+    with open(os.path.join(ldir, _baks(ldir)[0]), encoding="utf-8") as f:
+        check("모르는 헤더: 원본 내용 그대로 백업", f.read() == "a,b,c\n1,2,3\n")
+
+    # 빈 줄 섞인 파일 — 전부 빈 값인 행을 만들지 않는다
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    _write_raw(path, legacy_head + "\r\n\r\n,\r\n"
+                     "2026-12-02 23:38:34,1H,1H래리돌파,LONG,1,2,1,26800,1H본절/추적\r\n\r\n")
+    pt._migrate_csv(path)
+    rows = _rows(ldir)
+    check("빈 줄 스킵(빈 행 생성 없음)", len(rows) == 1, str(rows))
+
+    # 구 9컬럼 헤더 아래 11값 혼합 행 — opened_at을 조용히 버리지 않는다
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    _write_raw(path, legacy_head + "\r\n"
+                     "2026-12-04 00:10:00,1H,1H래리돌파,LONG,1,2,1,26800,1H본절/추적,2026-12-03 23:35:05,True\r\n")
+    pt._migrate_csv(path)
+    rows = _rows(ldir)
+    check("혼합 11값 행: opened_at 보존", rows and rows[0]["opened_at"] == "2026-12-03 23:35:05"
+          and rows[0]["in_main_window"] == "True", str(rows))
+
+    # 변환 후 원본 백업 확인(정상 9컬럼 파일도 변환 전 .bak)
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    _write_raw(path, legacy_head + "\r\n2026-12-02 23:38:34,1H,1H래리돌파,LONG,1,2,1,26800,1H본절/추적\r\n")
+    pt._migrate_csv(path)
+    check("정상 변환도 원본 .bak 보존", len(_baks(ldir)) == 1, str(_baks(ldir)))
+    check("재실행은 파일을 건드리지 않음(멱등)", pt._migrate_csv(path) is False and len(_baks(ldir)) == 1, str(_baks(ldir)))
+
+    # 디코딩 불가(바이너리) — 크래시 대신 .bak 보존 + 새 CSV
+    ldir = _tmp()
+    path = os.path.join(ldir, "paper_trades.csv")
+    with open(path, "wb") as f:
+        f.write(b"\xff\xfe\x00\x01closed_at,horizon\x00\xff")
+    check("디코딩 불가 파일 → 크래시 없이 .bak 보존", pt._migrate_csv(path) is True and len(_baks(ldir)) == 1,
+          str(_baks(ldir)))
+
+
+# ── ⑫ _live_cfg import 실패 ──────────────────────────────────────────────
+def test_live_cfg_failure():
+    print("\n[⑫] _live_cfg import 실패 → WARN 기록")
+    p = Patch()
+
+    def _boom():
+        raise ImportError("No module named 'nasdaq_smart_signal'")
+
+    pt.WARNINGS.clear()
+    try:
+        p("_import_live", _boom)
+        cfg = pt._live_cfg()
+        check("실패 시 기본 규칙으로 폴백", cfg["rules"] == pt.H1_DEFAULT_RULES and cfg["compute"] is None, str(cfg))
+        check("sync_ok=False 표시", cfg.get("sync_ok") is False, str(cfg))
+        check("경고 보관(WARNINGS)", any("동기화 실패" in w or "import" in w for w in pt.WARNINGS), str(pt.WARNINGS))
+        ldir = _tmp()
+        now = datetime(2026, 12, 3, 23, 35, 5, tzinfo=KST)
+        bars, _ = _bars_prevday_break(now)
+        st = pt.step([], bars, 0.0, log_dir=ldir, now=now)
+        warn_ev = [e for e in st["events"] if e["type"] == "WARN"]
+        check("step events에 WARN 기록", len(warn_ev) == 1, str(st["events"]))
+        check("state['warnings']로 노출", bool(st.get("warnings")), str(st.get("warnings")))
+        saved = json.load(open(os.path.join(ldir, "paper_state.json"), encoding="utf-8"))
+        check("state 파일에도 warning 기록", bool(saved.get("warnings")), str(saved.get("warnings")))
+        check("실패해도 수집은 계속(prevday_break 진입)",
+              any(e["type"] == "OPEN" for e in st["events"]), str(st["events"]))
+    finally:
+        p.restore()
+        pt.WARNINGS.clear()
+
+
+# ── ⑬ _as_kst aware 변환 ────────────────
+def test_as_kst_aware():
+    print("\n[⑬] _as_kst — aware(UTC) 시각 변환")
+    k = pt._as_kst(datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc))
+    check("UTC 15:00 → KST 00:00", (k.hour, k.minute) == (0, 0) and k.utcoffset() == timedelta(hours=9), str(k))
+    check("UTC 15:00 → in_main_window=True(창구 안)", pt.in_main_window(k) == "True", pt.in_main_window(k))
+    naive = datetime(2026, 12, 3, 23, 35, 0)
+    check("naive는 KST로 간주(replace)", pt._as_kst(naive).tzinfo == KST and pt._as_kst(naive).hour == 23,
+          str(pt._as_kst(naive)))
+    check("_none은 현재 KST", pt._as_kst(None).utcoffset() == timedelta(hours=9))
+    # step에 UTC now를 넘겨도 창구 판정은 KST 기준
+    ldir = _tmp()
+    bars, _ = _bars_prevday_break(datetime(2026, 12, 3, 23, 35, 5, tzinfo=KST))
+    st = pt.step([], bars, 0.0, log_dir=ldir, now=datetime(2026, 12, 3, 14, 35, 5, tzinfo=timezone.utc))
+    ev = [e for e in st["events"] if e["type"] == "OPEN"]
+    check("step에 UTC now를 넘겨도 in_main_window True", bool(ev) and ev[0]["in_main_window"] == "True",
+          str(st["events"]))
+
+
 def main():
     print("=== 모의투자 24시간 수집 · 실전 1H 동기화 검증 ===")
     test_live_sync()
@@ -357,10 +601,14 @@ def main():
     test_1h_24h_and_window_label()
     test_rules()
     test_open_time_and_exit_rules()
+    test_h1_short_exits()
     test_csv_migration()
+    test_csv_defense()
     test_no_telegram()
     test_compat()
-    print(f"\n결과: {len(PASS)} PASS / {len(FAIL)} FAIL")
+    test_live_cfg_failure()
+    test_as_kst_aware()
+    print(f"\n결과: {len(PASS)} PASS / {len(SKIP)} SKIP / {len(FAIL)} FAIL")
     if FAIL:
         for f in FAIL:
             print("  - FAIL:", f)
