@@ -234,6 +234,15 @@ def et_to_kst(d: date, hh: int, mm: int) -> datetime:
     return naive_utc.replace(tzinfo=timezone.utc).astimezone(KST)
 
 
+def cme_session_date(dt: datetime) -> date:
+    """CME 거래일(미 동부 18:00 시작 ~ 다음날 17:00) 날짜. 서머타임 자동 반영.
+
+    겨울(EST)에는 기존 'KST-8h' 와 완전히 같고, 서머타임(EDT)에는 월요일 07시(KST) 봉이
+    1봉짜리 '일요일 세션'으로 떨어져 전일 고저가 1시간 범위로 잡히던 문제를 없앤다.
+    """
+    return (to_et(dt) + timedelta(hours=6)).date()
+
+
 def round_tick(price: float, tick: float = 0.25) -> float:
     return round(round(price / tick) * tick, 2)
 
@@ -1499,7 +1508,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         b["atr14"] = sum(trs_1h[-14:]) / min(len(trs_1h), 14)
     day_hl, cur_d, hi, lo = {}, None, -1e9, 1e9
     for b in bars:
-        sd = (b["dt"] - timedelta(hours=8)).date()
+        sd = cme_session_date(b["dt"])   # 전일 고저용 '하루' = CME 거래일 (서머타임 월요일 1봉 세션 방지)
         if cur_d != sd:
             if cur_d is not None:
                 day_hl[cur_d] = (hi, lo)
