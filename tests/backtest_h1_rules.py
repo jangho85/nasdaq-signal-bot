@@ -6,7 +6,8 @@
 CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volume]
 
 실전(nasdaq_smart_signal.process_1h_dayswing) 판정 순서: prevday_break -> ema20_pullback -> daily_sr -> larry.
-조합(표의 행): 1) 4개 모두(기준)  2~5) 각 규칙 하나씩 뺀 4개 조합  6) larry 단독.
+조합(표의 행): ① 실전 기본 규칙(bot.H1_RULES, 기준)  ②~ 기준에서 규칙 하나씩 뺀 조합
+               + 기준에 없는 규칙을 하나씩 더한 조합(참고)  마지막) larry 단독.
 
 공통 조건 (COLLABORATION.md 3장): NQ 1계약, 1pt = 26,800원, 왕복 수수료 6,700원, 세션(-8h)당 1회,
 손절 min(90, max(45, round(ATR14x1.1))) · +35pt 본절(entry±5) · +80pt 부터 peak∓35 추적 · 목표가 청산 없음,
@@ -291,11 +292,19 @@ def stats(trades):
 
 
 def combos():
-    full = frozenset(RULE_ORDER)
-    rows = [("① 4개 모두(기준)", full)]
-    for n, r in enumerate(RULE_ORDER):
-        rows.append((f"{'②③④⑤'[n]} {r} 제외", full - {r}))
-    rows.append(("⑥ larry 단독", frozenset({"larry"})))
+    """기준 = 실전 기본 규칙(bot.H1_RULES, config.json 반영). 빼기·더하기 조합은 기준 기준으로 만든다."""
+    base = frozenset(bot.H1_RULES)
+    num = iter("②③④⑤⑥⑦⑧")
+    names = " · ".join(r for r in RULE_ORDER if r in base)
+    rows = [(f"① 실전 기본 {len(base)}종(기준: {names})", base)]
+    for r in RULE_ORDER:
+        if r in base and len(base) > 1:
+            rows.append((f"{next(num)} {r} 제외", base - {r}))
+    for r in RULE_ORDER:
+        if r not in base:
+            rows.append((f"{next(num)} {r} 추가(참고)", base | {r}))
+    if base != {"larry"}:
+        rows.append((f"{next(num)} larry 단독", frozenset({"larry"})))
     return rows
 
 
@@ -352,7 +361,9 @@ def run(bars, lower, lo, hi):
         diff = len({(t["dt"], t["side"]) for t in tr} ^ base_keys)
         halves.append(f"| {label} | {h1.get('net_krw', 0):+,}원 | {h2.get('net_krw', 0):+,}원 | {diff}건 |")
     lines += [table(results), "", "[① 조합 규칙별 기여]", rule_breakdown(base), "",
-              "[전반·후반 일관성 — 조합 6개 중 최고를 고르는 다중비교 편향 점검]", "\n".join(halves),
+              "[① 조합 규칙별 기여 — 전반 구간만 (채택 후보는 이 표로 1개만 미리 정함)]",
+              rule_breakdown([t for t in base if t["dt"] < mid]), "",
+              f"[전반·후반 일관성 — 조합 {len(combos())}개 중 최고를 고르는 다중비교 편향 점검]", "\n".join(halves),
               "※ 채택 후보는 미리 1개만 정하고, 전반·후반 모두 ①보다 나을 때만 채택을 권장합니다."]
     return "\n".join(lines), results, base
 
