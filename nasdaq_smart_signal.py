@@ -145,6 +145,9 @@ def _cfg_bool(key: str, default: bool) -> bool:
 # 보유 중인 기존 5분봉 포지션은 청산까지 계속 추적한다. 켜려면 config.json에 "ENABLE_5M_ALERTS": true
 ENABLE_5M_ALERTS = _cfg_bool("ENABLE_5M_ALERTS", False)
 
+# 나스닥100 단일 종목 집중: 오일(CL) 자동 감시·알림 기본 OFF. 켜려면 config.json에 "ENABLE_CL_BOT": true
+ENABLE_CL_BOT = _cfg_bool("ENABLE_CL_BOT", False)
+
 # [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 3개 정예 (daily_sr 제외)
 H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
 
@@ -252,7 +255,7 @@ EXCLUSIVE_NQ_CL = False
 
 
 def _cl_active() -> bool:
-    if not EXCLUSIVE_NQ_CL:
+    if not ENABLE_CL_BOT or not EXCLUSIVE_NQ_CL:
         return False
     try:
         import cl_signal_bot
@@ -2793,15 +2796,16 @@ def build_settlement_message(now: datetime) -> str:
         f"• 오늘: {_fmt_settle(paper['day'], 'krw')}",
         f"• 이번 주: {_fmt_settle(paper['week'], 'krw')}",
     ]
-    try:
-        crows = _read_cl_exit_rows()
-        if crows:
-            cd, cw = _split_day_week(crows, now)
-            lines.append("🛢️ 오일(참고)")
-            lines.append(f"• 오늘: {_fmt_settle(_agg(cd, CL_USD_KRW), '$')}")
-            lines.append(f"• 이번 주: {_fmt_settle(_agg(cw, CL_USD_KRW), '$')}")
-    except Exception:
-        pass
+    if ENABLE_CL_BOT:
+        try:
+            crows = _read_cl_exit_rows()
+            if crows:
+                cd, cw = _split_day_week(crows, now)
+                lines.append("🛢️ 오일(참고)")
+                lines.append(f"• 오늘: {_fmt_settle(_agg(cd, CL_USD_KRW), '$')}")
+                lines.append(f"• 이번 주: {_fmt_settle(_agg(cw, CL_USD_KRW), '$')}")
+        except Exception:
+            pass
     lines.append(build_compound_guide(now))
     return "\n".join(lines)
 
@@ -3236,14 +3240,15 @@ def main() -> None:
         except Exception as exc:
             print(f"[1시간봉 데이스윙 오류] {exc}")
 
-        try:
-            import cl_signal_bot
-            cl_signal_bot.run_cl_cycle(
-                now, fetch_tv_bars, compute_indicators, lambda m: send_reliable(m, state),
-                block_new=bool((EXCLUSIVE_NQ_CL and (state.get("active_signal") or state.get("active_1h_signal"))) or _risk_locked(state, now)),
-            )
-        except Exception as exc:
-            print(f"[오일 봇 오류] {exc}")
+        if ENABLE_CL_BOT:
+            try:
+                import cl_signal_bot
+                cl_signal_bot.run_cl_cycle(
+                    now, fetch_tv_bars, compute_indicators, lambda m: send_reliable(m, state),
+                    block_new=bool((EXCLUSIVE_NQ_CL and (state.get("active_signal") or state.get("active_1h_signal"))) or _risk_locked(state, now)),
+                )
+            except Exception as exc:
+                print(f"[오일 봇 오류] {exc}")
 
         if now.hour == 23 and now.minute >= 30 and state.get("rollover_notified_date") != today:
             d_kst = now.date()
