@@ -20,10 +20,12 @@ CSV 형식 (헤더 필수, 시각은 KST 봉 시작 시각):
 
 기존안(A): 23:30(22시봉), 00:00(23시봉), 01:00(00시봉) 마감 시 종가 > 시가 + 0.5×직전봉 레인지 & ST=1 → 종가 진입 (숏 대칭)
 신규안(B): 23시봉·00시봉 시작 시 시가 ± 0.5×직전봉 레인지 스톱, 방향 = 직전 마감봉 ST.
-          23시봉은 23:30 예약이므로, 23:00~23:30 사이 이미 스톱을 지났을 가능성을 봉 데이터로 알 수 없다
-          → 보수적으로 '23시봉에서 체결되면 체결가 = max(스톱, 시가)'(롱 기준, 갭 불리 반영).
+          23시봉은 23:30 예약 → 그때 이미 스톱을 지났으면 스킵(실전과 동일), 23:30~24:00 터치만 체결.
+  ※ 23:30 판정(A의 22시봉, B의 23시봉)은 1H 봉만으로 재현할 수 없어 --lower(1분/5분봉 CSV)가 필요하다.
+    없으면 그 봉들은 양쪽 모두 판정에서 뺀다(어느 쪽도 낙관적으로 부풀리지 않도록).
 """
 import argparse
+import bisect
 import csv
 import os
 import sys
@@ -87,14 +89,41 @@ def run_exit(bars, i0, side, entry, sl, first_bar_partial):
     return len(bars) - 1, (last - entry) if side == "LONG" else (entry - last)
 
 
-def strat_a(bars, i_from, i_to):
-    """기존: 마감 확인 후 종가 진입. 판정 시각 = 봉 마감(시작+1h) ∈ {23:30*, 00:00, 01:00}."""
+class Lower:
+    """하위 봉(1분·5분) — 23:30 시점 가격과 구간 터치를 재현한다(없으면 해당 봉은 판정에서 뺀다)."""
+
+    def __init__(self, bars):
+        self.bars = bars
+        self.ts = [b["dt"] for b in bars]
+        self.tf = (bars[1]["dt"] - bars[0]["dt"]) if len(bars) > 1 else timedelta(minutes=1)
+
+    def price_at(self, t):
+        """t 시점 직전에 마감된 하위 봉 종가 (10분 넘게 비어 있으면 None)."""
+        k = bisect.bisect_right(self.ts, t - self.tf) - 1
+        if k < 0:
+            return None
+        last = self.bars[k]
+        return last["close"] if (t - (last["dt"] + self.tf)) <= timedelta(minutes=10) else None
+
+    def touched(self, t_from, t_to, level, side):
+        lo, hi = bisect.bisect_left(self.ts, t_from), bisect.bisect_left(self.ts, t_to)
+        seg = self.bars[lo:hi]
+        if not seg:
+            return None
+        return any((b["high"] >= level) if side == "LONG" else (b["low"] <= level) for b in seg)
+
+
+def strat_a(bars, i_from, i_to, lower=None):
+    """기존: 마감 확인 후 종가 진입. 판정 = 봉 마감 시각(22시봉만 창구가 열리는 23:30).
+
+    22시봉: 실전은 23:30 현재가로 진입하고, 마감가에서 max(15, 0.3×ATR) 넘게 벗어나면 스킵한다.
+    하위 봉이 있으면 그대로 재현하고, 없으면 22시봉은 판정에서 뺀다(낙관 편향 방지).
+    """
     trades, used, i = [], set(), max(i_from, 70)
     while i < i_to:
         b, p = bars[i], bars[i - 1]
         close_at = b["dt"] + timedelta(hours=1)
-        # 22시봉은 23:00 마감이지만 창구가 23:30 에 열려 그때 판정(묵은 신호 · 현재가 이탈 체크 불가 → 그대로 진입 가정)
-        if b["dt"].hour in (22, 23, 0) and sess_of(close_at) not in used:
+        if b["dt"].hour in (22, 23, 0) and sess_of(close_at) not in used and not (b["dt"].hour == 22 and lower is None):
             rng = p["high"] - p["low"]
             st = int(b.get("supertrend_dir", 0))
             side = None
@@ -104,9 +133,15 @@ def strat_a(bars, i_from, i_to):
                 side = "SHORT"
             if side and i + 1 < len(bars):
                 sl_pts = bot.h1_sl_pts(b["atr14"])
-                entry = bot.round_tick(b["close"])
+                entry, partial = bot.round_tick(b["close"]), False
+                if b["dt"].hour == 22:
+                    px = lower.price_at(close_at + timedelta(minutes=30))
+                    if px is None or abs(px - b["close"]) > max(15.0, 0.3 * b["atr14"]):
+                        i += 1
+                        continue   # 실전과 같은 '묵은 신호' 스킵
+                    entry, partial = bot.round_tick(px), True
                 sl = entry - sl_pts if side == "LONG" else entry + sl_pts
-                j, pnl = run_exit(bars, i + 1, side, entry, sl, False)
+                j, pnl = run_exit(bars, i + 1, side, entry, sl, partial)
                 trades.append({"dt": close_at, "side": side, "pnl": pnl})
                 used.add(sess_of(close_at))
                 i = j + 1
@@ -115,19 +150,29 @@ def strat_a(bars, i_from, i_to):
     return trades
 
 
-def strat_b(bars, i_from, i_to):
-    """신규: 23시봉·00시봉 시작 시 스톱 예약, 그 봉 안에서만 유효."""
+def strat_b(bars, i_from, i_to, lower=None):
+    """신규: 23시봉(23:30 예약)·00시봉(00:00 예약) 스톱, 그 봉 안에서만 유효.
+
+    23시봉: 23:30 현재가가 이미 스톱을 지났으면 실전처럼 스킵, 아니면 23:30~24:00 터치만 체결.
+    하위 봉이 없으면 23:00~23:30 경로를 알 수 없으므로 23시봉은 판정에서 뺀다(낙관 편향 방지).
+    """
     trades, used, i = [], set(), max(i_from, 70)
     while i < i_to:
         b, p = bars[i], bars[i - 1]
-        if b["dt"].hour in bot.LARRY_ARM_HOURS and sess_of(b["dt"]) not in used and p["dt"] == b["dt"] - timedelta(hours=1):
+        h = b["dt"].hour
+        if h in bot.LARRY_ARM_HOURS and sess_of(b["dt"]) not in used and p["dt"] == b["dt"] - timedelta(hours=1) \
+                and not (h == 23 and lower is None):
             lv = bot.larry_stop_levels(b["open"], p["high"], p["low"], int(p.get("supertrend_dir", 0)), p["atr14"])
             if lv:
-                hit = b["high"] >= lv["stop"] if lv["dir"] == "LONG" else b["low"] <= lv["stop"]
+                if h == 23:
+                    arm_t = b["dt"] + timedelta(minutes=30)
+                    px = lower.price_at(arm_t)
+                    crossed = px is None or (px >= lv["stop"] if lv["dir"] == "LONG" else px <= lv["stop"])
+                    hit = (not crossed) and bool(lower.touched(arm_t, b["dt"] + timedelta(hours=1), lv["stop"], lv["dir"]))
+                else:
+                    hit = b["high"] >= lv["stop"] if lv["dir"] == "LONG" else b["low"] <= lv["stop"]
                 if hit:
                     entry = lv["stop"]
-                    if b["dt"].hour == 23:  # 23:30 예약: 갭·선행 이탈은 불리하게
-                        entry = max(entry, b["open"]) if lv["dir"] == "LONG" else min(entry, b["open"])
                     sl = entry - lv["sl_pts"] if lv["dir"] == "LONG" else entry + lv["sl_pts"]
                     j, pnl = run_exit(bars, i, lv["dir"], entry, sl, True)
                     trades.append({"dt": b["dt"], "side": lv["dir"], "pnl": pnl})
@@ -194,15 +239,19 @@ def main(argv=None):
     ap.add_argument("csv")
     ap.add_argument("--from", dest="d_from")
     ap.add_argument("--to", dest="d_to")
+    ap.add_argument("--lower", help="같은 기간 1분/5분봉 CSV(같은 형식). 있으면 22시봉(A)·23시봉(B)의 23:30 판정을 재현")
     args = ap.parse_args(argv)
     bars = load_csv(args.csv)
     prepare(bars)
+    lower = Lower(load_csv(args.lower)) if args.lower else None
     lo = datetime.strptime(args.d_from, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_from else bars[0]["dt"]
     hi = datetime.strptime(args.d_to, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_to else bars[-1]["dt"] + timedelta(hours=1)
     i_from = next((i for i, b in enumerate(bars) if b["dt"] >= lo), len(bars))
     i_to = next((i for i, b in enumerate(bars) if b["dt"] >= hi), len(bars))
-    a, b = stats(strat_a(bars, i_from, i_to)), stats(strat_b(bars, i_from, i_to))
+    a, b = stats(strat_a(bars, i_from, i_to, lower)), stats(strat_b(bars, i_from, i_to, lower))
     print(f"구간: {lo:%Y-%m-%d} ~ {hi:%Y-%m-%d} · 봉 {i_to - i_from}개 (워밍업 포함 전체 {len(bars)}개)")
+    if lower is None:
+        print("※ 하위 봉(--lower) 없음: 23:30 판정이 필요한 A의 22시봉·B의 23시봉은 양쪽 모두 판정에서 뺐습니다.")
     print(table(a, b))
     return a, b
 
