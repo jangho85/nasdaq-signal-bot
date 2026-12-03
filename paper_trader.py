@@ -123,20 +123,22 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
             e20, e60, vwap, adx = float(last5["ema20"]), float(last5["ema60"]), float(last5["vwap"]), float(last5["adx"])
             rng = max(0.001, h5 - l5); br = abs(c5 - o5) / rng
             sdir = None; style = ""
-            if adx >= 22.0 and br >= 0.50:
+            if abs(e20 - e60) < 12.0:
+                pass
+            elif adx >= 22.0 and br >= 0.50:
                 if e20 > e60 and l5 <= vwap * 1.0005 and c5 > vwap and c5 > o5: sdir = "LONG"; style = "안전눌림"
                 elif e20 < e60 and (h5 >= vwap * 0.9995 or h5 >= e20 * 0.9995) and c5 < vwap and c5 < e20 and c5 < o5: sdir = "SHORT"; style = "안전눌림"
-            if not sdir and rng < 100.0 and br >= 0.60:
+            if abs(e20 - e60) >= 12.0 and not sdir and rng < 100.0 and br >= 0.60:
                 if pc < po and c5 > ph and c5 > vwap and (c5 - l5) / rng >= 0.70 and h1_dir_5 == "LONG": sdir = "LONG"; style = "공격장악"
                 elif pc > po and c5 < pl and c5 < vwap and (c5 - l5) / rng <= 0.30 and h1_dir_5 == "SHORT": sdir = "SHORT"; style = "공격장악"
-            if not sdir and adx >= 18.0:
+            if abs(e20 - e60) >= 12.0 and not sdir and adx >= 18.0:
                 if l5 > float(prev5_2["high"]) + 3.0 and c5 > o5 and c5 > vwap: sdir = "LONG"; style = "FVG갭"
                 elif h5 < float(prev5_2["low"]) - 3.0 and c5 < o5 and c5 < vwap: sdir = "SHORT"; style = "FVG갭"
-            if not sdir:
+            if abs(e20 - e60) >= 12.0 and not sdir:
                 rsi2_5 = float(last5.get("rsi2", 50.0))
                 if e20 > e60 and rsi2_5 <= 10.0 and c5 > vwap: sdir = "LONG"; style = "코너스RSI2"
                 elif e20 < e60 and rsi2_5 >= 90.0 and c5 < vwap: sdir = "SHORT"; style = "코너스RSI2"
-            if not sdir:
+            if abs(e20 - e60) >= 12.0 and not sdir:
                 ibs_v = (c5 - l5) / max(0.01, h5 - l5)
                 if e20 > e60 and ibs_v <= 0.25 and c5 > vwap: sdir = "LONG"; style = "IBS눌림"
                 elif e20 < e60 and ibs_v >= 0.75 and c5 < vwap: sdir = "SHORT"; style = "IBS눌림"

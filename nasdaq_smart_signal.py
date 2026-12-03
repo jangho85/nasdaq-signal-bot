@@ -1604,6 +1604,8 @@ def evaluate_market(now_kst: datetime, bias_info: tuple[str, int, str], vol_mult
     price, open_p, high_p, low_p = last["close"], last["open"], last["high"], last["low"]
     prev_close, prev_high = prev["close"], prev["high"]
     ema20, ema60, vwap, adx = last["ema20"], last["ema60"], last["vwap"], last["adx"]
+    if abs(ema20 - ema60) < 12.0:
+        return None
 
     orb_high, orb_low = get_range_levels(bars, 9, 30)
     news_high, news_low = get_range_levels(bars, 8, 30)
