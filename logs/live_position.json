@@ -10,9 +10,9 @@
     "be_notified": false,
     "source": "oanda",
     "is_switch": false,
-    "last_chk": 1796310259.9137087,
+    "last_chk": 1796310299.717826,
     "rule": "ema20_pullback"
   },
   "basis_offset": 40.5,
-  "updated_at": "2026-12-04T00:04:20.246062+09:00"
+  "updated_at": "2026-12-04T00:05:00.080140+09:00"
 }
