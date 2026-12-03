@@ -228,26 +228,16 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
     if b["c"] > w_ema10[i] and w_ema10[i] > w_ema30[i] and not (prev["c"] > w_ema10[i - 1] and w_ema10[i - 1] > w_ema30[i - 1]):
         limit_p = round(b["c"], 2)
         return {
-            "horizon": "장기 (2~3개월 · 종가 즉시 진입)",
+            "horizon": "장기 (2~3개월 · 롱 전용)",
             "side": "LONG",
             "close": round(b["c"], 2),
             "limit_entry": limit_p,
             "sl_ref": round(limit_p - 2.0 * a, 2),
-            "exit_rule": "주봉 종가 10주선 2주 연속 이탈 시 청산",
+            "exit_rule": "본절 +500pt · +1,500pt 돌파 후 -600pt 추적 (또는 10주선 2주 이탈)",
             "time": b["time"].strftime("%Y-%m-%d"),
         }
 
-    if b["c"] < w_ema10[i] and w_ema10[i] < w_ema30[i] and not (prev["c"] < w_ema10[i - 1] and w_ema10[i - 1] < w_ema30[i - 1]):
-        limit_p = round(b["c"], 2)
-        return {
-            "horizon": "장기 (2~3개월 · 종가 즉시 진입)",
-            "side": "SHORT",
-            "close": round(b["c"], 2),
-            "limit_entry": limit_p,
-            "sl_ref": round(limit_p + 2.0 * a, 2),
-            "exit_rule": "주봉 종가 10주선 2주 연속 회복 시 청산",
-            "time": b["time"].strftime("%Y-%m-%d"),
-        }
+    # 7.6년 실차트 검증 결과 나스닥 주봉 역추세 숏은 손익비 역전으로 제외 (롱 전용)
     return None
 
 

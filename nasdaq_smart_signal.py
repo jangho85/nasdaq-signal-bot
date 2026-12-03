@@ -821,6 +821,8 @@ def fetch_tv_bars(timeframe: str = "5", count: int = 150, symbol: str = TV_SYMBO
             if len(parts) < 6:
                 continue
             ts, o, h, l, c, v = parts[:6]
+            if o <= 0 or h <= 0 or l <= 0 or c <= 0 or h < l:
+                continue
             bars.append(
                 {
                     "dt": datetime.fromtimestamp(int(ts), tz=KST),
@@ -832,6 +834,15 @@ def fetch_tv_bars(timeframe: str = "5", count: int = 150, symbol: str = TV_SYMBO
                 }
             )
         bars.sort(key=lambda x: x["dt"])
+        # 단일 봉 비정상 스파이크(>10% 급변) 방어
+        if len(bars) >= 3:
+            clean = [bars[0]]
+            for b in bars[1:]:
+                ref_c = clean[-1]["close"]
+                if ref_c > 0 and (b["high"] - b["low"]) / ref_c > 0.10:
+                    continue
+                clean.append(b)
+            bars = clean
         _TV_STATS["ok" if bars else "fail"] += 1
         return bars if bars else None
     except Exception:
@@ -2228,11 +2239,13 @@ def main() -> None:
                             _t_fill = time.time()
                             active_signal["filled_at"] = _t_fill
                             active_signal["last_chk"] = _t_fill - (_t_fill % 60) + 60.0  # 체결 분봉(체결 전 고저 오염) 제외
-                            active_signal["peak"] = max(entry, cur_p) if dr == "LONG" else min(entry, cur_p)
+                            active_signal["peak"] = entry
                             state["active_signal"] = active_signal
                             save_bot_state(state)
                             ok_f = send_reliable(f"✅ [지정가 체결 확인] HTS {to_hts(entry, state)} 도달! 지금부터 본절·손절 추적 시작", state)
                             log_trade_event("FILLED", dr, entry, state, sl_oanda=old_sl, telegram_ok=ok_f)
+                            time.sleep(3)
+                            continue
                         elif time.time() >= exp_ts:
                             log_trade_event("EXPIRED", dr, cur_p, state, sl_oanda=old_sl, telegram_ok=True, note="10m_unfilled")
                             send_reliable(f"⌛ [미체결 취소] 지정가 {to_hts(entry, state)} 10분 내 미도달로 추적 종료", state)
