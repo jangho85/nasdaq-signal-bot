@@ -165,7 +165,7 @@ def round_tick(price: float, tick: float = 0.25) -> float:
 
 
 # NQ·CL 중 한쪽이 PENDING/OPEN이면 다른 쪽 신규 진입 보류 (1계약·수동 주문 여력 보호). 끄려면 False.
-EXCLUSIVE_NQ_CL = True
+EXCLUSIVE_NQ_CL = False
 
 
 def _cl_active() -> bool:
