@@ -647,7 +647,10 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                         else:
                             _answer_callback(cb_id, "1시간봉 진입 확인됨!")
                             _clear_inline_buttons(chat_id, mid)
-                            send_telegram("✅ [1시간봉 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
+                            if act_1h.get("status") == "PENDING":
+                                send_telegram("✅ [1시간봉 스톱 예약 확인] 아직 미체결이에요. 체결되면 바로 알려드리고 본절·추적을 시작할게요.")
+                            else:
+                                send_telegram("✅ [1시간봉 진입 확인] 본절·트레일링까지 끝까지 실시간 추적할게요!")
                     elif cb_data.startswith("entry_no:1h"):
                         parts_cb = cb_data.split(":")
                         btn_sid = parts_cb[2] if len(parts_cb) >= 3 else ""
@@ -1317,7 +1320,6 @@ def _arm_larry_stop(now_kst: datetime, state: dict) -> bool:
     forming = [b for b in raw if b["dt"] == bar_open_dt]
     if len(done) < 70 or not forming or done[-1]["dt"] != bar_open_dt - timedelta(hours=1):
         return False  # 시세 미수신·봉 누락: 다음 주기 재시도 (키 미기록)
-    state["last_larry_arm_bar"] = key
     compute_indicators(done)
     trs = [
         max(float(b["high"]) - float(b["low"]), abs(float(b["high"]) - float(done[i - 1]["close"])), abs(float(b["low"]) - float(done[i - 1]["close"])))
@@ -1328,10 +1330,14 @@ def _arm_larry_stop(now_kst: datetime, state: dict) -> bool:
     bar_open = float(forming[0]["open"])
     lv = larry_stop_levels(bar_open, float(prev["high"]), float(prev["low"]), int(prev.get("supertrend_dir", 0)), atr)
     if not lv:
+        state["last_larry_arm_bar"] = key
         save_bot_state(state)
         return False
     live = fetch_latest_price(prefer_source=feed_src)
-    if live is None or (lv["dir"] == "LONG" and live >= lv["stop"]) or (lv["dir"] == "SHORT" and live <= lv["stop"]):
+    if live is None:
+        return False  # 일시적 시세 실패: 키 미기록 → 다음 주기 재시도
+    state["last_larry_arm_bar"] = key
+    if (lv["dir"] == "LONG" and live >= lv["stop"]) or (lv["dir"] == "SHORT" and live <= lv["stop"]):
         save_bot_state(state)
         print(f"[래리 스톱 스킵] 현재가 {live} 가 이미 스톱 {lv['stop']} 을 지나 있음(추격 금지)")
         return False
@@ -1355,33 +1361,58 @@ def _arm_larry_stop(now_kst: datetime, state: dict) -> bool:
 
 
 def _track_pending_1h_stop(now_kst: datetime, state: dict, sig1h: dict) -> None:
-    """PENDING 래리 스톱: 체결(1틱 터치) 시 OPEN 전환, 봉 마감까지 미체결이면 취소."""
+    """PENDING 래리 스톱 추적.
+
+    · 예약 분봉부터 유효시각(봉 마감) 전까지의 1분봉만 본다(마감 이후 터치는 체결 아님).
+    · 예약 분봉에서만 닿았으면(예약 전 가격일 수 있음) 체결로 보되 HTS 확인을 요청한다.
+    · 체결 분봉의 불리한 극값도 손절 판정에 넣는다(체결 직후 같은 분 손절 → 유령 포지션 방지).
+    · 시세를 못 받아도 유효시각이 지나면 만료하되, 체결 여부를 모르면 오늘 1H 를 잠가 2계약을 막는다.
+    """
     created = float(sig1h.get("created_at", time.time()))
-    since = created - (created % 60) + 60.0   # 예약 전 가격이 섞인 분봉 제외
-    cur_p, hi, lo = _live_price_and_range(since)
-    if cur_p is None:
-        return
+    exp_ts = float(sig1h.get("expires_at", created + 3600.0))
+    arm_min = created - (created % 60)
     stop = float(sig1h["entry"])
-    if sig1h["dir"] == "LONG":
-        filled = max(cur_p, hi if hi is not None else cur_p) >= stop
-    else:
-        filled = min(cur_p, lo if lo is not None else cur_p) <= stop
-    if filled:
-        t_fill = time.time()
+    is_long = sig1h["dir"] == "LONG"
+    s_date = (now_kst - timedelta(hours=8)).date().isoformat()
+    bars_1m, _src = _tv_fetch_timed("1", 75, TV_SYMBOL)
+    win = [b for b in (bars_1m or []) if arm_min <= b["dt"].timestamp() < exp_ts]
+    covered = bool(bars_1m) and float(bars_1m[0]["dt"].timestamp()) <= arm_min   # 예약 이후 구간을 빠짐없이 받았는가
+    touch = next((b for b in win if (float(b["high"]) >= stop if is_long else float(b["low"]) <= stop)), None)
+    if touch is not None:
+        t_min = touch["dt"].timestamp()
+        only_arm_minute = t_min == arm_min
         sig1h["status"] = "OPEN"
-        sig1h["filled_at"] = t_fill
-        sig1h["last_chk"] = t_fill - (t_fill % 60) + 60.0  # 체결 분봉의 체결 전 고저 제외
+        sig1h["filled_at"] = t_min
+        sig1h["last_chk"] = t_min          # 체결 분봉의 불리한 꼬리부터 손절 판정 (보수적)
         sig1h["peak"] = stop
         state["active_1h_signal"] = sig1h
-        state["last_1h_trade_date"] = (now_kst - timedelta(hours=8)).date().isoformat()
-        ok = send_reliable(f"✅ [1시간봉 래리 스톱 체결] HTS {to_hts(stop, state)} 도달! 지금부터 본절·추적 손절 추적", state)
-        log_trade_event("1H_FILLED", sig1h["dir"], stop, state, sl_oanda=float(sig1h["sl"]), telegram_ok=ok, note="rule=larry_stop")
+        state["last_1h_trade_date"] = s_date
+        note = ("\n⚠️ 예약 직후 같은 1분 안에서 닿았어요(예약 전 가격일 수 있음). HTS 체결 여부를 확인하고, 미체결이면 ❌ 버튼으로 패스하세요."
+                if only_arm_minute else "")
+        ok = send_reliable(f"✅ [1시간봉 래리 스톱 체결] HTS {to_hts(stop, state)} 도달! 지금부터 본절·추적 손절 추적{note}",
+                           state, reply_markup=entry_confirm_markup("1h", str(sig1h.get("signal_id", ""))) if only_arm_minute else None)
+        log_trade_event("1H_FILLED", sig1h["dir"], stop, state, sl_oanda=float(sig1h["sl"]), telegram_ok=ok,
+                        note="rule=larry_stop" + (" | arm_minute_touch" if only_arm_minute else ""))
         save_bot_state(state)
-    elif time.time() >= float(sig1h.get("expires_at", created + 3600.0)):
-        log_trade_event("1H_EXPIRED", sig1h["dir"], cur_p, state, sl_oanda=float(sig1h["sl"]), telegram_ok=True, note="rule=larry_stop")
+        return
+    if time.time() < exp_ts:
+        return
+    # 유효시각 경과 · 체결 증거 없음
+    verified = covered and bool(win) and win[-1]["dt"].timestamp() >= exp_ts - 120.0
+    if verified:
+        log_trade_event("1H_EXPIRED", sig1h["dir"], float(win[-1]["close"]), state, sl_oanda=float(sig1h["sl"]), telegram_ok=True, note="rule=larry_stop")
         send_reliable(f"⌛ [래리 스톱 미체결 취소] {to_hts(stop, state)} 봉 마감까지 미도달 → 예약 주문 취소하세요", state)
-        state["active_1h_signal"] = None
-        save_bot_state(state)
+    else:
+        state["last_1h_trade_date"] = s_date   # 체결 여부 불명: 오늘 1H 추가 예약 금지 (2계약 방지)
+        log_trade_event("1H_EXPIRED", sig1h["dir"], stop, state, sl_oanda=float(sig1h["sl"]), telegram_ok=True, note="rule=larry_stop | unverified")
+        send_reliable(
+            f"⚠️ [래리 스톱 체결 여부 확인 필요] 시세가 끊겨 {to_hts(stop, state)} 터치 여부를 확인하지 못했어요.\n"
+            f"• HTS에서 체결됐는지 확인하세요. 체결됐다면 손절 {to_hts(float(sig1h['sl']), state)} 예약을 꼭 유지하세요.\n"
+            f"• 오늘 밤 1H 추가 신호는 막아 둡니다(1계약 원칙).",
+            state,
+        )
+    state["active_1h_signal"] = None
+    save_bot_state(state)
 
 
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
@@ -1573,8 +1604,14 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     if state.get("active_signal") is not None or _cl_active():
         return  # 1계약 고정: 5분봉 포지션(또는 오일 포지션)이 있으면 1H 신규 진입 보류
-    if UPG.get("larry_intrabar") and _arm_larry_stop(now_kst, state):
-        return
+    _eval_1h_close_rules(now_kst, state, s_date)
+    # [가설 H1] 종가 규칙(전일 고저·EMA20·일봉 S/R)을 먼저 판정하고, 진입이 없을 때만 래리 스톱을 예약한다
+    if UPG.get("larry_intrabar") and state.get("active_1h_signal") is None and state.get("last_1h_trade_date") != s_date:
+        _arm_larry_stop(now_kst, state)
+
+
+def _eval_1h_close_rules(now_kst: datetime, state: dict, s_date: str) -> None:
+    """1H 봉 마감 기준 진입 규칙(전일 고저 돌파 · EMA20 · 일봉 S/R · 종가 래리)."""
     bars, feed_src = fetch_1h_bars()
     bars = [b for b in bars if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
     if len(bars) < 70 or (now_kst - bars[-1]["dt"]).total_seconds() > 7800:
