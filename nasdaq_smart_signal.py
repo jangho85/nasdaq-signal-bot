@@ -177,6 +177,16 @@ def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | No
 
 H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry")
 H1_RULES = _cfg_rules("H1_RULES", H1_DEFAULT_RULES, allowed=H1_RULE_ORDER)
+# 서머타임 월요일 07시(KST) 개장 봉이 KST-8h 기준 '일요일 1봉 세션'이 되는 문제 보정 (검증용 스위치, 기본 off = 기존 동작)
+#   "off"   : 기존 그대로
+#   "merge" : 일요일로 잡힌 봉을 월요일 하루에 합친다 (월요일의 전일 = 금요일)
+#   "skip"  : 전일이 일요일 세션이면 그날만 prevday_break 를 쉰다 (다른 규칙은 그대로)
+# 겨울(EST)에는 KST-8h 키가 일요일이 되는 봉이 없어 세 값 모두 동작이 같다. 화~금 기준도 바꾸지 않는다.
+PREVDAY_SUNDAY_FIX_MODES = ("off", "merge", "skip")
+PREVDAY_SUNDAY_FIX = str(_CFG.get("PREVDAY_SUNDAY_FIX") or os.getenv("PREVDAY_SUNDAY_FIX") or "off").strip().lower()
+if PREVDAY_SUNDAY_FIX not in PREVDAY_SUNDAY_FIX_MODES:
+    print(f"⚠️ [PREVDAY_SUNDAY_FIX] 알 수 없는 값 무시: {PREVDAY_SUNDAY_FIX!r} (가능: {list(PREVDAY_SUNDAY_FIX_MODES)}) → off")
+    PREVDAY_SUNDAY_FIX = "off"
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================
@@ -235,6 +245,14 @@ def et_to_kst(d: date, hh: int, mm: int) -> datetime:
     off = 4 if us_dst_on_date(d) else 5
     naive_utc = datetime(d.year, d.month, d.day, hh, mm) + timedelta(hours=off)
     return naive_utc.replace(tzinfo=timezone.utc).astimezone(KST)
+
+
+def h1_day_key(dt: datetime, fix: str | None = None) -> date:
+    """1H 전일 고저용 '하루' 키. 기본은 KST-8h. fix='merge' 이면 일요일 키(서머타임 월 07시 봉)를 월요일로 합친다."""
+    d = (dt - timedelta(hours=8)).date()
+    if (PREVDAY_SUNDAY_FIX if fix is None else fix) == "merge" and d.weekday() == 6:
+        d += timedelta(days=1)
+    return d
 
 
 def round_tick(price: float, tick: float = 0.25) -> float:
@@ -1502,7 +1520,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         b["atr14"] = sum(trs_1h[-14:]) / min(len(trs_1h), 14)
     day_hl, cur_d, hi, lo = {}, None, -1e9, 1e9
     for b in bars:
-        sd = (b["dt"] - timedelta(hours=8)).date()
+        sd = h1_day_key(b["dt"])
         if cur_d != sd:
             if cur_d is not None:
                 day_hl[cur_d] = (hi, lo)
@@ -1558,6 +1576,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     rule_1h = "prevday_break"   # 진입 규칙 식별자(매매일지 note) — 규칙별 성적 분리 판정용
     if "prevday_break" not in H1_RULES:
         pass
+    elif PREVDAY_SUNDAY_FIX == "skip" and ds[-2].weekday() == 6:
+        pass   # 전일 = 서머타임 '일요일 1봉 세션' → 전일 돌파 판정 쉼
     elif pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
         sig_dir = "LONG"
     elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
