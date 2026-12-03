@@ -2595,10 +2595,12 @@ def _agg(rows: list[dict], krw_per_unit: float) -> dict:
 
 
 def _split_day_week(rows: list[dict], now: datetime) -> tuple[list[dict], list[dict]]:
+    # 청산 시각도 현재 시각과 같은 '06:00 경계 세션'으로 환산해 비교한다.
+    # (23:30~01:00 창구는 자정을 넘기므로, 00:20 청산은 전날 세션 손익이다)
     sess = _sess_date_str(now)
     wk = _week_start(now - timedelta(hours=6))
-    day_rows = [r for r in rows if r["ts"].date().isoformat() == sess]
-    wk_rows = [r for r in rows if r["ts"] >= wk]
+    day_rows = [r for r in rows if _sess_date_str(r["ts"]) == sess]
+    wk_rows = [r for r in rows if r["ts"] - timedelta(hours=6) >= wk]
     return day_rows, wk_rows
 
 
