@@ -212,71 +212,111 @@ def adx_series(bars: list[dict], n: int = 14) -> list[float]:
     return adx
 
 
+SWING_SL_CAP_PT = 500.0
+SWING_RSI2_TH = 12.0
+SWING_MAX_ATR_PCT = 1.8
+SWING_RSI2_MAX_GAP_PCT = 7.0
+
+
 def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
-    """일봉 마감 기준 ADX >= 20 추세장 내 20일선 지정가 대기 신호 산출 (미마감 오늘 일봉 제외)."""
+    """일봉 마감 기준 ADX >= 20 추세장 내 20일선 지정가 + 상승장 RSI(2)<=12(ATR%<=1.8%, SL 500pt 캡) 신호 산출."""
     if len(dbars) < 71:
         return None
     # 마지막 봉이 오늘(진행 중) 일봉이면 제외해 데이터 누수·리페인트 방지
     if dbars[-1]["time"].date() >= datetime.now(timezone(timedelta(hours=9))).date():
         dbars = dbars[:-1]
+    if len(dbars) < 71:
+        return None
     d_closes = [b["c"] for b in dbars]
     ema20 = ema_series(d_closes, 20)
     ema60 = ema_series(d_closes, 60)
     atr14 = atr_series(dbars, 14)
     adx14 = adx_series(dbars, 14)
+    st10 = supertrend_dir(dbars, 10, 3.0)
+    rsi2 = rsi_simple(d_closes, 2)
 
     i = len(dbars) - 1
     b = dbars[i]
     prev = dbars[i - 1]
     a = atr14[i]
+    sl_dist_base = 2.0 * a
+    sl_dist_rsi2 = min(2.0 * a, SWING_SL_CAP_PT)
 
     if adx14[i] < 20.0:
         return None
     gap = abs(ema20[i] - ema60[i]) / ema60[i] * 100.0 if ema60[i] else 0.0
-    if gap > 4.5:
-        return None
+    if gap <= 4.5:
+        if ema20[i] > ema60[i]:
+            touched = prev["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005
+            if touched and b["c"] > ema20[i] and b["c"] > b["o"]:
+                limit_p = round(min(b["c"], ema20[i]), 2)
+                sl_p = round(limit_p - sl_dist_base, 2)
+                be_trigger = round(limit_p + 2.0 * a, 2)
+                trail_trigger = round(limit_p + 3.0 * a, 2)
+                return {
+                    "horizon": "스윙 (D번 · ADX≥20 지정가)",
+                    "side": "LONG",
+                    "close": round(b["c"], 2),
+                    "limit_entry": limit_p,
+                    "sl": sl_p,
+                    "be_trigger": be_trigger,
+                    "trail_trigger": trail_trigger,
+                    "sl_dist": round(limit_p - sl_p, 1),
+                    "atr": round(a, 2),
+                    "adx": round(adx14[i], 1),
+                    "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 눌림 양봉 마감 -> 20일선 지정가 대기",
+                    "time": b["time"].strftime("%Y-%m-%d"),
+                }
 
-    if ema20[i] > ema60[i]:
-        touched = prev["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005
-        if touched and b["c"] > ema20[i] and b["c"] > b["o"]:
-            limit_p = round(min(b["c"], ema20[i]), 2)
-            sl_p = round(limit_p - 2.0 * a, 2)
-            be_trigger = round(limit_p + 2.0 * a, 2)
-            trail_trigger = round(limit_p + 3.0 * a, 2)
-            return {
-                "horizon": "스윙 (D번 · ADX≥20 지정가)",
-                "side": "LONG",
-                "close": round(b["c"], 2),
-                "limit_entry": limit_p,
-                "sl": sl_p,
-                "be_trigger": be_trigger,
-                "trail_trigger": trail_trigger,
-                "sl_dist": round(limit_p - sl_p, 1),
-                "adx": round(adx14[i], 1),
-                "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 눌림 양봉 마감 -> 20일선 지정가 대기",
-                "time": b["time"].strftime("%Y-%m-%d"),
-            }
+        if ema20[i] < ema60[i]:
+            touched = prev["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995
+            if touched and b["c"] < ema20[i] and b["c"] < b["o"]:
+                limit_p = round(max(b["c"], ema20[i]), 2)
+                sl_p = round(limit_p + sl_dist_base, 2)
+                be_trigger = round(limit_p - 2.0 * a, 2)
+                trail_trigger = round(limit_p - 3.0 * a, 2)
+                return {
+                    "horizon": "스윙 (D번 · ADX≥20 지정가)",
+                    "side": "SHORT",
+                    "close": round(b["c"], 2),
+                    "limit_entry": limit_p,
+                    "sl": sl_p,
+                    "be_trigger": be_trigger,
+                    "trail_trigger": trail_trigger,
+                    "sl_dist": round(sl_p - limit_p, 1),
+                    "atr": round(a, 2),
+                    "adx": round(adx14[i], 1),
+                    "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 저항 음봉 마감 -> 20일선 지정가 대기",
+                    "time": b["time"].strftime("%Y-%m-%d"),
+                }
 
-    if ema20[i] < ema60[i]:
-        touched = prev["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995
-        if touched and b["c"] < ema20[i] and b["c"] < b["o"]:
-            limit_p = round(max(b["c"], ema20[i]), 2)
-            sl_p = round(limit_p + 2.0 * a, 2)
-            be_trigger = round(limit_p - 2.0 * a, 2)
-            trail_trigger = round(limit_p - 3.0 * a, 2)
-            return {
-                "horizon": "스윙 (D번 · ADX≥20 지정가)",
-                "side": "SHORT",
-                "close": round(b["c"], 2),
-                "limit_entry": limit_p,
-                "sl": sl_p,
-                "be_trigger": be_trigger,
-                "trail_trigger": trail_trigger,
-                "sl_dist": round(sl_p - limit_p, 1),
-                "adx": round(adx14[i], 1),
-                "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 저항 음봉 마감 -> 20일선 지정가 대기",
-                "time": b["time"].strftime("%Y-%m-%d"),
-            }
+    atr_pct = (a / b["c"] * 100.0) if b["c"] else 999.0
+    if (
+        gap <= SWING_RSI2_MAX_GAP_PCT
+        and st10[i] == 1
+        and ema20[i] > ema60[i]
+        and rsi2[i] <= SWING_RSI2_TH
+        and b["c"] > ema20[i]
+        and atr_pct <= SWING_MAX_ATR_PCT
+    ):
+        limit_p = round(b["c"], 2)
+        sl_p = round(limit_p - sl_dist_rsi2, 2)
+        be_trigger = round(limit_p + 2.0 * a, 2)
+        trail_trigger = round(limit_p + 3.0 * a, 2)
+        return {
+            "horizon": "스윙 (D+RSI2 · 상승장 눌림 지정가)",
+            "side": "LONG",
+            "close": round(b["c"], 2),
+            "limit_entry": limit_p,
+            "sl": sl_p,
+            "be_trigger": be_trigger,
+            "trail_trigger": trail_trigger,
+            "sl_dist": round(limit_p - sl_p, 1),
+            "atr": round(a, 2),
+            "adx": round(adx14[i], 1),
+            "reason": f"ADX {adx14[i]:.1f} · ST상승 · RSI2 {rsi2[i]:.1f}≤{SWING_RSI2_TH:.0f} (ATR {atr_pct:.2f}%≤{SWING_MAX_ATR_PCT}%)",
+            "time": b["time"].strftime("%Y-%m-%d"),
+        }
     return None
 
 
@@ -353,6 +393,54 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
     return None
 
 
+def advance_swing_pos(sp: dict | None, d_eval: list[dict], d_ema60: list[float], d_atr14: list[float]) -> tuple[dict | None, str | None]:
+    """백테스트와 동일한 규칙(2거래일 체결 유효, 본절+2ATR, 추적+3ATR, 손절·EMA60 이탈)으로 swing_pos를 봉 순서대로 갱신한다."""
+    if not sp or len(d_eval) < 2:
+        return sp, None
+    sig_dt = datetime.strptime(sp["time"], "%Y-%m-%d").date()
+    last_chk = datetime.strptime(sp.get("last_checked", sp["time"]), "%Y-%m-%d").date()
+    bars_after_sig = 0
+    for idx, b in enumerate(d_eval):
+        b_dt = b["time"].date()
+        if b_dt <= sig_dt:
+            continue
+        bars_after_sig += 1
+        if b_dt <= last_chk:
+            continue
+        sp["last_checked"] = b["time"].strftime("%Y-%m-%d")
+        fresh = False
+        if not sp.get("filled"):
+            if bars_after_sig <= 2 and b["l"] <= sp["entry"] <= b["h"]:
+                sp["filled"] = True
+                sp["peak"] = sp["entry"]
+                sp["trough"] = sp["entry"]
+                fresh = True
+            elif bars_after_sig >= 2:
+                return None, None
+        if sp.get("filled"):
+            pa = float(sp.get("atr") or d_atr14[idx] or 200.0)
+            a_now = float(d_atr14[idx] or pa)
+            if sp["side"] == "LONG":
+                if not fresh:
+                    sp["peak"] = max(float(sp.get("peak", sp["entry"])), b["h"])
+                if sp["peak"] - sp["entry"] >= 2.0 * pa:
+                    sp["sl"] = max(float(sp["sl"]), sp["entry"] + 0.1 * pa)
+                if sp["peak"] - sp["entry"] >= 3.0 * pa:
+                    sp["sl"] = max(float(sp["sl"]), sp["peak"] - 1.5 * a_now)
+                if b["l"] <= sp["sl"] or b["c"] < d_ema60[idx]:
+                    return None, b["time"].strftime("%Y-%m-%d")
+            else:
+                if not fresh:
+                    sp["trough"] = min(float(sp.get("trough", sp["entry"])), b["l"])
+                if sp["entry"] - sp["trough"] >= 2.0 * pa:
+                    sp["sl"] = min(float(sp["sl"]), sp["entry"] - 0.1 * pa)
+                if sp["entry"] - sp["trough"] >= 3.0 * pa:
+                    sp["sl"] = min(float(sp["sl"]), sp["trough"] + 1.5 * a_now)
+                if b["h"] >= sp["sl"] or b["c"] > d_ema60[idx]:
+                    return None, b["time"].strftime("%Y-%m-%d")
+    return sp, None
+
+
 def check_and_notify() -> bool:
     """알림 점검. 전송 실패가 있었으면 False (호출자가 같은 창 안에서 재시도할 수 있음)."""
     _SEND_FAIL[0] = 0
@@ -384,13 +472,33 @@ def check_and_notify() -> bool:
                         state["long_pos"] = None
                         state["last_long_exit"] = w_key
 
+    if len(dbars) >= 65:
+        d_eval = dbars[:-1] if dbars[-1]["time"].date() >= datetime.now(KST).date() else dbars
+        sp = state.get("swing_pos")
+        if sp and len(d_eval) >= 2:
+            d_ema60 = ema_series([x["c"] for x in d_eval], 60)
+            d_atr14 = atr_series(d_eval, 14)
+            new_sp, exit_key = advance_swing_pos(sp, d_eval, d_ema60, d_atr14)
+            state["swing_pos"] = new_sp
+            if exit_key:
+                state["last_swing_exit"] = exit_key
+
     sw = evaluate_swing_signal(dbars)
     lg = evaluate_long_signal(wbars)
 
-    if sw and state.get("last_swing") != f"{sw['time']}_{sw['side']}":
+    if sw and not state.get("swing_pos") and state.get("last_swing") != f"{sw['time']}_{sw['side']}":
         msg = build_swing_message(sw)
         if send_telegram(msg):
             state["last_swing"] = f"{sw['time']}_{sw['side']}"
+            state["swing_pos"] = {
+                "side": sw["side"],
+                "time": sw["time"],
+                "last_checked": sw["time"],
+                "entry": sw["limit_entry"],
+                "sl": sw["sl"],
+                "atr": sw.get("atr", 200.0),
+                "filled": False,
+            }
         print("SWING_SIGNAL:", sw)
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
@@ -400,8 +508,8 @@ def check_and_notify() -> bool:
             state["last_long"] = f"{lg['time']}_{lg['side']}"
         print("LONG_SIGNAL:", lg)
 
-    # 신호가 있는데 상태에 기록되지 않았다면 전송 실패 → False (같은 창에서 재시도)
-    _unsent = bool(sw and state.get("last_swing") != f"{sw['time']}_{sw['side']}") or bool(lg and state.get("last_long") != f"{lg['time']}_{lg['side']}")
+    # 신호가 있는데 상태에 기록되지 않았다면 전송 실패 → False (보유 중 차단은 정상)
+    _unsent = bool(sw and not state.get("swing_pos") and state.get("last_swing") != f"{sw['time']}_{sw['side']}") or bool(lg and state.get("last_long") != f"{lg['time']}_{lg['side']}")
     tmp = SWING_STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -417,6 +525,8 @@ def backtest_5y() -> None:
     ema60 = ema_series(d_closes, 60)
     atr14 = atr_series(dbars, 14)
     adx14 = adx_series(dbars, 14)
+    st10 = supertrend_dir(dbars, 10, 3.0)
+    rsi2 = rsi_simple(d_closes, 2)
 
     swing_trades = []
     pos = None
@@ -470,13 +580,21 @@ def backtest_5y() -> None:
                     swing_trades.append({"dir": "SHORT", "pnl": pos["entry"] - b["c"], "days": i - pos["idx"], "exit": b["time"].strftime("%Y-%m-%d")})
                     pos = None
 
-        if not pos and not pending_order and adx14[i] >= 20.0 and (abs(ema20[i] - ema60[i]) / ema60[i] * 100.0 if ema60[i] else 0.0) <= 4.5:
-            if ema20[i] > ema60[i] and (dbars[i - 1]["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005) and b["c"] > ema20[i] and b["c"] > b["o"]:
-                lim = min(b["c"], ema20[i])
-                pending_order = {"dir": 1, "limit": lim, "sl": lim - 2.0 * a, "a": a, "created": i}
-            elif ema20[i] < ema60[i] and (dbars[i - 1]["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995) and b["c"] < ema20[i] and b["c"] < b["o"]:
-                lim = max(b["c"], ema20[i])
-                pending_order = {"dir": -1, "limit": lim, "sl": lim + 2.0 * a, "a": a, "created": i}
+        if not pos and not pending_order and adx14[i] >= 20.0:
+            _gap = abs(ema20[i] - ema60[i]) / ema60[i] * 100.0 if ema60[i] else 0.0
+            _sl_base = 2.0 * a
+            _sl_rsi2 = min(2.0 * a, SWING_SL_CAP_PT)
+            if _gap <= 4.5:
+                if ema20[i] > ema60[i] and (dbars[i - 1]["l"] <= ema20[i - 1] * 1.005 or b["l"] <= ema20[i] * 1.005) and b["c"] > ema20[i] and b["c"] > b["o"]:
+                    lim = min(b["c"], ema20[i])
+                    pending_order = {"dir": 1, "limit": lim, "sl": lim - _sl_base, "a": a, "created": i}
+                elif ema20[i] < ema60[i] and (dbars[i - 1]["h"] >= ema20[i - 1] * 0.995 or b["h"] >= ema20[i] * 0.995) and b["c"] < ema20[i] and b["c"] < b["o"]:
+                    lim = max(b["c"], ema20[i])
+                    pending_order = {"dir": -1, "limit": lim, "sl": lim + _sl_base, "a": a, "created": i}
+            _atr_pct = (a / b["c"] * 100.0) if b["c"] else 999.0
+            if not pending_order and _gap <= SWING_RSI2_MAX_GAP_PCT and st10[i] == 1 and ema20[i] > ema60[i] and rsi2[i] <= SWING_RSI2_TH and b["c"] > ema20[i] and _atr_pct <= SWING_MAX_ATR_PCT:
+                lim = b["c"]
+                pending_order = {"dir": 1, "limit": lim, "sl": lim - _sl_rsi2, "a": a, "created": i}
 
     w_closes = [b["c"] for b in wbars]
     w_ema10 = ema_series(w_closes, 10)
