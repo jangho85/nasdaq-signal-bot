@@ -549,6 +549,39 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                             send_telegram("⚠️ 차트 이미지 전송에 실패했어요.")
                 except Exception as exc_ch:
                     send_telegram(f"⚠️ 차트 생성 오류: {exc_ch}")
+            elif text in ("/모의", "모의", "모의투자", "/paper"):
+                try:
+                    req_p = urllib.request.Request(
+                        f"https://raw.githubusercontent.com/jangho85/nasdaq-signal-bot/paper-data/paper_summary.json?t={int(time.time())}",
+                        headers={"User-Agent": "Mozilla/5.0"},
+                    )
+                    with urllib.request.urlopen(req_p, timeout=10) as rp:
+                        ps = json.loads(rp.read().decode("utf-8"))
+                    t_cnt = ps.get("total_trades", 0)
+                    w_cnt = ps.get("wins", 0)
+                    l_cnt = ps.get("losses", 0)
+                    wr = (w_cnt / t_cnt * 100) if t_cnt else 0.0
+                    lines_p = [
+                        f"🧪 [모의투자 현황 · NQ 1계약]",
+                        f"📊 누적: {t_cnt}전 {w_cnt}승 {l_cnt}패 ({wr:.1f}%)",
+                        f"💰 총 손익: {ps.get('total_pt', 0):+.2f}pt ({ps.get('total_krw', 0):+,d}원)",
+                    ]
+                    p5 = ps.get("pos_5m")
+                    p1h = ps.get("pos_1h")
+                    if p5:
+                        lines_p.append(f"• 5m 보유: {p5.get('style')} {p5.get('dir')} ({p5.get('ep')} / 손절 {p5.get('sl')})")
+                    else:
+                        lines_p.append("• 5m 보유: 없음")
+                    if p1h:
+                        lines_p.append(f"• 1H 보유: {p1h.get('style')} {p1h.get('dir')} ({p1h.get('ep')} / 손절 {p1h.get('sl')})")
+                    rec = ps.get("recent", [])
+                    if rec:
+                        lines_p.append("\n🕒 최근 청산:")
+                        for r in rec[:5]:
+                            lines_p.append(f"• {r.get('closed_at', '')[5:16]} {r.get('style')} {r.get('dir')} {int(float(r.get('pnl_krw', 0))):+,d}원")
+                    send_telegram("\n".join(lines_p))
+                except Exception as exc_p:
+                    send_telegram(f"⚠️ 모의투자 조회 실패: {exc_p}")
             elif text in ("/업데이트", "업데이트", "/update"):
                 check_and_auto_update(force=True, active_signal=None)
             elif text in ("/로그동기화", "로그동기화", "/sync"):
