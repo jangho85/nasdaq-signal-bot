@@ -211,33 +211,55 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
         week_monday = now_et - timedelta(days=now_et.weekday())
         if wbars[-1]["time"].date() >= week_monday:
             wbars = wbars[:-1]  # 주중 미완성 주봉 제외 (마감된 주봉만 평가)
-    if len(wbars) < 35:
+    if len(wbars) < 65:
         return None
     w_closes = [b["c"] for b in wbars]
-    w_ema10 = ema_series(w_closes, 10)
-    w_ema30 = ema_series(w_closes, 30)
-    w_atr = atr_series(wbars, 10)
+    w_ema12 = ema_series(w_closes, 12)
+    w_ema26 = ema_series(w_closes, 26)
+    w_ema60 = ema_series(w_closes, 60)
+    w_atr = atr_series(wbars, 14)
+    w_adx = adx_series(wbars, 14)
     i = len(wbars) - 1
     b = wbars[i]
     prev = wbars[i - 1]
     a = w_atr[i]
-    gap = abs(w_ema10[i] - w_ema30[i]) / w_ema30[i] * 100.0 if w_ema30[i] else 0.0
+    gap = abs(w_ema12[i] - w_ema26[i]) / w_ema26[i] * 100.0 if w_ema26[i] else 0.0
     if gap > 5.0:
         return None
 
-    if b["c"] > w_ema10[i] and w_ema10[i] > w_ema30[i] and not (prev["c"] > w_ema10[i - 1] and w_ema10[i - 1] > w_ema30[i - 1]):
+    if b["c"] > w_ema12[i] and w_ema12[i] > w_ema26[i] and not (prev["c"] > w_ema12[i - 1] and w_ema12[i - 1] > w_ema26[i - 1]):
         limit_p = round(b["c"], 2)
         return {
-            "horizon": "장기 (2~3개월 · 롱 전용)",
+            "horizon": "장기 (2~3개월 · EMA12/26)",
             "side": "LONG",
             "close": round(b["c"], 2),
             "limit_entry": limit_p,
             "sl_ref": round(limit_p - 2.0 * a, 2),
-            "exit_rule": "본절 +500pt · +1,500pt 돌파 후 -600pt 추적 (또는 10주선 2주 이탈)",
+            "exit_rule": "본절 +500pt · +1,500pt 돌파 후 -600pt 추적 (또는 12주선 2주 이탈)",
             "time": b["time"].strftime("%Y-%m-%d"),
         }
 
-    # 7.6년 실차트 검증 결과 나스닥 주봉 역추세 숏은 손익비 역전으로 제외 (롱 전용)
+    # 진짜 하락장 숏 3중 필터: 60주선 아래 + 주봉 ADX>=22 + 패닉바닥(ATR%<=7%) + 최대 손절 -500pt 캡
+    atr_pct = (a / b["c"] * 100.0) if b["c"] > 0 else 99.0
+    if (
+        b["c"] < w_ema12[i]
+        and w_ema12[i] < w_ema26[i]
+        and not (prev["c"] < w_ema12[i - 1] and w_ema12[i - 1] < w_ema26[i - 1])
+        and b["c"] < w_ema60[i]
+        and w_adx[i] >= 22.0
+        and atr_pct <= 7.0
+    ):
+        limit_p = round(b["c"], 2)
+        sl_pts = min(2.0 * a, 500.0)
+        return {
+            "horizon": "장기 하락장 숏 (EMA12/26 · 3중필터)",
+            "side": "SHORT",
+            "close": round(b["c"], 2),
+            "limit_entry": limit_p,
+            "sl_ref": round(limit_p + sl_pts, 2),
+            "exit_rule": "최대손절 -500pt · 본절 +500pt · +1,200pt 돌파 후 -500pt 추적 (또는 12주선 2주 회복)",
+            "time": b["time"].strftime("%Y-%m-%d"),
+        }
     return None
 
 
@@ -254,21 +276,21 @@ def check_and_notify() -> bool:
         except Exception:
             state = {}
 
-    if len(wbars) >= 35:
+    if len(wbars) >= 65:
         w_eval = wbars[:-1] if wbars[-1]["time"].date() >= (datetime.now(ET).date() - timedelta(days=datetime.now(ET).date().weekday())) else wbars
         w_closes = [b["c"] for b in w_eval]
-        w_ema10 = ema_series(w_closes, 10)
+        w_ema12 = ema_series(w_closes, 12)
         lp = state.get("long_pos")
         if lp and len(w_eval) >= 2:
             wi = len(w_eval) - 1
             w_key = w_eval[wi]["time"].strftime("%Y-%m-%d")
             if state.get("last_long_exit") != w_key:
-                if lp["side"] == "LONG" and w_eval[wi]["c"] < w_ema10[wi] and w_eval[wi - 1]["c"] < w_ema10[wi - 1]:
-                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
+                if lp["side"] == "LONG" and w_eval[wi]["c"] < w_ema12[wi] and w_eval[wi - 1]["c"] < w_ema12[wi - 1]:
+                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 12주선({w_ema12[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
                         state["long_pos"] = None
                         state["last_long_exit"] = w_key
-                elif lp["side"] == "SHORT" and w_eval[wi]["c"] > w_ema10[wi] and w_eval[wi - 1]["c"] > w_ema10[wi - 1]:
-                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 10주선({w_ema10[wi]:,.2f}) 2주 연속 종가 회복 확인\n• 숏 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
+                elif lp["side"] == "SHORT" and w_eval[wi]["c"] > w_ema12[wi] and w_eval[wi - 1]["c"] > w_ema12[wi - 1]:
+                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 12주선({w_ema12[wi]:,.2f}) 2주 연속 종가 회복 확인\n• 숏 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
                         state["long_pos"] = None
                         state["last_long_exit"] = w_key
 
