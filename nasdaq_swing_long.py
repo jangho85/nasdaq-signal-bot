@@ -262,6 +262,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
                     "be_trigger": be_trigger,
                     "trail_trigger": trail_trigger,
                     "sl_dist": round(limit_p - sl_p, 1),
+                    "atr": round(a, 2),
                     "adx": round(adx14[i], 1),
                     "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 눌림 양봉 마감 -> 20일선 지정가 대기",
                     "time": b["time"].strftime("%Y-%m-%d"),
@@ -283,6 +284,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
                     "be_trigger": be_trigger,
                     "trail_trigger": trail_trigger,
                     "sl_dist": round(sl_p - limit_p, 1),
+                    "atr": round(a, 2),
                     "adx": round(adx14[i], 1),
                     "reason": f"ADX {adx14[i]:.1f}(추세장) + 일봉 20EMA 저항 음봉 마감 -> 20일선 지정가 대기",
                     "time": b["time"].strftime("%Y-%m-%d"),
@@ -310,6 +312,7 @@ def evaluate_swing_signal(dbars: list[dict]) -> dict | None:
             "be_trigger": be_trigger,
             "trail_trigger": trail_trigger,
             "sl_dist": round(limit_p - sl_p, 1),
+            "atr": round(a, 2),
             "adx": round(adx14[i], 1),
             "reason": f"ADX {adx14[i]:.1f} · ST상승 · RSI2 {rsi2[i]:.1f}≤{SWING_RSI2_TH:.0f} (ATR {atr_pct:.2f}%≤{SWING_MAX_ATR_PCT}%)",
             "time": b["time"].strftime("%Y-%m-%d"),
@@ -390,6 +393,54 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
     return None
 
 
+def advance_swing_pos(sp: dict | None, d_eval: list[dict], d_ema60: list[float], d_atr14: list[float]) -> tuple[dict | None, str | None]:
+    """백테스트와 동일한 규칙(2거래일 체결 유효, 본절+2ATR, 추적+3ATR, 손절·EMA60 이탈)으로 swing_pos를 봉 순서대로 갱신한다."""
+    if not sp or len(d_eval) < 2:
+        return sp, None
+    sig_dt = datetime.strptime(sp["time"], "%Y-%m-%d").date()
+    last_chk = datetime.strptime(sp.get("last_checked", sp["time"]), "%Y-%m-%d").date()
+    bars_after_sig = 0
+    for idx, b in enumerate(d_eval):
+        b_dt = b["time"].date()
+        if b_dt <= sig_dt:
+            continue
+        bars_after_sig += 1
+        if b_dt <= last_chk:
+            continue
+        sp["last_checked"] = b["time"].strftime("%Y-%m-%d")
+        fresh = False
+        if not sp.get("filled"):
+            if bars_after_sig <= 2 and b["l"] <= sp["entry"] <= b["h"]:
+                sp["filled"] = True
+                sp["peak"] = sp["entry"]
+                sp["trough"] = sp["entry"]
+                fresh = True
+            elif bars_after_sig >= 2:
+                return None, None
+        if sp.get("filled"):
+            pa = float(sp.get("atr") or d_atr14[idx] or 200.0)
+            a_now = float(d_atr14[idx] or pa)
+            if sp["side"] == "LONG":
+                if not fresh:
+                    sp["peak"] = max(float(sp.get("peak", sp["entry"])), b["h"])
+                if sp["peak"] - sp["entry"] >= 2.0 * pa:
+                    sp["sl"] = max(float(sp["sl"]), sp["entry"] + 0.1 * pa)
+                if sp["peak"] - sp["entry"] >= 3.0 * pa:
+                    sp["sl"] = max(float(sp["sl"]), sp["peak"] - 1.5 * a_now)
+                if b["l"] <= sp["sl"] or b["c"] < d_ema60[idx]:
+                    return None, b["time"].strftime("%Y-%m-%d")
+            else:
+                if not fresh:
+                    sp["trough"] = min(float(sp.get("trough", sp["entry"])), b["l"])
+                if sp["entry"] - sp["trough"] >= 2.0 * pa:
+                    sp["sl"] = min(float(sp["sl"]), sp["entry"] - 0.1 * pa)
+                if sp["entry"] - sp["trough"] >= 3.0 * pa:
+                    sp["sl"] = min(float(sp["sl"]), sp["trough"] + 1.5 * a_now)
+                if b["h"] >= sp["sl"] or b["c"] > d_ema60[idx]:
+                    return None, b["time"].strftime("%Y-%m-%d")
+    return sp, None
+
+
 def check_and_notify() -> bool:
     """알림 점검. 전송 실패가 있었으면 False (호출자가 같은 창 안에서 재시도할 수 있음)."""
     _SEND_FAIL[0] = 0
@@ -425,22 +476,12 @@ def check_and_notify() -> bool:
         d_eval = dbars[:-1] if dbars[-1]["time"].date() >= datetime.now(KST).date() else dbars
         sp = state.get("swing_pos")
         if sp and len(d_eval) >= 2:
-            d_last = d_eval[-1]
-            d_key = d_last["time"].strftime("%Y-%m-%d")
-            d_ema60 = ema_series([x["c"] for x in d_eval], 60)[-1]
-            sig_dt = datetime.strptime(sp["time"], "%Y-%m-%d").date()
-            # 대기 중 미체결(2거래일 초과) 또는 손절·EMA60 이탈 시 보유 해제
-            bars_since = sum(1 for x in d_eval if x["time"].date() > sig_dt)
-            if not sp.get("filled") and any(x["time"].date() > sig_dt and x["l"] <= sp["entry"] <= x["h"] for x in d_eval):
-                sp["filled"] = True
-            if not sp.get("filled") and bars_since > 2:
-                state["swing_pos"] = None
-            elif sp.get("filled"):
-                hit_sl = (d_last["l"] <= sp["sl"]) if sp["side"] == "LONG" else (d_last["h"] >= sp["sl"])
-                hit_ema = (d_last["c"] < d_ema60) if sp["side"] == "LONG" else (d_last["c"] > d_ema60)
-                if hit_sl or hit_ema:
-                    state["swing_pos"] = None
-                    state["last_swing_exit"] = d_key
+            d_ema60 = ema_series([x["c"] for x in d_eval], 60)
+            d_atr14 = atr_series(d_eval, 14)
+            new_sp, exit_key = advance_swing_pos(sp, d_eval, d_ema60, d_atr14)
+            state["swing_pos"] = new_sp
+            if exit_key:
+                state["last_swing_exit"] = exit_key
 
     sw = evaluate_swing_signal(dbars)
     lg = evaluate_long_signal(wbars)
@@ -449,7 +490,15 @@ def check_and_notify() -> bool:
         msg = build_swing_message(sw)
         if send_telegram(msg):
             state["last_swing"] = f"{sw['time']}_{sw['side']}"
-            state["swing_pos"] = {"side": sw["side"], "time": sw["time"], "entry": sw["limit_entry"], "sl": sw["sl"], "filled": False}
+            state["swing_pos"] = {
+                "side": sw["side"],
+                "time": sw["time"],
+                "last_checked": sw["time"],
+                "entry": sw["limit_entry"],
+                "sl": sw["sl"],
+                "atr": sw.get("atr", 200.0),
+                "filled": False,
+            }
         print("SWING_SIGNAL:", sw)
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":

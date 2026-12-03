@@ -97,8 +97,44 @@ def test_check_and_notify_blocks_consecutive_days():
             nsl.send_telegram = orig_send
 
 
+def test_advance_swing_pos_trailing_missed_bars_and_expiry():
+    bars = _make_uptrend_bars(80, step=45.0, range_pt=120.0, last_drop=0.0)
+    sig_time = bars[-4]["time"].strftime("%Y-%m-%d")
+    ema60 = [19000.0] * len(bars)
+    atr14 = [100.0] * len(bars)
+
+    # 1) 2거래일 내 체결 후 +3ATR 상승 → 추적 손절(peak - 1.5*ATR)로 청산 해제 확인
+    b_trail = [dict(x) for x in bars]
+    entry = 23000.0
+    b_trail[-3]["l"] = entry - 10; b_trail[-3]["h"] = entry + 50; b_trail[-3]["c"] = entry + 20
+    b_trail[-2]["h"] = entry + 400; b_trail[-2]["l"] = entry + 300; b_trail[-2]["c"] = entry + 350  # peak=23400 -> trail sl=23250
+    b_trail[-1]["l"] = 23240.0; b_trail[-1]["h"] = 23380.0; b_trail[-1]["c"] = 23300.0  # 추적 손절 히트
+    sp = {"side": "LONG", "time": sig_time, "last_checked": sig_time, "entry": entry, "sl": entry - 200.0, "atr": 100.0, "filled": False}
+    new_sp, exit_key = nsl.advance_swing_pos(sp, b_trail, ema60, atr14)
+    assert new_sp is None and exit_key == b_trail[-1]["time"].strftime("%Y-%m-%d"), "추적 손절 시 보유 해제되어야 함"
+
+    # 2) 봇이 꺼져 있던 중간 봉(-2)에서 손절 후 마지막 봉(-1)에서 반등해도 누락 없이 해제
+    b_mid = [dict(x) for x in bars]
+    b_mid[-3]["l"] = entry - 10; b_mid[-3]["h"] = entry + 50; b_mid[-3]["c"] = entry + 20
+    b_mid[-2]["l"] = entry - 250.0; b_mid[-2]["h"] = entry + 10; b_mid[-2]["c"] = entry - 50
+    b_mid[-1]["l"] = entry; b_mid[-1]["h"] = entry + 200; b_mid[-1]["c"] = entry + 180
+    sp2 = {"side": "LONG", "time": sig_time, "last_checked": sig_time, "entry": entry, "sl": entry - 200.0, "atr": 100.0, "filled": False}
+    new_sp2, exit_key2 = nsl.advance_swing_pos(sp2, b_mid, ema60, atr14)
+    assert new_sp2 is None and exit_key2 == b_mid[-2]["time"].strftime("%Y-%m-%d"), "중간 봉 손절도 놓치지 말아야 함"
+
+    # 3) 첫 2거래일 미체결 시 3일째 터치 여부와 무관하게 만료 해제
+    b_exp = [dict(x) for x in bars]
+    b_exp[-3]["l"] = entry + 100; b_exp[-3]["h"] = entry + 200
+    b_exp[-2]["l"] = entry + 100; b_exp[-2]["h"] = entry + 200
+    b_exp[-1]["l"] = entry - 50; b_exp[-1]["h"] = entry + 50  # 3일째 터치
+    sp3 = {"side": "LONG", "time": sig_time, "last_checked": sig_time, "entry": entry, "sl": entry - 200.0, "atr": 100.0, "filled": False}
+    new_sp3, exit_key3 = nsl.advance_swing_pos(sp3, b_exp, ema60, atr14)
+    assert new_sp3 is None and exit_key3 is None, "2거래일 미체결 시 만료 해제되어야 함"
+
+
 if __name__ == "__main__":
     test_rsi2_sl_cap_vs_low_atr()
     test_atr_filter_on_exact_same_bars()
     test_check_and_notify_blocks_consecutive_days()
-    print("결과: 3 PASS / 0 FAIL")
+    test_advance_swing_pos_trailing_missed_bars_and_expiry()
+    print("결과: 4 PASS / 0 FAIL")
