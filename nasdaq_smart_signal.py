@@ -1714,8 +1714,8 @@ def fetch_nq_basis_offset(fallback: float = 38.5, price_source: str | None = Non
     return fallback
 
 
-def to_hts(price: float, state: dict) -> float:
-    return round_tick(float(price) + float(state.get("basis_offset", 43.5)))
+def to_hts(price: float, state: dict) -> int:
+    return int(round(float(price) + float(state.get("basis_offset", 43.5))))
 
 
 
