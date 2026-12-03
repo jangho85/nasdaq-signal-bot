@@ -157,7 +157,13 @@ def _cfg_rules(key: str, default: tuple) -> frozenset:
     if v is None or v == "":
         return frozenset(default)
     items = v if isinstance(v, (list, tuple)) else str(v).split(",")
-    picked = frozenset(str(x).strip() for x in items if str(x).strip() in default)
+    names = [str(x).strip().lower() for x in items if str(x).strip()]
+    unknown = [x for x in names if x not in default]
+    if unknown:
+        print(f"⚠️ [{key}] 알 수 없는 규칙 이름 무시: {unknown} (가능: {list(default)})")
+    picked = frozenset(x for x in names if x in default)
+    if not picked:
+        print(f"⚠️ [{key}] 유효한 규칙이 없어 기본값(전체 ON)으로 동작합니다.")
     return picked or frozenset(default)
 
 
@@ -1407,6 +1413,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 else:
                     l_ep = cur_open_a - 0.5 * prev_rng_a
                     larry_line = f"🔴 숏 이탈 {to_hts(l_ep, view_a)} (손절 {to_hts(l_ep + sl_d, view_a)} / -{sl_d:.0f}pt)"
+                if "larry" not in H1_RULES:
+                    larry_line = "⏸️ 래리 규칙 OFF (H1_RULES) — 오늘 밤 래리 신호 없음"
                 sw_line, lg_line = "없음", "없음"
                 sw_s = lg_s = None
                 try:
@@ -1432,7 +1440,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 _mg_items = []
                 if day_active:
                     _mg_items.append(("낮장(1H EMA60)", sl_d))
-                _mg_items.append(("본장 돌파(래리)", sl_d))
+                if "larry" in H1_RULES:
+                    _mg_items.append(("본장 돌파(래리)", sl_d))
                 if sw_s:
                     _mg_items.append(("일봉 스윙", float(sw_s["sl_dist"])))
                 if lg_s:
@@ -1499,7 +1508,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     prev_hi, prev_lo = day_hl[ds[-2]]
     last, prev = bars[-1], bars[-2]
     # 1H 선행 예고: 1H EMA20 도달 25pt 전 미리 지정가 예약 안내 (하루 1회)
-    if state.get("last_1h_prealert_date") != s_date:
+    if state.get("last_1h_prealert_date") != s_date and "ema20_pullback" in H1_RULES:
         live_1h = fetch_latest_price(prefer_source=feed_src)
         if live_1h is not None:
             e20_1h, e60_1h = float(last["ema20"]), float(last["ema60"])
