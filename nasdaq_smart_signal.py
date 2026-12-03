@@ -1320,7 +1320,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
         if hit:
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
-            log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True)
+            log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True,
+                            note=f"rule={sig1h.get('rule', 'unknown')}")
             side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
             send_reliable(f"🔔 [1시간봉 데이스윙 청산] {side_kr}\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
             state["active_1h_signal"] = None
@@ -1518,6 +1519,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     c, pc = last["close"], prev["close"]
     sig_dir = None
     reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
+    rule_1h = "prevday_break"   # 진입 규칙 식별자(매매일지 note) — 규칙별 성적 분리 판정용
     if pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
         sig_dir = "LONG"
     elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
@@ -1526,9 +1528,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if last["ema20"] > last["ema60"] and float(last["low"]) <= last["ema20"] + 15.0 and c > last["ema20"] and c > float(last["open"]):
             sig_dir = "LONG"
             reason_1h = "🧬 EMA20 지지 반등 (EMA20>60 추세 눌림)"
+            rule_1h = "ema20_pullback"
         elif last["ema20"] < last["ema60"] and float(last["high"]) >= last["ema20"] - 15.0 and c < last["ema20"] and c < float(last["open"]):
             sig_dir = "SHORT"
             reason_1h = "🧬 EMA20 저항 반락 (EMA20<60 추세 반락)"
+            rule_1h = "ema20_pullback"
     if sig_dir is None:
         hh_d, hl_d = get_past_daily_sr_levels(ds[-1])
         _off_sr = float(state.get("basis_offset", 0.0))  # Yahoo(CME) 레벨 -> OANDA 가격 공간
@@ -1537,9 +1541,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if hl_d and any(last["low"] <= lv + 20 and c > lv and c > last["open"] and (c - last["open"]) >= 15 for lv in hl_d):
             sig_dir = "LONG"
             reason_1h = "과거 일봉 주요 지지선 반등 + 1시간봉 양봉"
+            rule_1h = "daily_sr"
         elif hh_d and any(last["high"] >= lv - 20 and c < lv and c < last["open"] and (last["open"] - c) >= 15 for lv in hh_d):
             sig_dir = "SHORT"
             reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
+            rule_1h = "daily_sr"
     if sig_dir is None:
         compute_indicators(bars)
         st_1h = int(bars[-1].get("supertrend_dir", 1))
@@ -1547,9 +1553,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if c > float(last["open"]) + 0.5 * prev_rng_1h and st_1h == 1:
             sig_dir = "LONG"
             reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 롱"
+            rule_1h = "larry"
         elif c < float(last["open"]) - 0.5 * prev_rng_1h and st_1h == -1:
             sig_dir = "SHORT"
             reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 숏"
+            rule_1h = "larry"
     if not sig_dir:
         return
 
@@ -1579,7 +1587,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     msg = build_1h_entry_message(badge, grade_1h, entry, sl, sl_pts_1h, state)
     sig_id_1h = str(int(time.time()))
     ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("1h", sig_id_1h))
-    log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok)
+    log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok, note=f"rule={rule_1h} | {reason_1h}")
     queue_entry_chart(sig_dir, entry, sl, float(state.get("basis_offset", 43.5)), timeframe="60")
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
@@ -1587,6 +1595,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
         "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False, "last_chk": time.time(),
+        "rule": rule_1h,
     }
     save_bot_state(state)
 
