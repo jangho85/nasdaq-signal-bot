@@ -2954,6 +2954,27 @@ def backup_current_script() -> str | None:
         print(f"[백업 오류] {e}")
         return None
 
+UPDATE_CODE_FILES = ("nasdaq_smart_signal.py", "cl_signal_bot.py", "nasdaq_swing_long.py", "chart_renderer.py", "paper_trader.py")
+_BAD_UPDATE_REV = [""]   # 문법 오류로 거부한 원격 커밋 (같은 커밋을 30분마다 다시 받지 않도록)
+
+
+def _first_compile_error(base_dir: str) -> str | None:
+    """코드 파일을 컴파일해 보고, 첫 오류의 '파일명:줄'을 돌려준다(정상이면 None)."""
+    import py_compile
+    for _pyf in UPDATE_CODE_FILES:
+        _p = os.path.join(base_dir, _pyf)
+        if not os.path.exists(_p):
+            continue
+        try:
+            py_compile.compile(_p, doraise=True)
+        except py_compile.PyCompileError as exc:
+            line = getattr(exc.exc_value, "lineno", "?")
+            return f"{_pyf}:{line}"
+        except Exception as exc:
+            return f"{_pyf}: {type(exc).__name__}"
+    return None
+
+
 def check_and_auto_update(force: bool = False, active_signal=None) -> None:
     global LAST_UPDATE_CHECK
     now_ts = time.time()
@@ -2981,13 +3002,24 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
             if force:
                 send_telegram("✅ 현재 코드가 이미 최신 버전입니다. (로그 파일만 변경됨)")
             return
+        if remote_rev == _BAD_UPDATE_REV[0]:
+            if force:
+                send_telegram(f"⛔ 최신 커밋 {remote_rev[:7]}은 문법 오류로 이미 거부된 버전입니다. 수정 커밋을 기다립니다.")
+            return
         bname = backup_current_script()
         subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", "origin/main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        import py_compile
-        for _pyf in ("nasdaq_smart_signal.py", "cl_signal_bot.py", "nasdaq_swing_long.py", "chart_renderer.py"):
-            _p = os.path.join(BASE_DIR, _pyf)
-            if os.path.exists(_p):
-                py_compile.compile(_p, doraise=True)
+        bad = _first_compile_error(BASE_DIR)
+        if bad:
+            # 새 코드가 깨졌으면 디스크를 즉시 직전 정상 커밋으로 되돌린다.
+            # (그대로 두면 지금 프로세스는 살아 있어도 다음 재시작부터 즉사 반복)
+            subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", local_rev], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            _BAD_UPDATE_REV[0] = remote_rev
+            send_telegram(
+                f"⛔ [업데이트 거부] {remote_rev[:7]} 문법 오류({bad})\n"
+                f"• 기존 정상 버전 {local_rev[:7]}로 되돌렸고, 봇은 계속 동작합니다."
+            )
+            print(f"[자동 업데이트 거부] {remote_rev[:7]} 컴파일 실패: {bad} -> {local_rev[:7]} 복구")
+            return
         if force:
             msg = "🔄 봇 코드 자동 업데이트 완료\n"
             if bname:
