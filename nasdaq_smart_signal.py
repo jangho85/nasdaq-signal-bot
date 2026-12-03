@@ -145,29 +145,35 @@ def _cfg_bool(key: str, default: bool) -> bool:
 # 보유 중인 기존 5분봉 포지션은 청산까지 계속 추적한다. 켜려면 config.json에 "ENABLE_5M_ALERTS": true
 ENABLE_5M_ALERTS = _cfg_bool("ENABLE_5M_ALERTS", False)
 
-# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 4개 모두(기존과 동일)
+# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 3개 정예 (daily_sr 제외)
 H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
 
 
-def _cfg_rules(key: str, default: tuple) -> frozenset:
-    """config.json 리스트 또는 환경변수 콤마 목록 → 규칙 집합. 모르는 이름은 버리고, 비어 있으면 기본값."""
-    v = _CFG.get(key)
-    if v is None or v == "":
-        v = os.getenv(key)
-    if v is None or v == "":
+def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | None = None) -> frozenset[str]:
+    valid = allowed if allowed is not None else default
+    raw = _CFG.get(key)
+    if raw is None:
+        raw = os.getenv(key)
+    if raw is None:
         return frozenset(default)
-    items = v if isinstance(v, (list, tuple)) else str(v).split(",")
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return frozenset(default)
     names = [str(x).strip().lower() for x in items if str(x).strip()]
-    unknown = [x for x in names if x not in default]
+    unknown = [x for x in names if x not in valid]
     if unknown:
-        print(f"⚠️ [{key}] 알 수 없는 규칙 이름 무시: {unknown} (가능: {list(default)})")
-    picked = frozenset(x for x in names if x in default)
+        print(f"⚠️ [{key}] 알 수 없는 규칙 이름 무시: {unknown} (가능: {list(valid)})")
+    picked = frozenset(x for x in names if x in valid)
     if not picked:
-        print(f"⚠️ [{key}] 유효한 규칙이 없어 기본값(전체 ON)으로 동작합니다.")
+        print(f"⚠️ [{key}] 유효한 규칙이 없어 기본값으로 동작합니다: {list(default)}")
     return picked or frozenset(default)
 
 
-H1_RULES = _cfg_rules("H1_RULES", H1_RULE_ORDER)
+H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry")
+H1_RULES = _cfg_rules("H1_RULES", H1_DEFAULT_RULES, allowed=H1_RULE_ORDER)
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================

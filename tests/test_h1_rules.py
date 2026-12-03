@@ -25,7 +25,7 @@ KST = bot.KST
 
 def test_cfg_rules():
     print("\n[1] H1_RULES 기본값 · _cfg_rules 파싱")
-    check("기본 H1_RULES = 4개 모두", set(bot.H1_RULES) == set(bot.H1_RULE_ORDER) and len(bot.H1_RULES) == 4, str(bot.H1_RULES))
+    check("기본 H1_RULES = 3개 정예 (daily_sr 제외)", set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry"} and len(bot.H1_RULES) == 3, str(bot.H1_RULES))
     saved = dict(bot._CFG)
     env_saved = os.environ.pop("H1_RULES_T", None)
     try:
