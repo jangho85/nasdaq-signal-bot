@@ -153,7 +153,7 @@ def run_cl_cycle(now_kst: datetime, fetch_tv_bars, compute_indicators, send_tg) 
     today = now_kst.strftime("%Y-%m-%d")
     hhmm = now_kst.hour * 100 + now_kst.minute
 
-    # 1) 주봉 20주 돈치안 채널 돌파 체크 (하루 1회, 22:30~23:30)
+    # 1) 주봉 20주 돈치안 채널 돌파 + 슈퍼트렌드 일치 체크 (하루 1회, 22:30~23:30)
     if (2230 <= hhmm <= 2330) and st.get("last_1w_date") != today:
         st["last_1w_date"] = today
         _save_cl_state(st)
@@ -165,27 +165,68 @@ def run_cl_cycle(now_kst: datetime, fetch_tv_bars, compute_indicators, send_tg) 
                 hi20 = max(float(x["high"]) for x in bw[-22:-2])
                 lo20 = min(float(x["low"]) for x in bw[-22:-2])
                 cw = float(cur_w["close"])
+                st_w = int(cur_w.get("supertrend_dir", 1))
                 atr_w = max(1.0, float(cur_w.get("atr14", 3.0)))
                 sl_d = round(atr_w * 1.2, 2)
-                if cw > hi20:
+                if cw > hi20 and st_w == 1:
                     send_tg(
-                        f"🛢️ [오일 주봉 장기] 🟢 20주 신고가 돌파 롱\n"
+                        f"🛢️ [오일 주봉 장기] 🟢 20주 신고가 돌파 + ST 롱\n"
                         f"👉 진입가: {_fmt_cl(cw, offset)}\n"
                         f"🛡️ 손절: {_fmt_cl(cw - sl_d, offset)} (-${sl_d:.2f})\n"
-                        f"🎯 목표: 추적 익절 (6년 +2,020만 · PF 1.89)"
+                        f"🎯 목표: 본절 +${sl_d*1.2:.2f} · 추적 +${sl_d*2.5:.2f}"
                     )
-                elif cw < lo20:
+                elif cw < lo20 and st_w == -1:
                     send_tg(
-                        f"🛢️ [오일 주봉 장기] 🔴 20주 신저가 이탈 숏\n"
+                        f"🛢️ [오일 주봉 장기] 🔴 20주 신저가 이탈 + ST 숏\n"
                         f"👉 진입가: {_fmt_cl(cw, offset)}\n"
                         f"🛡️ 손절: {_fmt_cl(cw + sl_d, offset)} (-${sl_d:.2f})\n"
-                        f"🎯 목표: 추적 익절 (6년 +2,020만 · PF 1.89)"
+                        f"🎯 목표: 본절 +${sl_d*1.2:.2f} · 추적 +${sl_d*2.5:.2f}"
                     )
         except Exception:
             pass
 
-    # 2) 5분봉 메인 단타 (22:00 ~ 01:30 KST, 하루 2패 시 중단)
+    # 1-2) 4시간봉 슈퍼트렌드 전환 스윙 (매 4시간봉 체크, 22:00~01:30 KST)
+    if (hhmm >= 2200 or hhmm <= 130) and now_kst.minute % 15 == 0 and now_kst.second <= 12:
+        try:
+            b4 = fetch_tv_bars("240", 100, symbol=CL_TV_SYM)
+            if b4 and len(b4) >= 65:
+                b4_c = [b for b in b4 if b["dt"] + timedelta(hours=4, seconds=3) <= now_kst]
+                if len(b4_c) >= 62:
+                    b4_iso = b4_c[-1]["dt"].isoformat()
+                    if st.get("last_4h_bar") != b4_iso:
+                        st["last_4h_bar"] = b4_iso
+                        _save_cl_state(st)
+                        compute_indicators(b4_c)
+                        cur4, prev4 = b4_c[-1], b4_c[-2]
+                        st_cur = int(cur4.get("supertrend_dir", 1))
+                        st_prev = int(prev4.get("supertrend_dir", 1))
+                        if st_cur != st_prev:
+                            c4 = float(cur4["close"])
+                            atr4 = max(0.5, float(cur4.get("atr14", 1.5)))
+                            sl4 = round(atr4 * 1.2, 2)
+                            if st_cur == 1:
+                                send_tg(
+                                    f"🛢️ [오일 4H 스윙 · 슈퍼트렌드 전환] 🟢 롱\n"
+                                    f"👉 진입가: {_fmt_cl(c4, offset)}\n"
+                                    f"🛡️ 손절: {_fmt_cl(c4 - sl4, offset)} (-${sl4:.2f})\n"
+                                    f"🎯 목표: 본절 +${sl4*1.2:.2f} · 추적 +${sl4*2.5:.2f}"
+                                )
+                            else:
+                                send_tg(
+                                    f"🛢️ [오일 4H 스윙 · 슈퍼트렌드 전환] 🔴 숏\n"
+                                    f"👉 진입가: {_fmt_cl(c4, offset)}\n"
+                                    f"🛡️ 손절: {_fmt_cl(c4 + sl4, offset)} (-${sl4:.2f})\n"
+                                    f"🎯 목표: 본절 +${sl4*1.2:.2f} · 추적 +${sl4*2.5:.2f}"
+                                )
+        except Exception:
+            pass
+
+    # 2) 5분봉 메인 단타 (22:00 ~ 01:30 KST, EIA 발표 회피, 하루 2패 시 중단)
     if not (hhmm >= 2200 or hhmm <= 130):
+        return
+    # 미국 EIA 원유 재고 발표 회피 (수요일 23:25~23:59, 목요일 00:00~00:50 KST)
+    wd = now_kst.weekday()
+    if (wd == 2 and hhmm >= 2325) or (wd == 3 and hhmm <= 50):
         return
     if int(st.get("daily_losses", {}).get(today, 0)) >= 2:
         return
