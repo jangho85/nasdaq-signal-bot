@@ -959,13 +959,15 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 sl_d = min(90.0, max(45.0, round(atr_a * 1.1)))
                 view_a = state if src_a == "oanda" else {**state, "basis_offset": 0.0}
                 want_dir = 1 if e20a > e60a else -1
-                if adx_a < 20.0 or st_a != want_dir:
-                    h1_line = f"⏸️ 관망 (ADX {adx_a:.1f} · 슈퍼트렌드 미달)"
-                elif e20a > e60a:
-                    h1_line = f"🟢 롱 {to_hts(e20a, view_a)} (손절 {to_hts(e20a - sl_d, view_a)} / -{sl_d:.0f}pt)"
+                # 🌙 낮장 포지션 (하루 1회, 11개월 낮장 승률 60.0% · +3,674만 원 1등: 1H EMA60 + ST)
+                if st_a == want_dir:
+                    day_side = "🟢 롱" if want_dir == 1 else "🔴 숏"
+                    day_sl = (e60a - sl_d) if want_dir == 1 else (e60a + sl_d)
+                    day_line = f"{day_side} 지정가 {to_hts(e60a, view_a)} (손절 {to_hts(day_sl, view_a)} / -{sl_d:.0f}pt · 본절+35 · 추적+80)"
                 else:
-                    h1_line = f"🔴 숏 {to_hts(e20a, view_a)} (손절 {to_hts(e20a + sl_d, view_a)} / -{sl_d:.0f}pt)"
-                # 1H 래리 윌리엄스 변동성 돌파 지정가 (1년 승률 72.8%)
+                    day_line = "⏸️ 관망 (추세·슈퍼트렌드 불일치)"
+
+                # ⚡ 본장용 1순위 (1년 수익률 1등: 1H 래리돌파)
                 prev_rng_a = float(last_a["high"]) - float(last_a["low"])
                 cur_open_a = float(bars_a[-1]["close"])
                 if st_a == 1:
@@ -974,7 +976,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 else:
                     l_ep = cur_open_a - 0.5 * prev_rng_a
                     larry_line = f"🔴 숏 이탈 {to_hts(l_ep, view_a)} (손절 {to_hts(l_ep + sl_d, view_a)} / -{sl_d:.0f}pt)"
-                sw_line, lg_line = "신호 없음", "신호 없음"
+                sw_line, lg_line = "없음", "없음"
                 try:
                     import nasdaq_swing_long as swl
                     db_a = swl.fetch_yahoo_bars("1d", "1y")
@@ -989,12 +991,16 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                         lg_line = f"{ic} {lg_s['limit_entry']:,.1f} (손절 {lg_s['sl']:,.1f})"
                 except Exception:
                     pass
+                extra_sw = ""
+                if sw_line != "없음":
+                    extra_sw += f"\n• 일봉 스윙: {sw_line}"
+                if lg_line != "없음":
+                    extra_sw += f"\n• 주봉 장기: {lg_line}"
                 msg_2230 = (
-                    f"🎯 [자기 전 걸어둘 고승률 지정가 · 22:30]\n"
-                    f"• 1H 래리돌파: {larry_line}\n"
-                    f"• 1H 추세눌림: {h1_line}\n"
-                    f"• 일봉 스윙: {sw_line}\n"
-                    f"• 주봉 장기: {lg_line}"
+                    f"🌙 [낮장 포지션 · 1일 1회 최고수익률 (22:30)]\n"
+                    f"• 낮장(1H EMA60): {day_line}\n\n"
+                    f"⚡ [본장용 추천 (1H 래리돌파)]\n"
+                    f"• 본장 돌파: {larry_line}{extra_sw}"
                 )
                 send_reliable(msg_2230, state)
         except Exception:
