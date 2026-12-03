@@ -102,6 +102,48 @@ def atr_series(bars: list[dict], period: int = 14) -> list[float]:
     return out
 
 
+def rsi_simple(vals: list[float], period: int = 2) -> list[float]:
+    out = [50.0] * len(vals)
+    for i in range(period, len(vals)):
+        g = l = 0.0
+        for j in range(i - period + 1, i + 1):
+            d = vals[j] - vals[j - 1]
+            if d > 0:
+                g += d
+            else:
+                l -= d
+        ag, al = g / period, l / period
+        out[i] = 100.0 if al == 0 else 100.0 - 100.0 / (1.0 + ag / al)
+    return out
+
+
+def supertrend_dir(bars: list[dict], period: int = 10, mult: float = 3.0) -> list[int]:
+    n = len(bars)
+    trs = [bars[0]["h"] - bars[0]["l"]]
+    for i in range(1, n):
+        b, p = bars[i], bars[i - 1]["c"]
+        trs.append(max(b["h"] - b["l"], abs(b["h"] - p), abs(b["l"] - p)))
+    atr = [0.0] * n
+    if n >= period:
+        atr[period - 1] = sum(trs[:period]) / period
+        for i in range(period, n):
+            atr[i] = (atr[i - 1] * (period - 1) + trs[i]) / period
+    fu = [0.0] * n; fl = [0.0] * n; st = [1] * n
+    for i in range(n):
+        hl2 = (bars[i]["h"] + bars[i]["l"]) / 2.0
+        bu = hl2 + mult * atr[i]; bl = hl2 - mult * atr[i]
+        if i == 0:
+            fu[i], fl[i], st[i] = bu, bl, 1
+            continue
+        fu[i] = bu if (bu < fu[i - 1] or bars[i - 1]["c"] > fu[i - 1]) else fu[i - 1]
+        fl[i] = bl if (bl > fl[i - 1] or bars[i - 1]["c"] < fl[i - 1]) else fl[i - 1]
+        if st[i - 1] == 1:
+            st[i] = -1 if bars[i]["c"] < fl[i] else 1
+        else:
+            st[i] = 1 if bars[i]["c"] > fu[i] else -1
+    return st
+
+
 def adx_series(bars: list[dict], n: int = 14) -> list[float]:
     plus_dm, minus_dm, trs = [0.0], [0.0], [bars[0]["h"] - bars[0]["l"]]
     for i in range(1, len(bars)):
@@ -219,16 +261,16 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
     w_ema60 = ema_series(w_closes, 60)
     w_atr = atr_series(wbars, 14)
     w_adx = adx_series(wbars, 14)
+    w_rsi2 = rsi_simple(w_closes, 2)
+    w_st = supertrend_dir(wbars, 10, 3.0)
     i = len(wbars) - 1
     b = wbars[i]
     prev = wbars[i - 1]
     a = w_atr[i]
     gap = abs(w_ema12[i] - w_ema26[i]) / w_ema26[i] * 100.0 if w_ema26[i] else 0.0
-    if gap > 5.0:
-        return None
 
     v60_pct = ((b["c"] - w_ema60[i]) / w_ema60[i] * 100.0) if w_ema60[i] else 0.0
-    if b["c"] > w_ema12[i] and w_ema12[i] > w_ema26[i] and not (prev["c"] > w_ema12[i - 1] and w_ema12[i - 1] > w_ema26[i - 1]) and v60_pct <= 15.0:
+    if gap <= 5.0 and b["c"] > w_ema12[i] and w_ema12[i] > w_ema26[i] and not (prev["c"] > w_ema12[i - 1] and w_ema12[i - 1] > w_ema26[i - 1]) and v60_pct <= 15.0:
         limit_p = round(b["c"], 2)
         return {
             "horizon": "장기 (2~3개월 · EMA12/26)",
@@ -240,10 +282,24 @@ def evaluate_long_signal(wbars: list[dict]) -> dict | None:
             "time": b["time"].strftime("%Y-%m-%d"),
         }
 
+    # 상승장 중 주봉 RSI(2)<=25 눌림 롱 (7.6년 90.9% · +4억4,605만 원)
+    if w_ema12[i] > w_ema26[i] and b["c"] > w_ema60[i] and w_rsi2[i] <= 25.0 and w_st[i] == 1:
+        limit_p = round(b["c"], 2)
+        return {
+            "horizon": "장기 상승장 눌림 (주봉 RSI2≤25)",
+            "side": "LONG",
+            "close": round(b["c"], 2),
+            "limit_entry": limit_p,
+            "sl_ref": round(limit_p - 2.0 * a, 2),
+            "exit_rule": "본절 +500pt · +1,500pt 돌파 후 -600pt 추적 (또는 12주선 2주 이탈)",
+            "time": b["time"].strftime("%Y-%m-%d"),
+        }
+
     # 진짜 하락장 숏 3중 필터: 60주선 아래 + 주봉 ADX>=22 + 패닉바닥(ATR%<=7%) + 최대 손절 -500pt 캡
     atr_pct = (a / b["c"] * 100.0) if b["c"] > 0 else 99.0
     if (
-        b["c"] < w_ema12[i]
+        gap <= 5.0
+        and b["c"] < w_ema12[i]
         and w_ema12[i] < w_ema26[i]
         and not (prev["c"] < w_ema12[i - 1] and w_ema12[i - 1] < w_ema26[i - 1])
         and b["c"] < w_ema60[i]
