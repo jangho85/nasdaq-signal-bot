@@ -10,7 +10,7 @@ echo $$ > "$LOCK_FILE"
 trap 'rm -f "$LOCK_FILE"' EXIT
 termux-wake-lock 2>/dev/null || true
 
-CODE_FILES="nasdaq_smart_signal.py nasdaq_swing_long.py cl_signal_bot.py chart_renderer.py"
+CODE_FILES="nasdaq_smart_signal.py nasdaq_swing_long.py cl_signal_bot.py chart_renderer.py paper_trader.py"
 STATE_FILES="bot_state.json config.json trade_log.csv"
 FAILS=0
 echo "🔄 최신 코드 확인 중..."
