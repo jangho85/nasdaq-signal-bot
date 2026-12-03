@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""[H2] 1H 진입 규칙 ON/OFF + 규칙별 백테스트 검증 (네트워크/텔레그램 없이 실행).
+
+실행: python3 tests/test_h1_rules.py
+"""
+import copy
+import io
+import os
+import random
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+import nasdaq_smart_signal as bot  # noqa: E402
+import backtest_h1_rules as bt  # noqa: E402
+from test_runtime_fixes import Patch, _bars_prevday_breakout, check, FAIL, PASS  # noqa: E402
+
+KST = bot.KST
+
+
+def test_cfg_rules():
+    print("\n[1] H1_RULES 기본값 · _cfg_rules 파싱")
+    check("기본 H1_RULES = 4개 모두", set(bot.H1_RULES) == set(bot.H1_RULE_ORDER) and len(bot.H1_RULES) == 4, str(bot.H1_RULES))
+    saved = dict(bot._CFG)
+    env_saved = os.environ.pop("H1_RULES_T", None)
+    try:
+        def run(v):
+            bot._CFG.clear()
+            bot._CFG.update(saved)
+            if v is None:
+                bot._CFG.pop("H1_RULES_T", None)
+            else:
+                bot._CFG["H1_RULES_T"] = v
+            return bot._cfg_rules("H1_RULES_T", bot.H1_RULE_ORDER)
+        check("리스트 입력", run(["larry", "daily_sr"]) == frozenset({"larry", "daily_sr"}))
+        check("콤마 문자열(공백 허용)", run("prevday_break, larry") == frozenset({"prevday_break", "larry"}))
+        check("모르는 이름은 버림", run("larry,foo") == frozenset({"larry"}))
+        check("전부 모르는 이름이면 기본값", run("foo,bar") == frozenset(bot.H1_RULE_ORDER))
+        check("빈 문자열 = 기본값", run("") == frozenset(bot.H1_RULE_ORDER))
+        check("빈 리스트 = 기본값", run([]) == frozenset(bot.H1_RULE_ORDER))
+        check("미설정 = 기본값", run(None) == frozenset(bot.H1_RULE_ORDER))
+    finally:
+        bot._CFG.clear()
+        bot._CFG.update(saved)
+        if env_saved is not None:
+            os.environ["H1_RULES_T"] = env_saved
+    check("_CFG 복원", dict(bot._CFG) == saved)
+
+
+def _run_scenario(rules):
+    now = datetime(2026, 12, 3, 0, 0, 30, tzinfo=KST)
+    bars = _bars_prevday_breakout(now)
+    logs = []
+    p = Patch()
+    try:
+        p("H1_RULES", rules)
+        p("fetch_1h_bars", lambda prefer_source=None: ([dict(b) for b in bars], "OANDA:NAS100USD"))
+        p("fetch_latest_price", lambda prefer_source=None: bars[-1]["close"])
+        p("send_reliable", lambda m, s, reply_markup=None: True)
+        p("save_bot_state", lambda s: None)
+        p("queue_entry_chart", lambda *a, **k: None)
+        p("fetch_nq_basis_offset", lambda fallback=38.5, price_source=None: 38.5)
+        p("get_past_daily_sr_levels", lambda d: ([], []))
+        p("_cl_active", lambda: False)
+        p("_risk_locked", lambda s, n: False)
+        p("log_trade_event", lambda ev, d, px, st, **k: logs.append((ev, d, k.get("note", ""))))
+        st = {"active_signal": None, "active_1h_signal": None, "basis_offset": 38.5, "manual_offset": True}
+        bot.process_1h_dayswing(now, st)
+    finally:
+        p.restore()
+    return [l for l in logs if l[0] == "1H_ENTRY"]
+
+
+def test_rule_switch():
+    print("\n[2] 규칙 ON/OFF 동작")
+    e = _run_scenario(frozenset(bot.H1_RULES))
+    check("기본 설정: rule=prevday_break (기존과 동일)", len(e) == 1 and e[0][2].startswith("rule=prevday_break"), str(e))
+    e2 = _run_scenario(frozenset(bot.H1_RULE_ORDER) - {"prevday_break"})
+    check("prevday_break OFF: prevday_break 진입 없음", not any(x[2].startswith("rule=prevday_break") for x in e2), str(e2))
+
+
+def test_status_line():
+    print("\n[3] /상태 1H 진입 규칙 줄")
+    state = {"margin_krw": 10_000_000, "consec_losses": 0, "active_signal": None, "active_1h_signal": None, "basis_offset": 38.5}
+    p = Patch()
+    try:
+        def msg():
+            try:
+                return bot.build_status_message(state, (None, None, None))
+            except Exception as exc:  # 상태 조립 중 다른 의존성 실패 → 테스트 환경 문제로 표시
+                return f"ERR {exc!r}"
+        p("H1_RULES", frozenset(bot.H1_RULE_ORDER))
+        m1 = msg()
+        check("전부 ON: '1H 진입 규칙' 줄 있고 '(일부 OFF)' 없음", "1H 진입 규칙" in m1 and "(일부 OFF)" not in m1, m1[:300])
+        p("H1_RULES", frozenset({"larry"}))
+        m2 = msg()
+        check("일부 OFF: '(일부 OFF)' 표시", "1H 진입 규칙" in m2 and "(일부 OFF)" in m2, m2[:300])
+    finally:
+        p.restore()
+
+
+def _synth_5m(days=110, seed=11):
+    rnd = random.Random(seed)
+    t = datetime(2026, 1, 5, 0, 0, tzinfo=KST)
+    px, drift, out = 20_000.0, 0.0, []
+    for n in range(days * 288):
+        if n % 400 == 0:
+            drift = rnd.uniform(-1.2, 1.2)
+        o = px
+        path = [o]
+        for _ in range(4):
+            path.append(path[-1] + drift + rnd.gauss(0, 4.5))
+        c = path[-1]
+        out.append({"dt": t, "open": o, "high": max(path) + rnd.random() * 2, "low": min(path) - rnd.random() * 2, "close": c, "volume": 100.0})
+        px = c
+        t += timedelta(minutes=5)
+    return out
+
+
+def _to_1h(b5):
+    out = []
+    for k in range(0, len(b5) - 11, 12):
+        g = b5[k:k + 12]
+        out.append({"dt": g[0]["dt"], "open": g[0]["open"], "high": max(x["high"] for x in g),
+                    "low": min(x["low"] for x in g), "close": g[-1]["close"], "volume": 1200.0})
+    return out
+
+
+def _write(path, bars):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("time,open,high,low,close,volume\n")
+        for b in bars:
+            f.write(f"{b['dt']:%Y-%m-%d %H:%M:%S},{b['open']:.2f},{b['high']:.2f},{b['low']:.2f},{b['close']:.2f},{b['volume']}\n")
+
+
+def test_backtest():
+    print("\n[4] 백테스트(합성 데이터)")
+    b5 = _synth_5m()
+    b1 = _to_1h(b5)
+    with tempfile.TemporaryDirectory() as d:
+        c1, c5 = os.path.join(d, "h1.csv"), os.path.join(d, "m5.csv")
+        _write(c1, b1)
+        _write(c5, b5)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            text = bt.main([c1, "--lower", c5])
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            text2 = bt.main([c1])
+        bars = bt.load_csv(c1)
+        lower = bt.Lower(bt.load_csv(c5))
+    out = buf.getvalue()
+    rows = [l for l in out.splitlines() if l.startswith("| ") and ("제외" in l or "기준" in l or "단독" in l)]
+    check("조합 표 6행 출력", len(rows) == 6, f"{len(rows)}행")
+    ctx = bt.prepare(bars)
+    full = frozenset(bt.RULE_ORDER)
+    base = bt.simulate(bars, 0, len(bars), full, lower, ctx)
+    check("(합성 데이터에서 거래가 충분함)", len(base) >= 10, f"{len(base)}회")
+    by_rule = {r: [t for t in base if t["rule"] == r] for r in bt.RULE_ORDER}
+    check("① 규칙별 거래 수 합 = 거래 수", sum(len(v) for v in by_rule.values()) == len(base), str({k: len(v) for k, v in by_rule.items()}))
+    check("합성 데이터에서 2개 이상 규칙이 거래를 냄", sum(1 for v in by_rule.values() if v) >= 2, str({k: len(v) for k, v in by_rule.items()}))
+    solo = bt.simulate(bars, 0, len(bars), frozenset({"larry"}), lower, ctx)
+    check("larry 단독: rule 전부 larry", len(solo) > 0 and all(t["rule"] == "larry" for t in solo), str(len(solo)))
+    sess = [bt.sess_of(t["dt"]) for t in base]
+    check("세션당 1회", len(sess) == len(set(sess)))
+    check("진입은 창구 시각(23:30~01:00)만", all((t["dt"].hour, t["dt"].minute) in ((23, 0), (0, 0), (1, 0)) for t in base))
+    check("--lower 없으면 22시봉 판정 제외 안내", "22시봉 판정" in text2 and "22시봉 판정" not in text)
+    nolow = bt.simulate(bars, 0, len(bars), full, None, ctx)
+    check("--lower 없으면 23:00(22시봉) 진입 없음", all(not (t["dt"].hour == 23) for t in nolow))
+    # 미래 봉 비참조: 첫 3개 거래 판정 봉 이후를 크게 바꿔도 첫 거래의 진입 dt/side/rule 동일
+    k = min(2, len(base) - 1)
+    i_cut = base[k]["bar_i"]
+    mut = copy.deepcopy(bars)
+    for n in range(i_cut + 1, len(mut)):
+        for key in ("open", "high", "low", "close"):
+            mut[n][key] += 500.0 if n % 2 else -300.0
+        mut[n]["high"] = max(mut[n]["high"], mut[n]["open"], mut[n]["close"])
+        mut[n]["low"] = min(mut[n]["low"], mut[n]["open"], mut[n]["close"])
+    mt = bt.simulate(mut, 0, len(mut), full, None, None)
+    ref = bt.simulate(bars, 0, len(bars), full, None, ctx)
+    same = True
+    cnt = 0
+    for a in ref:
+        if a["bar_i"] > i_cut:
+            break
+        cnt += 1
+        m = next((x for x in mt if x["bar_i"] == a["bar_i"]), None)
+        same = same and m is not None and (m["dt"], m["side"], m["rule"]) == (a["dt"], a["side"], a["rule"])
+    check("미래 봉을 바꿔도 이전 진입(dt·side·rule) 동일", same and cnt >= 1, f"비교 {cnt}건")
+
+
+def main():
+    print("=== 1H 진입 규칙 ON/OFF · 규칙별 백테스트 검증 ===")
+    test_cfg_rules()
+    test_rule_switch()
+    test_status_line()
+    test_backtest()
+    print(f"\n결과: {len(PASS)} PASS / {len(FAIL)} FAIL")
+    if FAIL:
+        for f in FAIL:
+            print("  - FAIL:", f)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
