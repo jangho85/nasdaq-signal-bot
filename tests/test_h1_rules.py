@@ -40,6 +40,7 @@ def test_cfg_rules():
         check("리스트 입력", run(["larry", "daily_sr"]) == frozenset({"larry", "daily_sr"}))
         check("콤마 문자열(공백 허용)", run("prevday_break, larry") == frozenset({"prevday_break", "larry"}))
         check("모르는 이름은 버림", run("larry,foo") == frozenset({"larry"}))
+        check("대소문자 무시(\"Larry\" → larry)", run("Larry, EMA20_PULLBACK") == frozenset({"larry", "ema20_pullback"}))
         check("전부 모르는 이름이면 기본값", run("foo,bar") == frozenset(bot.H1_RULE_ORDER))
         check("빈 문자열 = 기본값", run("") == frozenset(bot.H1_RULE_ORDER))
         check("빈 리스트 = 기본값", run([]) == frozenset(bot.H1_RULE_ORDER))
@@ -155,8 +156,11 @@ def test_backtest():
         bars = bt.load_csv(c1)
         lower = bt.Lower(bt.load_csv(c5))
     out = buf.getvalue()
-    rows = [l for l in out.splitlines() if l.startswith("| ") and ("제외" in l or "기준" in l or "단독" in l)]
+    main_tbl = out.split("[① 조합 규칙별 기여]")[0]
+    rows = [l for l in main_tbl.splitlines() if l.startswith("| ") and ("제외" in l or "기준" in l or "단독" in l)]
     check("조합 표 6행 출력", len(rows) == 6, f"{len(rows)}행")
+    half_tbl = out.split("[전반·후반 일관성")[-1] if "[전반·후반 일관성" in out else ""
+    check("전반·후반 일관성 표 6행 출력", sum(1 for l in half_tbl.splitlines() if l.startswith("| ") and "원 |" in l) == 6, half_tbl[:300])
     ctx = bt.prepare(bars)
     full = frozenset(bt.RULE_ORDER)
     base = bt.simulate(bars, 0, len(bars), full, lower, ctx)
@@ -194,12 +198,52 @@ def test_backtest():
     check("미래 봉을 바꿔도 이전 진입(dt·side·rule) 동일", same and cnt >= 1, f"비교 {cnt}건")
 
 
+def test_notice_gating():
+    print("\n[5] 꺼진 규칙은 안내 알림도 끈다 · 손절 갭 체결")
+    import nasdaq_swing_long as swl
+    import test_high_winrate_plan as hw
+
+    def brief_with(rules):
+        sent, saved = [], {}
+        for name, val in (("fetch_1h_bars", lambda prefer_source=None: (hw.synth_1h_bars(), "oanda")),
+                          ("get_macro_status", lambda n: (False, "", False)),
+                          ("send_reliable", lambda m, s=None, reply_markup=None: (sent.append(m), True)[1]),
+                          ("save_bot_state", lambda s: None),
+                          ("fetch_latest_price", lambda prefer_source=None: 27_050.0),
+                          ("H1_RULES", rules)):
+            saved[name] = getattr(bot, name)
+            setattr(bot, name, val)
+        orig = swl.fetch_yahoo_bars
+        swl.fetch_yahoo_bars = lambda i, r: []
+        try:
+            bot.process_1h_dayswing(datetime(2026, 12, 3, 22, 35, tzinfo=bot.KST), hw.base_state())
+        finally:
+            for k, v in saved.items():
+                setattr(bot, k, v)
+            swl.fetch_yahoo_bars = orig
+        return next((m for m in sent if "22:30" in m), "")
+
+    on = brief_with(frozenset(bot.H1_RULE_ORDER))
+    off = brief_with(frozenset(bot.H1_RULE_ORDER) - {"larry"})
+    check("래리 ON: 브리핑에 래리 돌파가·여유폭", "본장 돌파(래리)" in on and "래리 규칙 OFF" not in on, on)
+    check("래리 OFF: 브리핑에 래리 진입가·여유폭 없음", "래리 규칙 OFF" in off and "본장 돌파(래리)" not in off, off)
+
+    # 갭 손절: 롱 손절 100, 다음 봉 시가 90 → 손익은 -10 이 아니라 시가 기준
+    st = {"sl": 100.0, "peak": 110.0, "be": False}
+    r = bt._step({"open": 90.0, "high": 95.0, "low": 85.0, "close": 92.0}, "LONG", 110.0, st, False)
+    check("갭 하락 손절은 시가 체결(낙관 방지)", r == -20.0, str(r))
+    st = {"sl": 100.0, "peak": 90.0, "be": False}
+    r = bt._step({"open": 108.0, "high": 112.0, "low": 104.0, "close": 109.0}, "SHORT", 90.0, st, False)
+    check("갭 상승 손절(숏)은 시가 체결", r == -18.0, str(r))
+
+
 def main():
     print("=== 1H 진입 규칙 ON/OFF · 규칙별 백테스트 검증 ===")
     test_cfg_rules()
     test_rule_switch()
     test_status_line()
     test_backtest()
+    test_notice_gating()
     print(f"\n결과: {len(PASS)} PASS / {len(FAIL)} FAIL")
     if FAIL:
         for f in FAIL:
