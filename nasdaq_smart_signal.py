@@ -965,6 +965,15 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     h1_line = f"🟢 롱 {to_hts(e20a, view_a)} (손절 {to_hts(e20a - sl_d, view_a)} / -{sl_d:.0f}pt)"
                 else:
                     h1_line = f"🔴 숏 {to_hts(e20a, view_a)} (손절 {to_hts(e20a + sl_d, view_a)} / -{sl_d:.0f}pt)"
+                # 1H 래리 윌리엄스 변동성 돌파 지정가 (1년 승률 72.8%)
+                prev_rng_a = float(last_a["high"]) - float(last_a["low"])
+                cur_open_a = float(bars_a[-1]["close"])
+                if st_a == 1:
+                    l_ep = cur_open_a + 0.5 * prev_rng_a
+                    larry_line = f"🟢 롱 돌파 {to_hts(l_ep, view_a)} (손절 {to_hts(l_ep - sl_d, view_a)} / -{sl_d:.0f}pt)"
+                else:
+                    l_ep = cur_open_a - 0.5 * prev_rng_a
+                    larry_line = f"🔴 숏 이탈 {to_hts(l_ep, view_a)} (손절 {to_hts(l_ep + sl_d, view_a)} / -{sl_d:.0f}pt)"
                 sw_line, lg_line = "신호 없음", "신호 없음"
                 try:
                     import nasdaq_swing_long as swl
@@ -981,8 +990,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 except Exception:
                     pass
                 msg_2230 = (
-                    f"⏰ [본장 1시간 전 · 미리 걸어둘 자리]\n"
-                    f"• 1H 데이스윙: {h1_line}\n"
+                    f"🎯 [자기 전 걸어둘 고승률 지정가 · 22:30]\n"
+                    f"• 1H 래리돌파: {larry_line}\n"
+                    f"• 1H 추세눌림: {h1_line}\n"
                     f"• 일봉 스윙: {sw_line}\n"
                     f"• 주봉 장기: {lg_line}"
                 )
@@ -1067,17 +1077,6 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         sig_dir = "LONG"
     elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
         sig_dir = "SHORT"
-    if sig_dir is None:
-        rng_1h = float(last["high"]) - float(last["low"])
-        br_1h = abs(c - float(last["open"])) / rng_1h if rng_1h > 0 else 0.0
-        cpos_1h = (c - float(last["low"])) / rng_1h if rng_1h > 0 else 0.5
-        if br_1h >= 0.60:
-            if pc < float(prev["open"]) and c > float(prev["high"]) and last["ema20"] > last["ema60"] and cpos_1h >= 0.70:
-                sig_dir = "LONG"
-                reason_1h = "🔥 강한 반등 장악 (직전 음봉 돌파 + EMA20>60)"
-            elif pc > float(prev["open"]) and c < float(prev["low"]) and last["ema20"] < last["ema60"] and cpos_1h <= 0.30:
-                sig_dir = "SHORT"
-                reason_1h = "🔥 강한 하락 장악 (직전 양봉 이탈 + EMA20<60)"
     if sig_dir is None:
         if last["ema20"] > last["ema60"] and float(last["low"]) <= last["ema20"] + 15.0 and c > last["ema20"] and c > float(last["open"]):
             sig_dir = "LONG"

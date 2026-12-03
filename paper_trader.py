@@ -194,8 +194,6 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
             sdir = None; style = ""
             if c1 > e20 > e60 and l1 <= e20 and c1 > o1: sdir = "LONG"; style = "1H추세눌림"
             elif c1 < e20 < e60 and h1 >= e20 and c1 < o1: sdir = "SHORT"; style = "1H추세눌림"
-            elif c2 < o2 and c1 > o1 and c1 >= o2: sdir = "LONG"; style = "1H장악반전"
-            elif c2 > o2 and c1 < o1 and c1 <= o2: sdir = "SHORT"; style = "1H장악반전"
             if not sdir:
                 prev1_rng = float(prev1["high"]) - float(prev1["low"])
                 st1 = int(last1.get("supertrend_dir", 1))
