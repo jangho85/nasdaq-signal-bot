@@ -157,10 +157,13 @@ def test_backtest():
         lower = bt.Lower(bt.load_csv(c5))
     out = buf.getvalue()
     main_tbl = out.split("[① 조합 규칙별 기여]")[0]
-    rows = [l for l in main_tbl.splitlines() if l.startswith("| ") and ("제외" in l or "기준" in l or "단독" in l)]
-    check("조합 표 6행 출력", len(rows) == 6, f"{len(rows)}행")
+    rows = [l for l in main_tbl.splitlines() if l.startswith("| ") and ("제외" in l or "기준" in l or "단독" in l or "추가" in l)]
+    n_combo = len(bt.combos())
+    check("조합 표 행 수 = combos() 수", len(rows) == n_combo, f"{len(rows)}행 / {n_combo}")
+    check("기준(①) = 실전 기본 규칙(H1_RULES)", bt.combos()[0][1] == frozenset(bt.bot.H1_RULES), str(bt.combos()[0]))
+    check("전반 구간 규칙별 기여 표 출력", "전반 구간만" in out)
     half_tbl = out.split("[전반·후반 일관성")[-1] if "[전반·후반 일관성" in out else ""
-    check("전반·후반 일관성 표 6행 출력", sum(1 for l in half_tbl.splitlines() if l.startswith("| ") and "원 |" in l) == 6, half_tbl[:300])
+    check("전반·후반 일관성 표 행 수 = combos() 수", sum(1 for l in half_tbl.splitlines() if l.startswith("| ") and "원 |" in l) == n_combo, half_tbl[:300])
     ctx = bt.prepare(bars)
     full = frozenset(bt.RULE_ORDER)
     base = bt.simulate(bars, 0, len(bars), full, lower, ctx)
