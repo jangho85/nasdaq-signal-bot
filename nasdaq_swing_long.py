@@ -71,7 +71,7 @@ def build_long_message(lg: dict) -> str:
         f"🏔️ [주봉 장기] {badge} (대추세)\n"
         f"👉 진입가: {lg['limit_entry']:,.2f} (NQ 1계약)\n\n"
         f"🛡️ 방어선: {lg['sl_ref']:,.2f}\n"
-        f"🚀 청산: 10주선 2주 연속 이탈 시\n"
+        f"🚀 청산: 12주선 2주 연속 이탈 시\n"
         f"{need_margin_line(sl_pts)}\n"
     )
 
@@ -416,6 +416,7 @@ def advance_swing_pos(sp: dict | None, d_eval: list[dict], d_ema60: list[float],
                 sp["trough"] = sp["entry"]
                 fresh = True
             elif bars_after_sig >= 2:
+                sp["exit_reason"] = "expired"
                 return None, None
         if sp.get("filled"):
             pa = float(sp.get("atr") or d_atr14[idx] or 200.0)
@@ -428,6 +429,9 @@ def advance_swing_pos(sp: dict | None, d_eval: list[dict], d_ema60: list[float],
                 if sp["peak"] - sp["entry"] >= 3.0 * pa:
                     sp["sl"] = max(float(sp["sl"]), sp["peak"] - 1.5 * a_now)
                 if b["l"] <= sp["sl"] or b["c"] < d_ema60[idx]:
+                    hit = b["l"] <= sp["sl"]
+                    sp["exit_reason"] = "stop" if hit else "ema60"
+                    sp["exit_px"] = round(float(sp["sl"]) if hit else float(b["c"]), 2)
                     return None, b["time"].strftime("%Y-%m-%d")
             else:
                 if not fresh:
@@ -437,8 +441,37 @@ def advance_swing_pos(sp: dict | None, d_eval: list[dict], d_ema60: list[float],
                 if sp["entry"] - sp["trough"] >= 3.0 * pa:
                     sp["sl"] = min(float(sp["sl"]), sp["trough"] + 1.5 * a_now)
                 if b["h"] >= sp["sl"] or b["c"] > d_ema60[idx]:
+                    hit = b["h"] >= sp["sl"]
+                    sp["exit_reason"] = "stop" if hit else "ema60"
+                    sp["exit_px"] = round(float(sp["sl"]) if hit else float(b["c"]), 2)
                     return None, b["time"].strftime("%Y-%m-%d")
     return sp, None
+
+
+def build_swing_track_message(sp: dict, new_sp: dict | None, exit_key: str | None, was_filled: bool, old_sl: float) -> str | None:
+    """1D 스윙 추적 결과를 재호님이 HTS에서 따라 할 알림 문구로 만든다(없으면 None)."""
+    side = "롱" if sp.get("side") == "LONG" else "숏"
+    entry = float(sp.get("entry", 0.0))
+    if new_sp is None:
+        reason = sp.get("exit_reason")
+        if reason == "expired":
+            return (f"⌛ [1D 스윙 {side}] 지정가 {entry:,.2f} 2거래일 미체결 → 신호 만료\n"
+                    f"👉 HTS에 걸어 둔 지정가 주문을 취소하세요")
+        if exit_key and reason in ("stop", "ema60"):
+            px = float(sp.get("exit_px", entry))
+            pnl = (px - entry) if sp.get("side") == "LONG" else (entry - px)
+            krw = int(round(pnl * 26_800 - 6_700))
+            why = "손절선 터치" if reason == "stop" else "60일선 종가 이탈 (HTS 예약 불가 → 직접 청산)"
+            return (f"🔔 [1D 스윙 {side} 청산] {exit_key} 마감 기준 {why}\n"
+                    f"• 진입 {entry:,.2f} → 청산 기준 {px:,.2f} ({pnl:+.1f}pt · 약 {krw:+,}원, 수수료 포함)")
+        return None
+    if new_sp.get("filled") and not was_filled:
+        return (f"✅ [1D 스윙 {side}] 지정가 {entry:,.2f} 체결 확인 (일봉 기준)\n"
+                f"🛡️ 손절 {float(new_sp['sl']):,.2f} 예약 유지")
+    if new_sp.get("filled") and abs(float(new_sp["sl"]) - old_sl) >= 0.25:
+        return (f"🔒 [1D 스윙 {side}] 손절선 이동(본절·추적): {old_sl:,.2f} → {float(new_sp['sl']):,.2f}\n"
+                f"👉 HTS 손절 예약을 새 가격으로 옮기세요")
+    return None
 
 
 def check_and_notify() -> bool:
@@ -462,7 +495,15 @@ def check_and_notify() -> bool:
         if lp and len(w_eval) >= 2:
             wi = len(w_eval) - 1
             w_key = w_eval[wi]["time"].strftime("%Y-%m-%d")
-            if state.get("last_long_exit") != w_key:
+            sl_ref = lp.get("sl_ref")
+            stop_hit = sl_ref is not None and lp.get("time", "") < w_key and (
+                (lp["side"] == "LONG" and w_eval[wi]["l"] <= float(sl_ref)) or (lp["side"] == "SHORT" and w_eval[wi]["h"] >= float(sl_ref)))
+            if state.get("last_long_exit") != w_key and stop_hit:
+                side_k = "롱" if lp["side"] == "LONG" else "숏"
+                if send_telegram(f"🔔 [장기 {side_k} 손절선 도달]\n• 방어선 {float(sl_ref):,.2f} 터치 ({w_key} 주봉)\n• 장기 포지션 기록을 정리합니다"):
+                    state["long_pos"] = None
+                    state["last_long_exit"] = w_key
+            elif state.get("last_long_exit") != w_key:
                 if lp["side"] == "LONG" and w_eval[wi]["c"] < w_ema12[wi] and w_eval[wi - 1]["c"] < w_ema12[wi - 1]:
                     if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 12주선({w_ema12[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
                         state["long_pos"] = None
@@ -478,13 +519,26 @@ def check_and_notify() -> bool:
         if sp and len(d_eval) >= 2:
             d_ema60 = ema_series([x["c"] for x in d_eval], 60)
             d_atr14 = atr_series(d_eval, 14)
+            was_filled, old_sl = bool(sp.get("filled")), float(sp["sl"])
             new_sp, exit_key = advance_swing_pos(sp, d_eval, d_ema60, d_atr14)
             state["swing_pos"] = new_sp
             if exit_key:
                 state["last_swing_exit"] = exit_key
+            note = build_swing_track_message(sp, new_sp, exit_key, was_filled, old_sl)
+            if note:
+                state.setdefault("swing_pending_msgs", []).append(note)
+
+    # 스윙 추적 알림(청산·만료·손절선 변경): 전송 실패분은 다음 점검 때 다시 보낸다
+    pend = state.get("swing_pending_msgs") or []
+    state["swing_pending_msgs"] = [m for m in pend if not send_telegram(m)]
 
     sw = evaluate_swing_signal(dbars)
     lg = evaluate_long_signal(wbars)
+    # 1W 보유 중 같은 방향 재신호는 차단(1계약 원칙). 반대 방향이면 기존 포지션 청산 안내를 함께 보낸다.
+    lp_now = state.get("long_pos")
+    if lg and lp_now and lp_now.get("side") == lg["side"]:
+        print("LONG_SIGNAL(보유 중 차단):", lg)
+        lg = None
 
     if sw and not state.get("swing_pos") and state.get("last_swing") != f"{sw['time']}_{sw['side']}":
         msg = build_swing_message(sw)
@@ -502,14 +556,17 @@ def check_and_notify() -> bool:
         print("SWING_SIGNAL:", sw)
 
     if lg and state.get("last_long") != f"{lg['time']}_{lg['side']}":
-        state["long_pos"] = {"side": lg["side"], "time": lg["time"], "entry": lg["limit_entry"]}
         msg = build_long_message(lg)
+        if lp_now:
+            old = "롱" if lp_now.get("side") == "LONG" else "숏"
+            msg = f"⚠️ 기존 장기 {old} 포지션을 먼저 정리한 뒤 진입하세요 (1계약 원칙)\n\n" + msg
         if send_telegram(msg):
             state["last_long"] = f"{lg['time']}_{lg['side']}"
+            state["long_pos"] = {"side": lg["side"], "time": lg["time"], "entry": lg["limit_entry"], "sl_ref": lg.get("sl_ref")}
         print("LONG_SIGNAL:", lg)
 
     # 신호가 있는데 상태에 기록되지 않았다면 전송 실패 → False (보유 중 차단은 정상)
-    _unsent = bool(sw and not state.get("swing_pos") and state.get("last_swing") != f"{sw['time']}_{sw['side']}") or bool(lg and state.get("last_long") != f"{lg['time']}_{lg['side']}")
+    _unsent = bool(state.get("swing_pending_msgs")) or bool(sw and not state.get("swing_pos") and state.get("last_swing") != f"{sw['time']}_{sw['side']}") or bool(lg and state.get("last_long") != f"{lg['time']}_{lg['side']}")
     tmp = SWING_STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
