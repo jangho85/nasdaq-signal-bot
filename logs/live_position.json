@@ -1,6 +1,18 @@
 {
   "active_5m": null,
-  "active_1h": null,
-  "basis_offset": 38.0,
-  "updated_at": "2026-12-02T23:44:36.339913+09:00"
+  "active_1h": {
+    "signal_id": "1796310024",
+    "dir": "LONG",
+    "entry": 27451.5,
+    "sl": 27361.5,
+    "last_notified_sl": 27361.5,
+    "peak": 27451.5,
+    "be_notified": false,
+    "source": "oanda",
+    "is_switch": false,
+    "last_chk": 1796310026.1656778,
+    "rule": "ema20_pullback"
+  },
+  "basis_offset": 40.5,
+  "updated_at": "2026-12-04T00:00:26.472269+09:00"
 }
