@@ -1601,7 +1601,12 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
 
     _atr_g = float(last.get("atr14", 55.0))
     _live_g = fetch_latest_price(prefer_source=feed_src)
-    if _live_g is not None and abs(_live_g - float(c)) > max(15.0, 0.3 * _atr_g):
+    if _live_g is None:
+        # 현재가를 못 받으면 묵은 신호 검사·진입가 계산이 불가 → 이번 루프는 진입하지 않고 다음 루프에 다시 판정
+        # (last_1h_bar 를 기록하지 않으므로 시세가 돌아오면 같은 봉으로 재판정. 백테스트도 px 없으면 스킵)
+        print("[1H 신호 보류] 현재가 조회 실패 — 다음 루프에 재판정")
+        return
+    if abs(_live_g - float(c)) > max(15.0, 0.3 * _atr_g):
         state["last_1h_bar"] = last["dt"].isoformat()
         save_bot_state(state)
         print(f"[1H 신호 스킵] 마감가 {c:.1f} 대비 현재가 {_live_g:.1f} 이탈(묵은 신호)")
@@ -1612,7 +1617,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         state["price_source"] = src_tag
         if not state.get("manual_offset", False):
             state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
-    entry = round_tick(c)
+    entry = round_tick(_live_g)
     sl_pts_1h = min(90.0, max(45.0, float(round(float(last.get("atr14", 55.0)) * 1.1))))
     sl = round_tick(entry - sl_pts_1h) if sig_dir == "LONG" else round_tick(entry + sl_pts_1h)
     be_t = round_tick(entry + 35.0) if sig_dir == "LONG" else round_tick(entry - 35.0)
