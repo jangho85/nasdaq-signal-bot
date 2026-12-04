@@ -4,3 +4,8 @@ trade_log.csv
 backups/
 __pycache__/
 *.pyc
+hts_autoclick/config.json
+hts_autoclick/calibration.json
+hts_autoclick/day_state.json
+hts_autoclick/STOP
+hts_autoclick/logs/
