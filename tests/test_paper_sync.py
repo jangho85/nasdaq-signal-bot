@@ -2,7 +2,7 @@
 """모의투자 엔진 — 24시간 데이터 수집 유지 + 실전 1H 동기화 검증 (네트워크/텔레그램 없이 실행).
 
 검증 항목
-  ① 실전 1H 정예 규칙 3종 · 창구 23:30~01:00 · 동적 손절 45~90pt 동기화
+  ① 실전 1H 정예 규칙 3종 · 창구 23:30~00:59 · 동적 손절 45~90pt 동기화
   ② 5분봉 24시간 수집 유지 (본장 창구 밖에서도 진입·기록)
   ③ 1H 24시간 수집 + in_main_window(True/False) 라벨
   ④ 규칙별 판정: prevday_break · ema20_pullback · larry 각각 진입 / daily_sr 미진입
@@ -143,9 +143,9 @@ def test_live_sync():
     check("정예 규칙 3종(prevday_break·ema20_pullback·larry)",
           cfg["rules"] == ("prevday_break", "ema20_pullback", "larry"), str(cfg["rules"]))
     check("실전 H1_RULES와 동일", set(cfg["rules"]) == set(bot.H1_RULES), str(bot.H1_RULES))
-    check("진입 창구 23:30~01:00 (실전 H1_ENTRY_WINDOW)", tuple(cfg["window"]) == tuple(bot.H1_ENTRY_WINDOW),
+    check("진입 창구 23:30~00:59 (실전 H1_ENTRY_WINDOW)", tuple(cfg["window"]) == tuple(bot.H1_ENTRY_WINDOW),
           str(cfg["window"]))
-    for h, m, want in ((23, 29, False), (23, 30, True), (0, 15, True), (1, 0, True), (1, 1, False), (15, 0, False)):
+    for h, m, want in ((23, 29, False), (23, 30, True), (0, 15, True), (0, 59, True), (1, 0, False), (1, 1, False), (15, 0, False)):
         got = pt.in_entry_window(datetime(2026, 12, 3, h, m, tzinfo=KST), cfg["window"])
         check(f"창구 판정 {h:02d}:{m:02d} → {want}", got == want, str(got))
     check("동적 손절 하한 45pt", pt.sl_pts_of(10.0) == 45.0, str(pt.sl_pts_of(10.0)))
@@ -190,7 +190,8 @@ def test_1h_24h_and_window_label():
     print("\n[③] 1H 24시간 수집 + in_main_window 라벨")
     for now, want in ((datetime(2026, 12, 3, 15, 0, 5, tzinfo=KST), "False"),
                       (datetime(2026, 12, 3, 23, 35, 5, tzinfo=KST), "True"),
-                      (datetime(2026, 12, 4, 1, 3, 5, tzinfo=KST), "True")):   # 01:00 봉 마감 3분 뒤 폴링
+                      # 00시봉(01:00 마감) 진입은 C안으로 실전 창구 밖 → 수집은 하되 라벨 False
+                      (datetime(2026, 12, 4, 1, 3, 5, tzinfo=KST), "False")):
         ldir = _tmp()
         bars, prev_hi = _bars_prevday_break(now)
         st = pt.step([], bars, 43.5, log_dir=ldir, now=now)

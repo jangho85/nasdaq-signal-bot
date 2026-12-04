@@ -16,6 +16,10 @@ CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volu
 판정 시각: 22시봉 마감 = 23:30(창구 오픈, 현재가는 --lower price_at 필요), 23시봉 = 00:00, 00시봉 = 01:00.
 --lower 가 없으면 22시봉 판정은 뺀다(낙관 편향 방지).
 
+[실전 기본 모드] 2026-12-04부터 실전 1H는 C안 = `--at01 protect_or_close`(01:00 신규 진입 없음 +
+01:00 미보호 포지션 청산)이다. 이 스크립트의 **기본 모드는 비교 기준선(구 동작: 00시봉 진입 포함)**이므로,
+실전과 같은 조건으로 비교하려면 `--at01 protect_or_close`를 붙인다.
+
 [근사 주의] daily_sr 는 실전(Yahoo 일봉 - basis_offset)과 달리, 같은 CSV(CFD 가격 공간)의 1H 봉을
 세션(dt-8h) 일봉으로 묶어 계산한 근사다. 규칙은 get_past_daily_sr_levels 와 동일(현재 세션 이전 일봉 중
 최근 5일 최고/최저 + 최근 60일 2-2 스윙 고/저). 실전과 레벨이 수 pt 다를 수 있다.
@@ -487,7 +491,7 @@ def main(argv=None):
     ap.add_argument("--freeze-after-01", action="store_true", help="01:00 이후(창구 밖) 본절·추적 손절선 이동 중단")
     ap.add_argument("--tp", type=float, default=None, help="고정 익절 목표가(pt)")
     ap.add_argument("--weekly-limit", action="store_true", help="주간 -300만 원 손실 한도 잠금 반영")
-    ap.add_argument("--at01", choices=("protect_or_close",), help="01:00(00시봉 종가) 시점: 본절 미도달이면 청산, 도달이면 유지. 00시봉 판정 제외")
+    ap.add_argument("--at01", choices=("protect_or_close",), help="01:00(00시봉 종가) 시점: 본절 미도달이면 청산, 도달이면 유지. 00시봉 판정 제외 (= 실전 C안 기본값)")
     ap.add_argument("--exit-at-01", action="store_true", help="01:00(00시봉 종가)에 무조건 청산. 00시봉 판정 제외")
     ap.add_argument("--trail", help="증권사 서버 측 1단계 트레일링 'ACT,DIST'(pt). 예: 80,35")
     ap.add_argument("--split-at01", action="store_true", help="진단: --freeze-after-01 거래를 01:00 시점 보호/미보호/00시봉 진입 3그룹으로 나눠 출력")
