@@ -37,6 +37,14 @@
 - **`/결산` 하단 억 단위 복리 가이드** — 이번 달 실현 페이스(pt/월)로 월 1억(3,730pt) 목표에 필요한 계약 수를 1줄로 계산합니다.
 - 검증: `python3 tests/test_high_winrate_plan.py` (네트워크·텔레그램 없이 실행).
 
+## 1H 업그레이드 · 모의 신규 트랙 (2026-12-04 · PR #16)
+
+- **1H 정예 4종** — `prevday_break` · `ema20_pullback` · `daily_sr`(과거 일봉 주요 지지·저항 반등/반락) · `larry`.
+  판정 순서·개별 ON/OFF는 그대로이고 `config.json`의 `H1_RULES`(예: `"prevday_break,ema20_pullback,larry"`)로 3종으로 되돌릴 수 있습니다.
+- **TR90/40 추적** — 본절 `+35pt`(진입±5pt) 유지, 추적은 **`+90pt`부터 고점∓40pt**(기존 `+80pt`/∓35pt).
+- **모의투자 신규 2트랙**(텔레그램 알림 없음 · `paper_trades.csv` 기록만) — `fhb_long`(ET 첫 1시간 고점 돌파 롱) · `noise_area`(최근 14거래일 시간대별 노이즈 밴드 돌파). 기존 행은 `strategy`가 `5m`/`1h`로 채워집니다.
+- 검증: `python3 tests/test_h1_4rules_tr90.py` · `python3 tests/test_paper_strategies.py` · `python3 tests/test_paper_sync.py`
+
 ## 시세
 
 - 기본 `OANDA:NAS100USD` / `OANDA:WTICOUSD` (TradingView 웹소켓).
