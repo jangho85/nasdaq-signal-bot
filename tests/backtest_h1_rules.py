@@ -10,7 +10,7 @@ CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volu
                + 기준에 없는 규칙을 하나씩 더한 조합(참고)  마지막) larry 단독.
 
 공통 조건 (COLLABORATION.md 3장): NQ 1계약, 1pt = 26,800원, 왕복 수수료 6,700원, 세션(-8h)당 1회,
-손절 min(90, max(45, round(ATR14x1.1))) · +35pt 본절(entry±5) · +80pt 부터 peak∓35 추적 · 목표가 청산 없음,
+손절 min(90, max(45, round(ATR14x1.1))) · +35pt 본절(entry±5) · +90pt 부터 peak∓40 추적(TR90/40) · 목표가 청산 없음,
 같은 1H 봉 안에서는 손절 먼저(보수적).
 
 판정 시각: 22시봉 마감 = 23:30(창구 오픈, 현재가는 --lower price_at 필요), 23시봉 = 00:00, 00시봉 = 01:00.
@@ -115,9 +115,9 @@ def _step(b, side, entry, st, partial, allow_move=True, tp_pts=None, trail=None)
 
     갭으로 손절선을 넘겨 시작하면 시가 체결(실전도 그 가격으로 기록).
     allow_move=False면 본절/추적 손절선 이동을 하지 않는다(01:00 창구 밖 실전 재현).
-      peak 는 창구 밖에서도 갱신한다(실전 봇이 밤새 peak 를 추적해 다음 창구에서 peak-35 를 안내하므로).
+      peak 는 창구 밖에서도 갱신한다(실전 봇이 밤새 peak 를 추적해 다음 창구에서 peak-40 를 안내하므로).
     trail=(act, dist): 증권사 서버 측 1단계 트레일링 스탑. 수익이 act 이상이면 peak-dist 로 상시 추적
-      (창구와 무관, 본절·80/35 규칙 대신 사용).
+      (창구와 무관, 본절·TR90/40 규칙 대신 사용).
     """
     sl = st["sl"]
     if side == "LONG":
@@ -144,11 +144,12 @@ def _step(b, side, entry, st, partial, allow_move=True, tp_pts=None, trail=None)
             st["be"] = True
         return None
     if allow_move:
-        if gain >= 80.0:
-            st["sl"] = max(sl, bot.round_tick(st["peak"] - 35.0)) if side == "LONG" else min(sl, bot.round_tick(st["peak"] + 35.0))
+        if gain >= bot.H1_TRAIL_START_PTS:
+            st["sl"] = (max(sl, bot.round_tick(st["peak"] - bot.H1_TRAIL_GAP_PTS)) if side == "LONG"
+                        else min(sl, bot.round_tick(st["peak"] + bot.H1_TRAIL_GAP_PTS)))
             st["be"] = True
-        elif gain >= 35.0 and not st["be"]:
-            be = bot.round_tick(entry + 5.0) if side == "LONG" else bot.round_tick(entry - 5.0)
+        elif gain >= bot.H1_BE_TRIGGER_PTS and not st["be"]:
+            be = bot.round_tick(entry + bot.H1_BE_LOCK_PTS) if side == "LONG" else bot.round_tick(entry - bot.H1_BE_LOCK_PTS)
             st["sl"] = max(sl, be) if side == "LONG" else min(sl, be)
             st["be"] = True
     return None
@@ -493,7 +494,7 @@ def main(argv=None):
     ap.add_argument("--weekly-limit", action="store_true", help="주간 -300만 원 손실 한도 잠금 반영")
     ap.add_argument("--at01", choices=("protect_or_close",), help="01:00(00시봉 종가) 시점: 본절 미도달이면 청산, 도달이면 유지. 00시봉 판정 제외 (= 실전 C안 기본값)")
     ap.add_argument("--exit-at-01", action="store_true", help="01:00(00시봉 종가)에 무조건 청산. 00시봉 판정 제외")
-    ap.add_argument("--trail", help="증권사 서버 측 1단계 트레일링 'ACT,DIST'(pt). 예: 80,35")
+    ap.add_argument("--trail", help="증권사 서버 측 1단계 트레일링 'ACT,DIST'(pt). 예: 90,40")
     ap.add_argument("--split-at01", action="store_true", help="진단: --freeze-after-01 거래를 01:00 시점 보호/미보호/00시봉 진입 3그룹으로 나눠 출력")
     args = ap.parse_args(argv)
     bars = load_csv(args.csv)

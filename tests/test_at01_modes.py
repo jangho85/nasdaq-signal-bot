@@ -36,10 +36,10 @@ D = datetime(2026, 3, 6, 0, 0, tzinfo=bot.KST)   # 00시봉(00:00~01:00)
 
 
 def test_freeze_peak_overnight():
-    print("\n[1] freeze: 창구 밖에서도 peak 갱신 → 다음 창구에서 peak-35로 이동")
+    print("\n[1] freeze: 창구 밖에서도 peak 갱신 → 다음 창구에서 peak-40로 이동")
     bars = [B(D, 21000, 21010, 20990, 21005),                        # 00시봉: 아무 일 없음
             B(D + timedelta(hours=3), 21005, 21200, 21000, 21150),   # 03시봉: +200 (창구 밖, 이동 불가)
-            B(D + timedelta(hours=23), 21150, 21160, 21140, 21150),  # 다음 날 23시봉: 창구 → sl=21200-35=21165
+            B(D + timedelta(hours=23), 21150, 21160, 21140, 21150),  # 다음 날 23시봉: 창구 → sl=21200-40=21160
             B(D + timedelta(hours=24), 21150, 21155, 21100, 21120)]  # 다음 봉: 시가 21150 < sl → 시가 체결
     _, pnl = bt.run_exit(bars, 0, "LONG", 21000.0, 20950.0, False, freeze_after_01=True)
     chk(pnl == 150.0, f"밤새 고점 21200 반영, 다음 창구 이동 후 시가 청산 +150.0pt ({pnl})")
@@ -60,7 +60,7 @@ def test_at01_modes():
     later = [B(D - timedelta(hours=1), 21000, 21100, 20995, 21090), B(D, 21090, 21095, 21080, 21085),
              B(D + timedelta(hours=24), 21085, 21090, 21080, 21085), B(D + timedelta(hours=25), 21085, 21086, 21000, 21000)]
     _, p_l = bt.run_exit(later, 0, "LONG", 21000.0, 20950.0, False, freeze_after_01=True, at01="protect_or_close")
-    chk(p_l == 65.0, f"보호된 포지션은 다음 날 00시봉에도 유지, 추적 손절 21065 청산 +65.0pt ({p_l})")
+    chk(p_l == 60.0, f"보호된 포지션은 다음 날 00시봉에도 유지, 추적 손절 21060 청산 +60.0pt ({p_l})")
 
 
 def test_trail():

@@ -148,7 +148,9 @@ ENABLE_5M_ALERTS = _cfg_bool("ENABLE_5M_ALERTS", False)
 # 나스닥100 단일 종목 집중: 오일(CL) 자동 감시·알림 기본 OFF. 켜려면 config.json에 "ENABLE_CL_BOT": true
 ENABLE_CL_BOT = _cfg_bool("ENABLE_CL_BOT", False)
 
-# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 3개 정예 (daily_sr 제외)
+# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 4종 정예
+# 2026-12-04: daily_sr(과거 일봉 지지·저항 반등/반락)을 기본 4번째 규칙으로 승격.
+# config.json의 "H1_RULES"("prevday_break,ema20_pullback,larry" 등)로 언제든 되돌릴 수 있다.
 H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
 
 
@@ -175,8 +177,15 @@ def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | No
     return picked or frozenset(default)
 
 
-H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry")
+H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry", "daily_sr")
 H1_RULES = _cfg_rules("H1_RULES", H1_DEFAULT_RULES, allowed=H1_RULE_ORDER)
+
+# 1H 보호 수치 (TR90/40): +35pt 본절(진입±5pt) · +90pt부터 고점∓40pt 추적.
+# 2026-12-04 이전 = +80pt부터 고점∓35pt. 모의·실전 알림 문구도 이 값을 그대로 쓴다.
+H1_BE_TRIGGER_PTS = 35.0   # 본절 이동 발동 수익폭
+H1_BE_LOCK_PTS = 5.0       # 본절 손절선 = 진입가 ±5pt
+H1_TRAIL_START_PTS = 90.0  # 추적 손절 발동 수익폭
+H1_TRAIL_GAP_PTS = 40.0    # 추적 손절 거리 = 고점∓40pt
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================
@@ -1251,13 +1260,27 @@ def fetch_1h_bars(prefer_source: str | None = None) -> tuple[list[dict], str]:
 
 
 _DAILY_SR_CACHE: dict[str, tuple[list[float], list[float]]] = {}
+_DAILY_SR_FAIL_TS: dict[str, float] = {}   # 일봉 조회 실패 시각(같은 날 반복 재조회로 판정 지연되는 것 방지)
+DAILY_SR_RETRY_SEC = 600
 
 
 def get_past_daily_sr_levels(target_date) -> tuple[list[float], list[float]]:
+    """현재 세션 이전 일봉의 주요 지지·저항(최근 5일 고·저 + 최근 60일 2-2 스윙 고·저).
+
+    daily_sr이 기본 규칙이 되면서 일봉 조회가 실패해도 1H 판정 전체가 멈추지 않아야 한다.
+    실패는 10분간 재시도하지 않고 빈 레벨로 그 판정만 건너뛰며, 사유를 stdout에 남긴다.
+    """
     key = target_date.isoformat()
     if key in _DAILY_SR_CACHE:
         return _DAILY_SR_CACHE[key]
-    raw_d = fetch_yahoo_bars("1d", 180)
+    if time.time() - _DAILY_SR_FAIL_TS.get(key, 0.0) < DAILY_SR_RETRY_SEC:
+        return [], []
+    try:
+        raw_d = fetch_yahoo_bars("1d", 180)
+    except Exception as exc:
+        _DAILY_SR_FAIL_TS[key] = time.time()
+        print(f"[daily_sr] 일봉 조회 실패 — 이번 판정은 daily_sr 규칙 생략({type(exc).__name__}: {exc})")
+        return [], []
     if len(raw_d) < 15:
         return [], []
     past = [b for b in raw_d if b["dt"].date() < target_date]
@@ -1282,7 +1305,7 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
         f"👉 진입: {to_hts(entry, state)} (NQ 1계약)\n\n"
         f"🛡️ 손절: {to_hts(sl, state)} (-{int(sl_pts_1h)}pt)\n"
         f"🎯 목표: +50pt (짧게) · +150pt (길게)\n"
-        f"🔒 보호: +35pt 본절 · +80pt부터 -35pt 추적\n"
+        f"🔒 보호: +{H1_BE_TRIGGER_PTS:.0f}pt 본절 · +{H1_TRAIL_START_PTS:.0f}pt부터 -{H1_TRAIL_GAP_PTS:.0f}pt 추적\n"
         f"{need_margin_line(sl_pts_1h)}\n\n"
         f"❓ 진입하셨나요?"
     )
@@ -1411,7 +1434,7 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
         f"• 현재가: {to_hts(cur_p, state)}\n"
         f"• 예상 손익: {pnl_pts:+.2f}pt (약 {pnl_krw:+,}원)\n"
         f"• 손절선: {to_hts(sl, state)} — 본절·추적 미도달(미보호)\n"
-        f"• 이유: 01:00(00시봉 마감)까지 본절(+35pt)·추적(+80pt) 보호가 없어 밤새 방치하면 손실이 커집니다\n"
+        f"• 이유: 01:00(00시봉 마감)까지 본절(+{H1_BE_TRIGGER_PTS:.0f}pt)·추적(+{H1_TRAIL_START_PTS:.0f}pt) 보호가 없어 밤새 방치하면 손실이 커집니다\n"
         f"• 본절·추적에 닿은 포지션은 그대로 유지됩니다\n"
         f"👉 지금 시장가로 청산하세요."
     )
@@ -1444,15 +1467,15 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if dr == "LONG":
             sig1h["peak"] = max(old_peak, cur_p, ext_hi if ext_hi is not None else cur_p)
             gain = sig1h["peak"] - entry
-            if gain >= 80.0:
-                new_sl = max(old_sl, round_tick(sig1h["peak"] - 35.0))
+            if gain >= H1_TRAIL_START_PTS:
+                new_sl = max(old_sl, round_tick(sig1h["peak"] - H1_TRAIL_GAP_PTS))
                 if new_sl > old_sl:
                     sig1h["sl"] = new_sl
                     if new_sl - last_notified_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(f"📈 [1시간봉 추적 익절] 롱 손절선 {to_hts(new_sl, state)}로 상향 (고점 {to_hts(sig1h['peak'], state)})", state)
-            elif gain >= 35.0:
-                be_sl = round_tick(entry + 5.0)
+            elif gain >= H1_BE_TRIGGER_PTS:
+                be_sl = round_tick(entry + H1_BE_LOCK_PTS)
                 if be_sl > old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
@@ -1465,15 +1488,15 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         else:
             sig1h["peak"] = min(old_peak, cur_p, ext_lo if ext_lo is not None else cur_p)
             gain = entry - sig1h["peak"]
-            if gain >= 80.0:
-                new_sl = min(old_sl, round_tick(sig1h["peak"] + 35.0))
+            if gain >= H1_TRAIL_START_PTS:
+                new_sl = min(old_sl, round_tick(sig1h["peak"] + H1_TRAIL_GAP_PTS))
                 if new_sl < old_sl:
                     sig1h["sl"] = new_sl
                     if last_notified_sl - new_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(f"📉 [1시간봉 추적 익절] 숏 손절선 {to_hts(new_sl, state)}로 하향 (저점 {to_hts(sig1h['peak'], state)})", state)
-            elif gain >= 35.0:
-                be_sl = round_tick(entry - 5.0)
+            elif gain >= H1_BE_TRIGGER_PTS:
+                be_sl = round_tick(entry - H1_BE_LOCK_PTS)
                 if be_sl < old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
@@ -1758,8 +1781,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     entry = round_tick(_live_g)
     sl_pts_1h = min(90.0, max(45.0, float(round(float(last.get("atr14", 55.0)) * 1.1))))
     sl = round_tick(entry - sl_pts_1h) if sig_dir == "LONG" else round_tick(entry + sl_pts_1h)
-    be_t = round_tick(entry + 35.0) if sig_dir == "LONG" else round_tick(entry - 35.0)
-    tr_t = round_tick(entry + 80.0) if sig_dir == "LONG" else round_tick(entry - 80.0)
+    be_t = round_tick(entry + H1_BE_TRIGGER_PTS) if sig_dir == "LONG" else round_tick(entry - H1_BE_TRIGGER_PTS)
+    tr_t = round_tick(entry + H1_TRAIL_START_PTS) if sig_dir == "LONG" else round_tick(entry - H1_TRAIL_START_PTS)
     tp_short_1h = round_tick(entry + 50.0) if sig_dir == "LONG" else round_tick(entry - 50.0)
     tp_long_1h = round_tick(entry + 150.0) if sig_dir == "LONG" else round_tick(entry - 150.0)
     badge = "🟢 롱" if sig_dir == "LONG" else "🔴 숏"

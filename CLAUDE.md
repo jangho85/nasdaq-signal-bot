@@ -12,6 +12,7 @@
 - 목표: **매매는 적게, 확실한 자리에서 크게.** 나스닥100 단일 종목 집중, 시드 증가 시 복리.
 - 현재 운영: **고승률 정예 4종** — `1H 래리 돌파` · `22:30 낮장(1H EMA60+ST)` · `1D 스윙` · `1W 장기`
 - **5분봉 단타 메인 알림 OFF** (`ENABLE_5M_ALERTS=False`, 보유 포지션은 청산까지 추적)
+- 1H 진입 = **4종 정예**(`prevday_break`·`ema20_pullback`·`daily_sr`·`larry`) · 보호는 **TR90/40**(+35pt 본절, +90pt부터 고점∓40pt). 모의(`paper_trader.py`)는 FHB·Noise Area 2트랙을 추가 수집(2026-12-04 · PR #16)
 - 오일: `cl_signal_bot.py`, 창구 `22:00~01:30 KST`, `EXCLUSIVE_NQ_CL=False`
 
 ## 1. 불변 규칙 (양쪽 공통 · 예외 없음)

@@ -83,7 +83,7 @@ def test_m2_freeze_after_01_and_tp():
     chk(pnl_freeze == -50.0, f"창구 밖 본절/추적 미이동 → 원 손절 -50.0pt ({pnl_freeze})")
 
     _, pnl_auto = bt.run_exit(bars, 0, "LONG", 21000.0, 20950.0, False, freeze_after_01=False, tp_pts=None)
-    chk(pnl_auto == 55.0, f"기존 자동추적 가정 → 21090-35=21055 (+55.0pt) ({pnl_auto})")
+    chk(pnl_auto == 50.0, f"기존 자동추적 가정 → 21090-40=21050 (+50.0pt, TR90/40) ({pnl_auto})")
 
     bars_tp = [
         {"dt": t0, "open": 21000.0, "high": 21130.0, "low": 20990.0, "close": 21110.0},
