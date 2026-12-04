@@ -488,6 +488,8 @@ def load_bot_state() -> dict:
         "rollover_notified_date": "",
         "last_1h_trade_date": "",
         "last_1h_bar": "",
+        "last_1h_at01_close_date": "",
+        "last_1h_missed_at01_warn_date": "",
         "trade_date": (datetime.now(KST) - timedelta(hours=6)).date().isoformat(),
         "last_signal_bar": "",
     }
@@ -1332,12 +1334,18 @@ def h1_is_protected(sig: dict) -> bool:
 def h1_at01_cleanup_due(now_kst: datetime, sig: dict, state: dict) -> bool:
     """01:00 마감 정리(C안)가 필요한 시점인지.
 
-    조건: ① 01:00 이후 ② 진입한 세션의 밤 안(01:00~07:59, 08:00에 세션이 바뀜)
+    조건: ① 01:00~07:59 (정리 창구) ② 진입한 세션의 밤 안(08:00에 세션이 바뀜)
           ③ 본절·추적 미도달(미보호) ④ 이 세션에서 아직 정리하지 않음
+
+    ①은 시각(hour)으로 판정한다 — 예전의 `hhmm < 100` 판정은 23:30~23:59(hhmm=2330~2359)를
+    '01:00 이후'로 통과시켜, 22시봉(23:30) 진입을 1분 뒤에 청산 알림으로 정리해 버렸다.
     봇이 01:00을 넘겨 꺼져 있다가 08:00 이후에 돌아오면 과거 포지션을 소급 청산하지 않는다
-    (그 시점 가격으로 매매일지에 기록하면 실제 체결과 어긋나기 때문).
+    (그 시점 가격으로 매매일지에 기록하면 실제 체결과 어긋나기 때문 → 대신 1회 경고: h1_missed_at01_warn_due).
+
+    세션 키는 `session_date`가 없으면(옛 상태 파일) `last_1h_trade_date`로 채운다.
+    그날 밤 진입이면 날짜가 같으므로 실전 상태에서는 정상 정리되고, 둘 다 비어 있을 때만 건너뛴다.
     """
-    if now_kst.hour * 100 + now_kst.minute < 100:
+    if not (1 <= now_kst.hour < 8):   # 01:00~07:59에서만 (23:30~00:59 진입 직후 조기 정리 금지)
         return False
     sd = sig.get("session_date") or state.get("last_1h_trade_date") or ""
     if not sd or session_date_kst(now_kst) != sd:
@@ -1345,6 +1353,43 @@ def h1_at01_cleanup_due(now_kst: datetime, sig: dict, state: dict) -> bool:
     if state.get("last_1h_at01_close_date") == sd:
         return False
     return not h1_is_protected(sig)
+
+
+def h1_missed_at01_warn_due(now_kst: datetime, sig: dict, state: dict) -> bool:
+    """봇이 01:00~07:59 내내 꺼져 있어 미보호 1H 포지션이 남은 채 다음 세션으로 넘어왔는지.
+
+    소급 청산은 하지 않지만(위 h1_at01_cleanup_due 참고), 원 손절선만 걸린 채 추적이 이어지는
+    포지션이므로 HTS 포지션을 직접 확인하라는 경고를 세션당 1회 보낸다.
+    """
+    if h1_is_protected(sig):
+        return False          # 본절·추적에 닿은 포지션은 그대로 유지(경고 대상 아님)
+    sd = sig.get("session_date") or state.get("last_1h_trade_date") or ""
+    if not sd:
+        return False          # 어느 세션 포지션인지 알 수 없는 옛 상태 → 경고도 보류
+    if state.get("last_1h_at01_close_date") == sd:
+        return False          # 이미 01:00 정리를 했던 세션
+    if session_date_kst(now_kst) == sd:
+        return False          # 아직 그 세션의 밤(01:00~07:59) 안 → 정리 로직이 담당
+    return state.get("last_1h_missed_at01_warn_date") != sd
+
+
+def warn_missed_1h_at01(now_kst: datetime, sig: dict, state: dict) -> None:
+    """01:00 정리 누락 경고 — 소급 청산·매매일지 기록 없이 알림만 보내고 포지션 추적은 유지한다."""
+    sd = sig.get("session_date") or state.get("last_1h_trade_date") or ""
+    dr = sig.get("dir", "")
+    side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+    msg = (
+        "⚠️ [01:00 정리 누락] 밤새 봇 중단 중 미보호 1H 포지션이 남아 있습니다 — HTS 포지션을 확인해 주세요\n"
+        f"• 포지션: {side_kr} 1계약 (rule={sig.get('rule', 'unknown')})\n"
+        f"• 진입가: {to_hts(float(sig.get('entry', 0.0)), state)}\n"
+        f"• 손절선: {to_hts(float(sig.get('sl', 0.0)), state)} — 본절·추적 미도달(미보호)\n"
+        f"• 세션: {sd} — 01:00~07:59 사이에 봇이 꺼져 있어 정리 알림을 보내지 못했습니다\n"
+        "• 소급 청산·매매일지 기록은 하지 않았습니다. 청산 여부는 직접 판단하시고, 봇은 이 포지션을 계속 추적합니다."
+    )
+    send_reliable(msg, state)
+    state["last_1h_missed_at01_warn_date"] = sd
+    save_bot_state(state)
+    print(f"[1H 01:00 정리 누락] {now_kst:%m-%d %H:%M} 미보호 포지션 잔존 — HTS 확인 경고 발송")
 
 
 def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state: dict) -> None:
@@ -1382,6 +1427,10 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
+        # 01:00~07:59 내내 봇이 꺼져 있었으면 미보호 포지션이 그대로 남는다 →
+        # 소급 청산·기록은 하지 않되 HTS 확인 경고를 세션당 1회 보낸다(포지션 추적은 계속).
+        if h1_missed_at01_warn_due(now_kst, sig1h, state):
+            warn_missed_1h_at01(now_kst, sig1h, state)
         # 현재가·직전 확인 이후 1분봉 고저를 1회 수집으로 함께 구한다(기존 2회 순차 호출 병합)
         cur_p, ext_hi, ext_lo = _live_price_and_range(float(sig1h.get("last_chk", time.time() - 60.0)))
         if cur_p is None:

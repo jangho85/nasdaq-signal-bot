@@ -8,7 +8,10 @@ C안 = ① 01:00 KST 1H 신규 진입 금지(00시봉 마감 판정 제외 → �
   (a) 01:00 신규 진입 차단 — 같은 봉이 23:30에는 진입, 01:00에는 진입 없음
   (b) 01:00 미보호 포지션 → "지금 청산하세요" 알림 + trade_log(1H_EXIT, 01시미보호청산) + 포지션 정리
   (c) 01:00 보호 포지션(본절·추적) → 청산하지 않고 유지
-  (d) 중복 정리 없음 — 같은 세션 2회 알림 없음, 다음 날 소급 청산 없음
+  (d) 중복 정리 없음 — 같은 세션 2회 알림 없음, 다음 날 소급 청산 없음, 옛 상태(session_date fallback)
+  (f) 23:30 진입 → 23:31·23:45·23:59·00:30 체크에서 정리 없음 → 01:00에 정확히 1회
+  (g) h1_at01_cleanup_due 시간대 경계(23:30~08:00)
+  (h) 봇이 01:00~07:59 내내 꺼져 08:00 이후 복귀 → HTS 확인 경고 1회(소급 청산·기록 없음)
 
 실행: python3 tests/test_h1_c_plan.py
 """
@@ -221,8 +224,21 @@ def test_d_no_duplicate():
     # 봇이 01:00을 넘겨 08:00 이후에 돌아오면 과거 포지션 소급 청산 없음
     chk(not bot.h1_at01_cleanup_due(datetime(2026, 3, 6, 8, 0, 5, tzinfo=KST), _sig(), {}),
         "다음 세션(08:00 이후): 미보호라도 소급 청산 없음")
-    # 세션 키가 없으면(옛 상태 파일) 정리하지 않는다 — 가격을 잘못 추정해 기록하지 않기 위해
-    chk(not bot.h1_at01_cleanup_due(now, _sig(session=""), {}), "세션 키 없음(옛 상태): 정리 안 함")
+    # 옛 상태 파일(포지션에 session_date 없음): state["last_1h_trade_date"]로 세션을 채워 정리한다.
+    # 그날 밤 진입이면 날짜가 같으므로 실제 상태에서도 정상 정리가 맞다(코드 = 설명 일치).
+    chk(bot.h1_at01_cleanup_due(now, _sig(session=""), {"last_1h_trade_date": "2026-03-05"}) is True,
+        "옛 상태(session_date 없음 + last_1h_trade_date 있음): 세션을 채워 정리")
+    chk(not bot.h1_at01_cleanup_due(now, _sig(session=""), {}),
+        "옛 상태(둘 다 비어 있음): 세션을 알 수 없어 스킵")
+    # 위 fallback 이 실제 추적 경로에서도 같은 결과인지(가격·기록·세션 키까지)
+    _old_state = {"active_signal": None, "active_1h_signal": _sig(session=""), "basis_offset": 40.0,
+                  "manual_offset": True, "last_1h_trade_date": "2026-03-05",
+                  "weekly_pnl": 0.0, "weekly_pnl_week": ""}
+    st_o, msgs_o, logs_o = _track(_old_state["active_1h_signal"], now, 21030.0, state=_old_state)
+    chk(any("01:00 마감 정리" in x for x in msgs_o) and st_o.get("active_1h_signal") is None,
+        "옛 상태 실전 경로: 정리 알림·포지션 정리", str(msgs_o))
+    chk(st_o.get("last_1h_at01_close_date") == "2026-03-05",
+        "옛 상태 실전 경로: 정리 세션은 last_1h_trade_date로 기록", str(st_o.get("last_1h_at01_close_date")))
 
     # 다음 날 같은 시각: 어제 포지션(이미 지난 세션)은 대상 아님
     chk(not bot.h1_at01_cleanup_due(datetime(2026, 3, 7, 1, 0, 20, tzinfo=KST), _sig(), {}),
@@ -231,6 +247,110 @@ def test_d_no_duplicate():
     # 새 세션의 새 포지션은 정상적으로 정리(가드가 과하게 막지 않는지)
     st4, msgs4, logs4 = _track(_sig(session="2026-03-06"), datetime(2026, 3, 7, 1, 0, 20, tzinfo=KST), 20990.0)
     chk(any("01:00 마감 정리" in x for x in msgs4), "새 세션 포지션은 정상 정리", str(msgs4))
+
+
+def test_f_2330_entry_kept_until_01():
+    print("\n[(f) 23:30 진입 → 01:00까지 정리 없음 → 01:00에 1회]")
+    # 실제 진입 경로로 23:30 포지션을 만든다(진입 상태·세션 키까지 실전과 동일)
+    st, ent = _try_entry(datetime(2026, 3, 5, 23, 30, 5, tzinfo=KST),
+                         datetime(2026, 3, 5, 22, 0, tzinfo=KST))
+    sig0 = st.get("active_1h_signal") or {}
+    chk(len(ent) == 1 and sig0 and sig0.get("session_date") == "2026-03-05",
+        "23:30 진입 성공(전제) · 세션 키 2026-03-05", f"{ent} {sig0}")
+    entry = float(sig0["entry"])
+    cur = entry + 3.0        # +3pt — 본절(+35pt) 미도달 = 미보호
+
+    # 23:31·23:45·23:59·00:30: 어떤 알림도 없고 포지션·기록 그대로 (23:30~23:59 조기 정리 버그 회귀)
+    for label, now in (
+        ("23:31", datetime(2026, 3, 5, 23, 31, 5, tzinfo=KST)),
+        ("23:45", datetime(2026, 3, 5, 23, 45, 10, tzinfo=KST)),
+        ("23:59", datetime(2026, 3, 5, 23, 59, 30, tzinfo=KST)),
+        ("00:30", datetime(2026, 3, 6, 0, 30, 0, tzinfo=KST)),
+    ):
+        st, msgs, logs = _track(st["active_1h_signal"], now, cur, state=st)
+        chk(not msgs and st.get("active_1h_signal") is not None
+            and not [l for l in logs if l["ev"] == "1H_EXIT"],
+            f"{label}: 알림 0건·포지션 유지·청산 기록 없음", f"{msgs} {logs}")
+        chk(st.get("last_1h_at01_close_date", "") == "", f"{label}: 정리 세션 기록 없음",
+            str(st.get("last_1h_at01_close_date")))
+
+    # 01:00: 정확히 1회 정리 알림 + 1H_EXIT 기록
+    st, msgs, logs = _track(st["active_1h_signal"], datetime(2026, 3, 6, 1, 0, 20, tzinfo=KST), cur, state=st)
+    hits = [m for m in msgs if "01:00 마감 정리" in m]
+    chk(len(hits) == 1, "01:00: 정리 알림 정확히 1건", str(msgs))
+    ex = [l for l in logs if l["ev"] == "1H_EXIT"]
+    chk(len(ex) == 1 and ex[0]["note"].startswith("01시미보호청산"),
+        f"01:00: 1H_EXIT/01시미보호청산 1건 ({ex[0]['note'] if ex else ''})")
+    chk(ex and ex[0]["pnl_pts"] == 3.0, "01:00: 기록 손익 +3pt(현재가 기준)", str(ex))
+    chk(st.get("active_1h_signal") is None and st.get("last_1h_at01_close_date") == "2026-03-05",
+        "01:00: 포지션 정리·세션 기록", f"{st.get('active_1h_signal')} {st.get('last_1h_at01_close_date')}")
+
+
+def test_g_cleanup_due_bounds():
+    print("\n[(g) h1_at01_cleanup_due 시간대 경계]")
+    sig = _sig(session="2026-03-05")
+    cases = [
+        ("23:30", datetime(2026, 3, 5, 23, 30, tzinfo=KST), False),
+        ("23:45", datetime(2026, 3, 5, 23, 45, tzinfo=KST), False),
+        ("23:59", datetime(2026, 3, 5, 23, 59, tzinfo=KST), False),
+        ("00:00", datetime(2026, 3, 6, 0, 0, tzinfo=KST), False),
+        ("00:59", datetime(2026, 3, 6, 0, 59, tzinfo=KST), False),
+        ("01:00", datetime(2026, 3, 6, 1, 0, tzinfo=KST), True),
+        ("07:59", datetime(2026, 3, 6, 7, 59, tzinfo=KST), True),
+        ("08:00", datetime(2026, 3, 6, 8, 0, tzinfo=KST), False),
+    ]
+    bad = [(label, bot.h1_at01_cleanup_due(now, sig, {}))
+           for label, now, want in cases if bot.h1_at01_cleanup_due(now, sig, {}) != want]
+    chk(not bad, "경계 23:30~00:59 False · 01:00~07:59 True · 08:00 False", str(bad))
+    chk(bot.h1_at01_cleanup_due(datetime(2026, 3, 6, 3, 0, tzinfo=KST), _sig(session="2026-03-05"), {}) is True,
+        "새벽 03:00(늦은 복구): 정리는 그대로 발동(기존 동작 유지)")
+    chk(not bot.h1_at01_cleanup_due(datetime(2026, 3, 6, 3, 0, tzinfo=KST), sig, {"last_1h_at01_close_date": "2026-03-05"}),
+        "이미 정리한 세션: 03:00에도 재정리 없음")
+
+
+def test_h_missed_at01_warn():
+    print("\n[(h) 08:00 이후 복귀 시 01:00 정리 누락 경고 1회]")
+    sig = _sig(session="2026-03-05")
+
+    def _st(s=sig):
+        return {"active_signal": None, "active_1h_signal": dict(s), "basis_offset": 40.0,
+                "manual_offset": True, "last_1h_trade_date": "2026-03-05",
+                "weekly_pnl": 0.0, "weekly_pnl_week": ""}
+
+    now08 = datetime(2026, 3, 6, 8, 0, 20, tzinfo=KST)
+    st = _st()
+    st, msgs, logs = _track(st["active_1h_signal"], now08, 21030.0, state=st)
+    hits = [m for m in msgs if "01:00 정리 누락" in m]
+    chk(len(hits) == 1, "08:00 복귀: 경고 1건", str(msgs))
+    m = hits[0] if hits else ""
+    chk("미보호 1H 포지션이 남아 있습니다" in m and "HTS 포지션을 확인해 주세요" in m,
+        "문구: HTS 포지션 확인 요청", m)
+    chk("진입가" in m and "손절선" in m and "2026-03-05" in m, "문구: 진입가·손절선·세션 포함", m)
+    chk(not [l for l in logs if l["ev"] == "1H_EXIT"], "소급 청산 기록 없음", str(logs))
+    chk(st.get("active_1h_signal") is not None, "포지션 추적 유지", str(st.get("active_1h_signal")))
+    chk(st.get("last_1h_missed_at01_warn_date") == "2026-03-05", "세션당 1회 기록",
+        str(st.get("last_1h_missed_at01_warn_date")))
+
+    # 같은 세션 재체크(08:05) → 추가 경고 없음
+    st, msgs2, logs2 = _track(st["active_1h_signal"], datetime(2026, 3, 6, 8, 5, tzinfo=KST), 21030.0, state=st)
+    chk(not [x for x in msgs2 if "01:00 정리 누락" in x], "같은 세션 두 번째 경고 없음", str(msgs2))
+
+    # 보호된 포지션(본절 도달) → 경고 대상 아님
+    st_p = _st(_sig(sl=21005.0, be=True, session="2026-03-05"))
+    st_p, msgs_p, logs_p = _track(st_p["active_1h_signal"], now08, 21030.0, state=st_p)
+    chk(not [x for x in msgs_p if "01:00 정리 누락" in x], "본절 도달 포지션: 경고 없음", str(msgs_p))
+    chk("last_1h_missed_at01_warn_date" not in st_p, "본절 도달 포지션: 경고 기록도 없음", str(st_p.keys()))
+
+    # 정리 창구 안(07:59) 복귀는 경고가 아니라 기존 정리 알림
+    st_c = _st()
+    st_c, msgs_c, logs_c = _track(st_c["active_1h_signal"], datetime(2026, 3, 6, 7, 59, tzinfo=KST), 21030.0, state=st_c)
+    chk(any("01:00 마감 정리" in x for x in msgs_c) and not [x for x in msgs_c if "01:00 정리 누락" in x],
+        "07:59 복귀: 경고 대신 정리 알림", str(msgs_c))
+
+    # 이미 정리한 세션의 옛 포지션이 되살아나도 경고 없음
+    chk(not bot.h1_missed_at01_warn_due(now08, sig, {"last_1h_at01_close_date": "2026-03-05",
+                                                    "last_1h_trade_date": "2026-03-05"}),
+        "이미 정리한 세션: 경고 없음")
 
 
 def test_e_others_untouched():
@@ -250,6 +370,9 @@ if __name__ == "__main__":
     test_b_unprotected_cleanup()
     test_c_protected_kept()
     test_d_no_duplicate()
+    test_f_2330_entry_kept_until_01()
+    test_g_cleanup_due_bounds()
+    test_h_missed_at01_warn()
     test_e_others_untouched()
     print(f"\n결과: {len(PASS)} PASS / {len(FAIL)} FAIL")
     sys.exit(1 if FAIL else 0)
