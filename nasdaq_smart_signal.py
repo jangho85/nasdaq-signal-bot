@@ -735,6 +735,7 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     "• /jev API키 : Jev AI 실시간 진입 확률 연동 (해제: /jev 해제)\n\n"
                     "🎯 매매 원칙 요약\n"
                     "• 시간: 평일 밤 23:35 ~ 01:00 KST (장외는 💎특급만 정각 알림)\n"
+                    "• 1H 진입: 23:30 ~ 00:59 (01:00부터 신규 진입 없음 · 미보호 1H 포지션은 01:00 정리 알림)\n"
                     "• 수량: NQ 1계약 고정\n"
                     "• 손절: 🛡️ 안정 -25pt / 🔥 공격 -40pt\n"
                     "• 익절: 🎯 짧게 +30pt / 🚀 길게 +70~100pt\n"
@@ -1285,14 +1286,97 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
     )
 
 
-H1_ENTRY_WINDOW = (2330, 100)   # 1H 신규 진입 허용 창구 (KST HHMM, 자정 넘김) — 실전 매매 창구 23:30~01:00
+# 1H 신규 진입 허용 창구 (KST HHMM, 자정 넘김) = 23:30 ~ 00:59
+# 01:00 정각에 마감되는 00시봉 판정은 '1H C안(01시 신규 진입 금지)'으로 제외한다.
+H1_ENTRY_WINDOW = (2330, 59)
+
+
+def h1_window_text() -> str:
+    """1H 진입 창구 표시용 문구 (예: "23:30~00:59")."""
+    start, end = H1_ENTRY_WINDOW
+    return f"{start // 100:02d}:{start % 100:02d}~{end // 100:02d}:{end % 100:02d}"
 
 
 def in_1h_entry_window(now_kst: datetime) -> bool:
-    """1H 신규 진입 창구 여부. 01:00 정각 봉 마감(00시봉) 판정은 01:00대 1분 안에서만 허용."""
+    """1H 신규 진입 창구 여부 — 23:30부터 00:59까지.
+
+    01:00 정각에는 00시봉이 마감되지만 그 봉으로는 진입하지 않는다(C안).
+    남은 00시봉 구간에서 진입하면 자는 사이 보호선(본절·추적)까지 못 가고 정리도 못 하므로,
+    1H 신규 진입은 23:30 ~ 00:59(= 00시봉 마감 판정 제외)로 제한한다.
+    """
     hhmm = now_kst.hour * 100 + now_kst.minute
     start, end = H1_ENTRY_WINDOW
     return hhmm >= start or hhmm <= end
+
+
+def session_date_kst(now_kst: datetime) -> str:
+    """1H 거래일(세션) 키 — KST 08:00에서 하루를 끊는다.
+
+    밤 매매(23:30 진입 → 01:00 정리)가 같은 세션으로 묶이도록 08:00 경계를 쓴다.
+    (손익 집계는 별도로 06:00 경계 _sess_date_str 를 쓴다)
+    """
+    return (now_kst - timedelta(hours=8)).date().isoformat()
+
+
+def h1_is_protected(sig: dict) -> bool:
+    """1H 포지션이 본절 또는 추적 손절로 '보호'된 상태인지.
+
+    본절 이동은 손절선을 진입가 너머(롱 +5pt / 숏 -5pt)로 옮기고, 추적은 그보다 더 멀리 옮긴다.
+    따라서 손절선이 진입가 이상(롱) / 이하(숏)이면 보호된 상태다(원 손절선은 진입가 반대편에 있다).
+    """
+    entry = float(sig.get("entry", 0.0))
+    sl = float(sig.get("sl", 0.0))
+    return sl >= entry if sig.get("dir") == "LONG" else sl <= entry
+
+
+def h1_at01_cleanup_due(now_kst: datetime, sig: dict, state: dict) -> bool:
+    """01:00 마감 정리(C안)가 필요한 시점인지.
+
+    조건: ① 01:00 이후 ② 진입한 세션의 밤 안(01:00~07:59, 08:00에 세션이 바뀜)
+          ③ 본절·추적 미도달(미보호) ④ 이 세션에서 아직 정리하지 않음
+    봇이 01:00을 넘겨 꺼져 있다가 08:00 이후에 돌아오면 과거 포지션을 소급 청산하지 않는다
+    (그 시점 가격으로 매매일지에 기록하면 실제 체결과 어긋나기 때문).
+    """
+    if now_kst.hour * 100 + now_kst.minute < 100:
+        return False
+    sd = sig.get("session_date") or state.get("last_1h_trade_date") or ""
+    if not sd or session_date_kst(now_kst) != sd:
+        return False
+    if state.get("last_1h_at01_close_date") == sd:
+        return False
+    return not h1_is_protected(sig)
+
+
+def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state: dict) -> None:
+    """01:00 마감 정리 — 미보호 1H 포지션을 현재가로 정리하고 알림·매매일지를 남긴다(C안).
+
+    재호님이 직접 청산하는 구조이므로 '지금 청산하세요' 알림을 보내고, 봇 상태의 1H 포지션은
+    닫아 같은 포지션으로 손절·추적 알림이 다시 나가지 않게 한다.
+    """
+    dr = sig["dir"]
+    entry = float(sig["entry"])
+    sl = float(sig["sl"])
+    pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
+    pnl_krw = int(round(pnl_pts * PT_KRW))
+    side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+    msg = (
+        f"⏰ [01:00 마감 정리] 본절/추적 미도달 → 지금 청산하세요\n"
+        f"• 포지션: {side_kr} 1계약 (rule={sig.get('rule', 'unknown')})\n"
+        f"• 진입가: {to_hts(entry, state)}\n"
+        f"• 현재가: {to_hts(cur_p, state)}\n"
+        f"• 예상 손익: {pnl_pts:+.2f}pt (약 {pnl_krw:+,}원)\n"
+        f"• 손절선: {to_hts(sl, state)} — 본절·추적 미도달(미보호)\n"
+        f"• 이유: 01:00(00시봉 마감)까지 본절(+35pt)·추적(+80pt) 보호가 없어 밤새 방치하면 손실이 커집니다\n"
+        f"• 본절·추적에 닿은 포지션은 그대로 유지됩니다\n"
+        f"👉 지금 시장가로 청산하세요."
+    )
+    ok = send_reliable(msg, state)
+    log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=sl, pnl_pts=pnl_pts, telegram_ok=ok,
+                    note=f"01시미보호청산 | rule={sig.get('rule', 'unknown')}")
+    state["active_1h_signal"] = None
+    state["last_1h_at01_close_date"] = sig.get("session_date") or state.get("last_1h_trade_date") or ""
+    save_bot_state(state)
+    print(f"[1H 01:00 정리] {now_kst:%m-%d %H:%M} 미보호 포지션 청산 알림 — {dr} {entry:.2f} → {cur_p:.2f} ({pnl_pts:+.2f}pt)")
 
 
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
@@ -1358,14 +1442,19 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
             send_reliable(f"🔔 [1시간봉 데이스윙 청산] {side_kr}\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
             state["active_1h_signal"] = None
+        elif h1_at01_cleanup_due(now_kst, sig1h, state):
+            # C안: 01:00까지 본절·추적 보호가 없던 1H 포지션은 세션당 1회 정리 알림 + 기록
+            close_unprotected_1h_at01(now_kst, sig1h, cur_p, state)   # 상태 저장 포함
+            return
         else:
             state["active_1h_signal"] = sig1h
         save_bot_state(state)
         return
 
     # 재호님 실전 원칙: 낮장 신규 진입 완전 차단, 실전 매매 창구 23:30 ~ 01:00 KST 전용 (COLLABORATION.md 4-2)
+    # 1H 신규 진입은 C안으로 23:30 ~ 00:59 (01:00 정각 00시봉 판정 제외)
     kst_hhmm = now_kst.hour * 100 + now_kst.minute
-    s_date = (now_kst - timedelta(hours=8)).date().isoformat()
+    s_date = session_date_kst(now_kst)
     _brief_due = (
         now_kst.weekday() < 5 and 2230 <= kst_hhmm <= 2320 and state.get("last_2230_brief_date") != s_date
         and time.time() - float(state.get("last_2230_try_ts", 0.0)) >= 60.0
@@ -1638,7 +1727,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
         "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False, "last_chk": time.time(),
-        "rule": rule_1h,
+        "rule": rule_1h, "session_date": s_date,
     }
     save_bot_state(state)
 
@@ -2658,7 +2747,7 @@ def _agg(rows: list[dict], krw_per_unit: float) -> dict:
 
 def _split_day_week(rows: list[dict], now: datetime) -> tuple[list[dict], list[dict]]:
     # 청산 시각도 현재 시각과 같은 '06:00 경계 세션'으로 환산해 비교한다.
-    # (23:30~01:00 창구는 자정을 넘기므로, 00:20 청산은 전날 세션 손익이다)
+    # (23:30~00:59 창구는 자정을 넘기므로, 00:20 청산은 전날 세션 손익이다)
     sess = _sess_date_str(now)
     wk = _week_start(now - timedelta(hours=6))
     day_rows = [r for r in rows if _sess_date_str(r["ts"]) == sess]
@@ -2868,6 +2957,7 @@ def build_status_message(state: dict, cached_bias: tuple) -> str:
         f"• 5분봉 단타 알림: {'ON (5분봉 포함)' if ENABLE_5M_ALERTS else 'OFF (고승률 1H·스윙·장기 집중)'}",
         f"• 1H 진입 규칙: {' · '.join(r for r in H1_RULE_ORDER if r in H1_RULES)}"
         + ("" if len(H1_RULES) == len(H1_RULE_ORDER) else " (일부 OFF)"),
+        f"• 1H 창구: {h1_window_text()} (01:00 진입 없음 · 미보호 1H는 01:00 정리)",
         f"• 1회 손절(-25pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)",
         f"• 선물 가격 보정: {float(state.get('basis_offset', 0.0)):+.2f}pt (HTS 기준)",
         f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}",

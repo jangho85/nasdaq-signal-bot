@@ -6,7 +6,7 @@
 
 1H 진입 판정은 실전 1H 3종 정예(prevday_break → ema20_pullback → larry)와 같은 조건식·같은
 손절/청산 수치(ATR14×1.1 동적 45~90pt, +35pt 본절(진입+5pt), +80pt부터 고점∓35pt)를 쓴다.
-다만 24시간 수집이므로 실전의 '23:30~01:00 창구 제한·세션당 1회'는 진입을 막지 않고
+다만 24시간 수집이므로 실전의 '23:30~00:59 창구 제한·세션당 1회'는 진입을 막지 않고
 `in_main_window` 컬럼(본장 창구 진입 여부)으로만 표시해, 나중에 창구 안/밖 성적을 나눠 볼 수 있게 한다.
 
 호출(스케줄 액션 check.sh): paper_trader.step(bars, b1h, offset, log_dir="state")
@@ -29,7 +29,7 @@ PT_VAL_KRW = 26800   # NQ 1계약 1pt = 26,800원
 # 실전 모듈을 읽지 못했을 때만 쓰는 기본값이다(정상 경로는 _live_cfg()가 실전 값을 읽는다).
 H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
 H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry")
-H1_ENTRY_WINDOW = (2330, 100)   # 실전 H1_ENTRY_WINDOW (KST HHMM, 자정 넘김) = 23:30~01:00
+H1_ENTRY_WINDOW = (2330, 59)    # 실전 H1_ENTRY_WINDOW (KST HHMM, 자정 넘김) = 23:30~00:59 (C안: 01:00 진입 제외)
 ENTRY_GRACE_SEC = 300           # 봉 마감 후 폴링 지연 보정(5분 체크 1주기) — in_main_window 판정용
 MAX_BAR_AGE_SEC = 7800          # 실전과 동일: 마지막 1H 봉이 130분 넘게 묵은 봉으로는 진입하지 않음
 
@@ -120,16 +120,16 @@ def _as_kst(dt) -> datetime:
 
 
 def in_entry_window(dt: datetime, window: tuple = H1_ENTRY_WINDOW) -> bool:
-    """실전 in_1h_entry_window과 동일 — 23:30~01:00 KST (01:00대 1분 안 포함)."""
+    """실전 in_1h_entry_window과 동일 — 23:30~00:59 KST (01:00 정각 00시봉 진입은 제외)."""
     hhmm = dt.hour * 100 + dt.minute
     start, end = window
     return hhmm >= start or hhmm <= end
 
 
 def in_main_window(now: datetime, bar_close: datetime | None = None, window: tuple = H1_ENTRY_WINDOW) -> str:
-    """본장 창구(23:30~01:00 KST) 진입 여부 라벨 — "True"/"False".
+    """본장 창구(23:30~00:59 KST) 진입 여부 라벨 — "True"/"False".
 
-    모의는 5분 폴링이라 01:00 봉 마감(01:00:03)을 놓칠 수 있어, 봉 마감 시각이 창구 안이고
+    모의는 5분 폴링이라 봉 마감 직후를 놓칠 수 있어, 봉 마감 시각이 창구 안이고
     1주기(5분) 이내면 창구 진입으로 본다.
 
     주의: True는 '창구 안에서 수집됐다'는 뜻일 뿐, 실전이 그 자리에서 진입했을 자리와 같지는 않다.
