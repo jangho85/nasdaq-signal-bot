@@ -50,14 +50,14 @@ def test_swing_exit_alert():
                        "last_swing": "x"}, f)
         sent = []
         _run(b, sent, st)
-        exits = [m for m in sent if "청산]" in m]
+        exits = [m for m in sent if "🔔 청산 · 일봉 스윙" in m]
         ok("손절 청산 시 텔레그램 발송", len(exits) == 1, str(sent))
-        ok("청산 알림에 pt·원화 손익", "-200.0pt" in exits[0] and "원" in exits[0], exits[0])
+        ok("청산 알림에 pt·원화 손익", "-200pt" in exits[0] and "-5,366,700원" in exits[0], exits[0])
         state = json.load(open(st, encoding="utf-8"))
         ok("청산 후 swing_pos 해제", state.get("swing_pos") is None)
         sent2 = []
         _run(b, sent2, st)
-        ok("같은 청산을 다시 보내지 않음", not any("청산]" in m for m in sent2), str(sent2))
+        ok("같은 청산을 다시 보내지 않음", not any("🔔 청산 · 일봉 스윙" in m for m in sent2), str(sent2))
 
     # 미체결 만료
     b2 = [dict(x) for x in bars]
@@ -77,7 +77,7 @@ def test_swing_pending_retry():
     print("\n[2] 추적 알림 전송 실패 시 다음 점검에 재전송")
     sp = {"side": "SHORT", "entry": 20000.0, "exit_reason": "ema60", "exit_px": 20100.0}
     msg = nsl.build_swing_track_message(sp, None, "2026-03-02", True, 20200.0)
-    ok("숏 EMA60 이탈 청산 문구(HTS 예약 불가 안내)", msg and "60일선" in msg and "-100.0pt" in msg, str(msg))
+    ok("숏 EMA60 이탈 청산 문구(HTS 예약 불가 안내)", msg and "60일선" in msg and "-100pt" in msg, str(msg))
     bars = _make_uptrend_bars(80, step=45.0, range_pt=120.0)
     with tempfile.TemporaryDirectory() as td:
         st = os.path.join(td, "s.json")
@@ -156,7 +156,7 @@ def test_weekly_exit_guards():
             json.dump({"long_pos": {"side": "LONG", "time": "2024-01-01", "entry": wb[-2]["c"] + 100, "sl_ref": wb[-1]["l"] + 10}, "last_swing": "x"}, f)
         sent = []
         _run(bars, sent, st, lg=None, wbars=wb)
-        stop = [m for m in sent if "손절선 도달" in m]
+        stop = [m for m in sent if "방어선 도달 · 주봉 장기" in m]
         ok("주봉 방어선 터치 알림에 pt·원화 손익", len(stop) == 1 and "pt" in stop[0] and "원" in stop[0], str(sent))
 
 
