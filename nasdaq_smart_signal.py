@@ -832,7 +832,13 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                 else:
                     send_telegram("❓ 사용법: `/jev 발급받은API키` (해제: `/jev 해제`)")
             elif text in ("/상태", "상태", "/status"):
-                send_telegram(build_status_message(state, cached_bias))
+                _st_px = None
+                if state.get("active_1h_signal") or state.get("active_signal"):
+                    try:
+                        _st_px = fetch_latest_price()   # 보유 중일 때만 현재 손익 표시용 1회 조회
+                    except Exception:
+                        _st_px = None
+                send_telegram(build_status_message(state, cached_bias, _st_px))
             elif text in ("/오일", "오일", "/oil", "/OIL"):
                 send_telegram(build_oil_message(datetime.now(KST)))
             elif text in ("/결산", "결산", "/정산", "/summary"):
@@ -1298,16 +1304,68 @@ def get_past_daily_sr_levels(target_date) -> tuple[list[float], list[float]]:
     return hist_h, hist_l
 
 
-def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, sl_pts_1h: float, state: dict) -> str:
-    """1시간봉 진입 알림 문구 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용)."""
+def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, sl_pts_1h: float, state: dict,
+                           rule: str = "") -> str:
+    """1시간봉 진입 알림 문구 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용).
+
+    첫 줄 = 방향 + 할 일, 구분선으로 가격 / 관리(본절·추적·목표) / 주의를 나누고
+    본절·추적·목표는 pt가 아니라 HTS 실제 가격으로 보여 준다.
+    """
+    sgn = 1.0 if sl < entry else -1.0          # 롱: 손절이 진입가 아래
+    px = lambda p: fmt_px(to_hts(p, state))
+    base = to_hts(entry, state)                # 관리 가격은 화면에 보인 진입가 기준(반올림 어긋남 방지)
+    rel = lambda pts: fmt_px(base + sgn * pts)
+    grade = grade_1h.replace("(길게 추천)", " → 길게 추천").replace("(짧게 추천)", " → 짧게 추천")
+    sub = grade + (f" · {rule_kr(rule)}" if rule else "")
+    ext = "고점" if sgn > 0 else "저점"
+    gap = f"-{H1_TRAIL_GAP_PTS:.0f}pt" if sgn > 0 else f"+{H1_TRAIL_GAP_PTS:.0f}pt"
     return (
-        f"⏱️ [1시간봉] {badge} ({grade_1h})\n"
-        f"👉 진입: {to_hts(entry, state)} (NQ 1계약)\n\n"
-        f"🛡️ 손절: {to_hts(sl, state)} (-{int(sl_pts_1h)}pt)\n"
-        f"🎯 목표: +50pt (짧게) · +150pt (길게)\n"
-        f"🔒 보호: +{H1_BE_TRIGGER_PTS:.0f}pt 본절 · +{H1_TRAIL_START_PTS:.0f}pt부터 -{H1_TRAIL_GAP_PTS:.0f}pt 추적\n"
-        f"{need_margin_line(sl_pts_1h)}\n\n"
+        f"{badge} 진입 · 1시간봉 (NQ 1계약)\n"
+        f"{sub}\n"
+        f"{MSG_DIV}\n"
+        f"▶ 진입 {px(entry)}\n"
+        f"✖ 손절 {px(sl)} (-{int(sl_pts_1h)}pt)\n"
+        f"{MSG_DIV}\n"
+        f"🔒 본절(+{H1_BE_TRIGGER_PTS:.0f}pt): {rel(H1_BE_TRIGGER_PTS)} 닿으면 손절 → {rel(H1_BE_LOCK_PTS)}\n"
+        f"📈 추적(+{H1_TRAIL_START_PTS:.0f}pt): {rel(H1_TRAIL_START_PTS)}부터 {ext} {gap}\n"
+        f"🎯 목표: {rel(50.0)} (짧게) · {rel(150.0)} (길게)\n"
+        f"{MSG_DIV}\n"
+        f"{need_margin_line(sl_pts_1h)}\n"
         f"❓ 진입하셨나요?"
+    )
+
+
+def build_1h_sl_move_message(kind: str, dr: str, entry: float, prev_sl: float, new_sl: float,
+                             extreme: float, state: dict) -> str:
+    """1H 손절선 이동 알림 (kind: "be" 본절 / "trail" 추적) — 표시 전용.
+
+    HTS에서 할 일(이전 손절 → 새 손절)과 확보된 손익(원화 먼저)을 한눈에 보이게 한다.
+    """
+    px = lambda p: fmt_px(to_hts(p, state))
+    sgn = 1.0 if dr == "LONG" else -1.0
+    locked = round_tick(sgn * (new_sl - entry))
+    if kind == "be":
+        head = f"🛡️ 본절 이동 · 1시간봉 {side_badge(dr)}"
+        sub = f"진입 {px(entry)} → +{H1_BE_TRIGGER_PTS:.0f}pt 도달"
+    else:
+        head = f"{'📈' if dr == 'LONG' else '📉'} 추적 손절 {'올림' if dr == 'LONG' else '내림'} · 1시간봉 {side_badge(dr)}"
+        sub = f"진입 {px(entry)} · {'고점' if dr == 'LONG' else '저점'} {px(extreme)} ({fmt_pts(sgn * (extreme - entry))}pt)"
+    return (
+        f"{head}\n"
+        f"{sub}\n"
+        f"{MSG_DIV}\n"
+        f"👉 HTS 손절 예약: {px(prev_sl)} → {px(new_sl)}\n"
+        f"💰 확보: {krw_approx(locked * PT_KRW)} ({fmt_pts(locked)}pt · 수수료 전)"
+    )
+
+
+def build_1h_exit_message(dr: str, entry: float, exit_px: float, pnl_pts: float, state: dict) -> str:
+    """1H 손절·추적 청산 알림 — 진입→청산 가격과 원화 순손익(수수료 차감)을 함께 보인다."""
+    return (
+        f"🔔 청산 · 1시간봉 {side_badge(dr)}\n"
+        f"진입 {fmt_px(to_hts(entry, state))} → 청산 {fmt_px(to_hts(exit_px, state))}\n"
+        f"{MSG_DIV}\n"
+        f"{pnl_net_line(pnl_pts)}"
     )
 
 
@@ -1400,14 +1458,17 @@ def warn_missed_1h_at01(now_kst: datetime, sig: dict, state: dict) -> None:
     """01:00 정리 누락 경고 — 소급 청산·매매일지 기록 없이 알림만 보내고 포지션 추적은 유지한다."""
     sd = sig.get("session_date") or state.get("last_1h_trade_date") or ""
     dr = sig.get("dir", "")
-    side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+    rule_txt = rule_kr(sig.get("rule")) or "규칙 미상"
     msg = (
-        "⚠️ [01:00 정리 누락] 밤새 봇 중단 중 미보호 1H 포지션이 남아 있습니다 — HTS 포지션을 확인해 주세요\n"
-        f"• 포지션: {side_kr} 1계약 (rule={sig.get('rule', 'unknown')})\n"
-        f"• 진입가: {to_hts(float(sig.get('entry', 0.0)), state)}\n"
-        f"• 손절선: {to_hts(float(sig.get('sl', 0.0)), state)} — 본절·추적 미도달(미보호)\n"
-        f"• 세션: {sd} — 01:00~07:59 사이에 봇이 꺼져 있어 정리 알림을 보내지 못했습니다\n"
-        "• 소급 청산·매매일지 기록은 하지 않았습니다. 청산 여부는 직접 판단하시고, 봇은 이 포지션을 계속 추적합니다."
+        "⚠️ HTS 포지션을 확인해 주세요 · 01:00 정리 누락\n"
+        "밤새 봇이 꺼져 미보호 1H 포지션이 남아 있습니다\n"
+        f"{side_badge(dr)} 1계약 · {rule_txt}\n"
+        f"{MSG_DIV}\n"
+        f"▶ 진입가 {fmt_px(to_hts(float(sig.get('entry', 0.0)), state))}\n"
+        f"✖ 손절선 {fmt_px(to_hts(float(sig.get('sl', 0.0)), state))} (본절·추적 미도달)\n"
+        f"세션 {sd} (01:00~07:59 봇 꺼짐 → 정리 알림 못 보냄)\n"
+        f"{MSG_DIV}\n"
+        "소급 청산·매매일지 기록은 하지 않았습니다. 청산은 직접 판단해 주세요(봇은 계속 추적합니다)."
     )
     send_reliable(msg, state)
     state["last_1h_missed_at01_warn_date"] = sd
@@ -1425,18 +1486,18 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
     entry = float(sig["entry"])
     sl = float(sig["sl"])
     pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
-    pnl_krw = int(round(pnl_pts * PT_KRW))
-    side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
+    rule_txt = rule_kr(sig.get("rule")) or "규칙 미상"
     msg = (
-        f"⏰ [01:00 마감 정리] 본절/추적 미도달 → 지금 청산하세요\n"
-        f"• 포지션: {side_kr} 1계약 (rule={sig.get('rule', 'unknown')})\n"
-        f"• 진입가: {to_hts(entry, state)}\n"
-        f"• 현재가: {to_hts(cur_p, state)}\n"
-        f"• 예상 손익: {pnl_pts:+.2f}pt (약 {pnl_krw:+,}원)\n"
-        f"• 손절선: {to_hts(sl, state)} — 본절·추적 미도달(미보호)\n"
-        f"• 이유: 01:00(00시봉 마감)까지 본절(+{H1_BE_TRIGGER_PTS:.0f}pt)·추적(+{H1_TRAIL_START_PTS:.0f}pt) 보호가 없어 밤새 방치하면 손실이 커집니다\n"
-        f"• 본절·추적에 닿은 포지션은 그대로 유지됩니다\n"
-        f"👉 지금 시장가로 청산하세요."
+        f"⏰ 지금 청산하세요 · 01:00 마감 정리\n"
+        f"{side_badge(dr)} 1계약 · {rule_txt}\n"
+        f"{MSG_DIV}\n"
+        f"진입가 {fmt_px(to_hts(entry, state))} → 현재가 {fmt_px(to_hts(cur_p, state))}\n"
+        f"{pnl_net_line(pnl_pts).replace('💰 ', '💰 예상 손익: ', 1)}\n"
+        f"✖ 손절 {fmt_px(to_hts(sl, state))} (본절/추적 미도달)\n"
+        f"{MSG_DIV}\n"
+        f"이유: 01:00(00시봉 마감)까지 본절(+{H1_BE_TRIGGER_PTS:.0f}pt)에 못 가서 밤새 두면 위험\n"
+        f"(본절·추적에 닿은 포지션은 이 알림 없이 그대로 유지)\n"
+        f"👉 지금 시장가로 청산하세요"
     )
     ok = send_reliable(msg, state)
     log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=sl, pnl_pts=pnl_pts, telegram_ok=ok,
@@ -1462,6 +1523,11 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         entry = float(sig1h["entry"])
         old_sl = float(sig1h["sl"])
         last_notified_sl = float(sig1h.get("last_notified_sl", old_sl))
+        # 표시용: 사용자가 HTS에 마지막으로 걸어 둔 손절(본절 알림 후면 본절가) — 판정에는 쓰지 않음
+        _be_px = round_tick(entry + H1_BE_LOCK_PTS) if sig1h["dir"] == "LONG" else round_tick(entry - H1_BE_LOCK_PTS)
+        _told_sl = last_notified_sl
+        if sig1h.get("be_notified"):
+            _told_sl = max(_told_sl, _be_px) if sig1h["dir"] == "LONG" else min(_told_sl, _be_px)
         old_peak = float(sig1h["peak"])
         sig1h["last_chk"] = time.time()
         if dr == "LONG":
@@ -1473,14 +1539,14 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     sig1h["sl"] = new_sl
                     if new_sl - last_notified_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
-                        send_reliable(f"📈 [1시간봉 추적 익절] 롱 손절선 {to_hts(new_sl, state)}로 상향 (고점 {to_hts(sig1h['peak'], state)})", state)
+                        send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
             elif gain >= H1_BE_TRIGGER_PTS:
                 be_sl = round_tick(entry + H1_BE_LOCK_PTS)
                 if be_sl > old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(f"🛡️ [1시간봉 본절 이동] +35pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state), state)
             _w = ext_lo is not None and ext_lo <= old_sl
             hit = cur_p <= float(sig1h["sl"]) or _w
             if _w and cur_p > old_sl:
@@ -1494,14 +1560,14 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     sig1h["sl"] = new_sl
                     if last_notified_sl - new_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
-                        send_reliable(f"📉 [1시간봉 추적 익절] 숏 손절선 {to_hts(new_sl, state)}로 하향 (저점 {to_hts(sig1h['peak'], state)})", state)
+                        send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
             elif gain >= H1_BE_TRIGGER_PTS:
                 be_sl = round_tick(entry - H1_BE_LOCK_PTS)
                 if be_sl < old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(f"🛡️ [1시간봉 본절 이동] +35pt 달성! 손절선 {to_hts(be_sl, state)}(+5pt)로 이동", state)
+                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state), state)
             _w = ext_hi is not None and ext_hi >= old_sl
             hit = cur_p >= float(sig1h["sl"]) or _w
             if _w and cur_p < old_sl:
@@ -1511,8 +1577,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
             log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True,
                             note=f"rule={sig1h.get('rule', 'unknown')}")
-            side_kr = "롱(매수)" if dr == "LONG" else "숏(매도)"
-            send_reliable(f"🔔 [1시간봉 데이스윙 청산] {side_kr}\n• HTS 청산가: {to_hts(cur_p, state)}\n• 전략 기준 손익: {pnl_pts:+.2f}pt", state)
+            send_reliable(build_1h_exit_message(dr, entry, cur_p, pnl_pts, state), state)
             state["active_1h_signal"] = None
         elif h1_at01_cleanup_due(now_kst, sig1h, state):
             # C안: 01:00까지 본절·추적 보호가 없던 1H 포지션은 세션당 1회 정리 알림 + 기록
@@ -1566,8 +1631,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     day_sl = (e60a - sl_d) if want_dir == 1 else (e60a + sl_d)
                     day_tp = (e60a + 1.5 * sl_d) if want_dir == 1 else (e60a - 1.5 * sl_d)
                     day_line = (
-                        f"{day_side} 지정가 {to_hts(e60a, view_a)} (손절 {to_hts(day_sl, view_a)} / -{sl_d:.0f}pt · "
-                        f"목표 {to_hts(day_tp, view_a)} +{1.5 * sl_d:.0f}pt 고정)\n  ⏰ 취소: 익일 22:00 (금요일은 토 07:00 전). 자는 동안 추적 불가 → 손절·목표 동시 예약"
+                        f"{day_side}\n"
+                        f"▶ 지정가 {fmt_px(to_hts(e60a, view_a))}\n"
+                        f"✖ 손절 {fmt_px(to_hts(day_sl, view_a))} (-{sl_d:.0f}pt) · 🎯 목표 {fmt_px(to_hts(day_tp, view_a))} (+{1.5 * sl_d:.0f}pt 고정)\n"
+                        f"⏰ 익일 22:00 취소(금요일은 토 07:00 전) · 자는 동안 추적 불가 → 손절·목표 동시 예약"
                     )
                 elif st_a == want_dir:
                     day_line = "⏸️ 관망 (EMA60 지정가가 현재가와 너무 멀거나 방향 불일치)"
@@ -1579,10 +1646,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 cur_open_a = float(bars_a[-1]["close"])
                 if st_a == 1:
                     l_ep = cur_open_a + 0.5 * prev_rng_a
-                    larry_line = f"🟢 롱 돌파 {to_hts(l_ep, view_a)} (손절 {to_hts(l_ep - sl_d, view_a)} / -{sl_d:.0f}pt)"
+                    larry_line = f"🟢 롱\n▶ 돌파 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep - sl_d, view_a))} (-{sl_d:.0f}pt)"
                 else:
                     l_ep = cur_open_a - 0.5 * prev_rng_a
-                    larry_line = f"🔴 숏 이탈 {to_hts(l_ep, view_a)} (손절 {to_hts(l_ep + sl_d, view_a)} / -{sl_d:.0f}pt)"
+                    larry_line = f"🔴 숏\n▶ 이탈 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep + sl_d, view_a))} (-{sl_d:.0f}pt)"
                 if "larry" not in H1_RULES:
                     larry_line = "⏸️ 래리 규칙 OFF (H1_RULES) — 오늘 밤 래리 신호 없음"
                 sw_line, lg_line = "없음", "없음"
@@ -1595,17 +1662,17 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     lg_s = swl.evaluate_long_signal(wb_a) if wb_a else None
                     if sw_s:
                         ic = "🟢 롱" if sw_s["side"] == "LONG" else "🔴 숏"
-                        sw_line = f"{ic} {sw_s['limit_entry']:,.1f} (손절 {sw_s['sl']:,.1f})"
+                        sw_line = f"{ic}\n▶ 지정가 {fmt_px(sw_s['limit_entry'])} · ✖ 손절 {fmt_px(sw_s['sl'])} (-{float(sw_s['sl_dist']):.0f}pt)"
                     if lg_s:
                         ic = "🟢 롱" if lg_s["side"] == "LONG" else "🔴 숏"
-                        lg_line = f"{ic} {lg_s['limit_entry']:,.1f} (방어선 {lg_s['sl_ref']:,.1f})"
+                        lg_line = f"{ic}\n▶ 진입 {fmt_px(lg_s['limit_entry'])} · ✖ 방어선 {fmt_px(lg_s['sl_ref'])}"
                 except Exception:
                     pass
                 extra_sw = ""
                 if sw_line != "없음":
-                    extra_sw += f"\n• 일봉 스윙: {sw_line}"
+                    extra_sw += f"\n\n③ 일봉 스윙 {sw_line}"
                 if lg_line != "없음":
-                    extra_sw += f"\n• 주봉 장기: {lg_line}"
+                    extra_sw += f"\n\n{'④' if sw_line != '없음' else '③'} 주봉 장기 {lg_line}"
                 # 이 밤에 걸어둘 자리별 '필요 로스컷 여유폭' 자동 계산 (1계약 · 1pt = 26,800원)
                 _mg_items = []
                 if day_active:
@@ -1618,13 +1685,12 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     _mg_items.append(("주봉 장기", abs(float(lg_s["limit_entry"]) - float(lg_s["sl_ref"]))))
                 _mg_txt = margin_block(_mg_items)
                 msg_2230 = (
-                    f"🌙 [낮장 포지션 · 1일 1회 최고수익률 (22:30)]\n"
-                    f"• 낮장(1H EMA60): {day_line}\n\n"
-                    f"⚡ [본장용 추천 (1H 래리돌파)]\n"
-                    f"• 본장 돌파: {larry_line}{extra_sw}"
+                    f"🌙 22:30 자기 전 브리핑 (NQ 1계약)\n\n"
+                    f"① 낮장 지정가 · 1H EMA60 {day_line}\n\n"
+                    f"② 본장 돌파 · 1H 래리 {larry_line}{extra_sw}"
                 )
                 if _mg_txt:
-                    msg_2230 += f"\n━━━━━━━━━━━━━━\n{_mg_txt}"
+                    msg_2230 += f"\n{MSG_DIV}\n{_mg_txt}"
                 _d_key = to_et(now_kst).strftime("%Y-%m-%d")
                 _evs = list(_DYNAMIC_MACRO_EVENTS.get(_d_key, [])) + ([MACRO_EVENTS_ET[_d_key]] if _d_key in MACRO_EVENTS_ET else [])
                 for _e in _evs:
@@ -1788,7 +1854,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     badge = "🟢 롱" if sig_dir == "LONG" else "🔴 숏"
     is_aligned_1h = (sig_dir == "LONG" and e20 > e60) or (sig_dir == "SHORT" and e20 < e60)
     grade_1h = "💎 추세일치(길게 추천)" if is_aligned_1h else "⚡ 역추세(짧게 추천)"
-    msg = build_1h_entry_message(badge, grade_1h, entry, sl, sl_pts_1h, state)
+    msg = build_1h_entry_message(badge, grade_1h, entry, sl, sl_pts_1h, state, rule=rule_1h)
     sig_id_1h = str(int(time.time()))
     ok = send_reliable(msg, state, reply_markup=entry_confirm_markup("1h", sig_id_1h))
     log_trade_event("1H_ENTRY", sig_dir, entry, state, sl_oanda=sl, telegram_ok=ok, note=f"rule={rule_1h} | {reason_1h}")
@@ -2720,6 +2786,54 @@ def need_margin_line(sl_pts: float) -> str:
     return f"⚠️ 필요 여유폭: 최소 -{pts:.0f}pt (1계약 약 {int(round(pts * PT_KRW)):,}원)"
 
 
+# ==================== 알림 표시 도우미 (표시 전용 · 매매 판정과 무관) ====================
+MSG_DIV = "━━━━━━━━━━━━"
+FEE_KRW = 6_700                # NQ 1계약 왕복 수수료
+H1_RULE_KR = {
+    "prevday_break": "전일 고저 돌파",
+    "ema20_pullback": "EMA20 눌림",
+    "daily_sr": "일봉 지지·저항",
+    "larry": "래리 돌파",
+}
+
+
+def rule_kr(rule: str | None) -> str:
+    """진입 규칙 코드명 → 알림용 한글 이름 (모르는 이름은 그대로)."""
+    return H1_RULE_KR.get(rule or "", rule or "")
+
+
+def side_badge(dr: str | None) -> str:
+    return "🟢 롱" if dr == "LONG" else "🔴 숏"
+
+
+def fmt_px(v: float) -> str:
+    """HTS 가격 표기: 천 단위 쉼표 + 0.25틱이면 소수 유지 (21,544 / 21,380.25)."""
+    v = round(float(v) * 4) / 4
+    return f"{v:,.0f}" if v == int(v) else f"{v:,.2f}".rstrip("0")
+
+
+def fmt_pts(v: float) -> str:
+    """pt 표기: 부호 + 불필요한 소수 제거 (+56 / -12.25 / +7.5)."""
+    s = f"{float(v):+.2f}".rstrip("0").rstrip(".")
+    return "+0" if s in ("+0", "-0") else s
+
+
+def krw_approx(krw: float) -> str:
+    """원화를 한눈에: 1만 원 이상은 '약 +149만 원', 미만은 '+6,700원'."""
+    k = int(round(float(krw)))
+    sign = "+" if k >= 0 else "-"
+    a = abs(k)
+    if a < 10_000:
+        return f"{sign}{a:,}원"
+    return f"약 {sign}{a / 10_000:,.0f}만 원"
+
+
+def pnl_net_line(pnl_pts: float) -> str:
+    """청산 손익 한 줄 — 원화(수수료 차감) 먼저, pt 보조."""
+    net = int(round(float(pnl_pts) * PT_KRW - FEE_KRW))
+    return f"💰 {krw_approx(net)} ({fmt_pts(pnl_pts)}pt · 수수료 차감 {net:+,}원)"
+
+
 def margin_block(items: list) -> str:
     """22:30 자기 전 브리핑처럼 한 메시지에 여러 자리가 있을 때의 여유폭 표.
 
@@ -2998,7 +3112,56 @@ def build_oil_message(now: datetime) -> str:
     return "\n".join(lines)
 
 
-def build_status_message(state: dict, cached_bias: tuple) -> str:
+def build_position_block(state: dict, cur_p: float | None = None) -> list:
+    """/상태 맨 위 '보유 포지션' 블록 — 1H·5분봉(봇 상태) + 1D 스윙·1W 장기(swing_state.json). 표시 전용."""
+    lines = ["📍 보유 포지션"]
+    px = lambda p: fmt_px(to_hts(p, state))
+    found = False
+    for key, name in (("active_1h_signal", "1시간봉"), ("active_signal", "5분봉")):
+        sig = state.get(key)
+        if not sig:
+            continue
+        found = True
+        dr = sig.get("dir")
+        entry, sl = float(sig.get("entry", 0.0)), float(sig.get("sl", 0.0))
+        rule = f" · {rule_kr(sig.get('rule'))}" if sig.get("rule") else ""
+        pend = " (지정가 대기)" if sig.get("status") == "PENDING" else ""
+        lines.append(f"{side_badge(dr)} · {name}{rule}{pend} · 진입 {px(entry)}")
+        if not h1_is_protected(sig):       # 손절선이 아직 진입가 반대편
+            guard = "원 손절"
+        elif abs(sl - entry) > H1_BE_LOCK_PTS + 0.01:
+            guard = "추적 중"
+        else:
+            guard = "본절 완료"
+        row = f"✖ 손절 {px(sl)} ({guard})"
+        if cur_p is not None and not pend:
+            g = (cur_p - entry) if dr == "LONG" else (entry - cur_p)
+            row += f" · 현재 {fmt_pts(round_tick(g))}pt {krw_approx(g * PT_KRW)}"
+        lines.append(row)
+    try:
+        import nasdaq_swing_long as _swl
+        with open(_swl.SWING_STATE_FILE, "r", encoding="utf-8") as f:
+            sws = json.load(f)
+    except Exception:
+        sws = {}
+    sp = sws.get("swing_pos")
+    if sp:
+        found = True
+        stt = "보유" if sp.get("filled") else "지정가 대기"
+        lines.append(f"{side_badge(sp.get('side'))} · 일봉 스윙 ({stt}) · 진입 {fmt_px(sp.get('entry', 0.0))}")
+        lines.append(f"✖ 손절 {fmt_px(sp.get('sl', 0.0))}")
+    lp = sws.get("long_pos")
+    if lp:
+        found = True
+        lines.append(f"{side_badge(lp.get('side'))} · 주봉 장기 · 진입 {fmt_px(lp.get('entry', 0.0))}")
+        if lp.get("sl_ref") is not None:
+            lines.append(f"✖ 방어선 {fmt_px(lp['sl_ref'])}")
+    if not found:
+        lines.append("없음 (신규 신호 대기)")
+    return lines
+
+
+def build_status_message(state: dict, cached_bias: tuple, cur_p: float | None = None) -> str:
     """텔레그램 /상태 — 포지션·증거금·오프셋 + 시세 지연시간·사용 소스·지표 엔진."""
     plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
     h = _health_summary()
@@ -3018,7 +3181,8 @@ def build_status_message(state: dict, cached_bias: tuple) -> str:
     p50_txt = f" / 평균 {h['p50_ms']:.0f}ms" if h["p50_ms"] else ""
     age_txt = "-" if bar_age is None else f"{bar_age}초 전"
     eng = ("NumPy 가속" if _IND_LAST_ENGINE == "numpy" else "순수 파이썬") + (f" ({_IND_LAST_MS:.1f}ms)" if _IND_LAST_MS > 0 else "")
-    lines = [
+    lines = build_position_block(state, cur_p) + [
+        MSG_DIV,
         "📊 [현재 봇 상태]",
         f"• 시세 출처: TradingView {mode} ({src})",
         f"• 시세 지연: {ms_txt}{p50_txt} · 최신봉 {age_txt}",
