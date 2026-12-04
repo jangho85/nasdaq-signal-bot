@@ -1,0 +1,18 @@
+{
+  "_설명": "이 파일을 config.json으로 복사해서 채우세요. config.json은 커밋되지 않습니다.",
+  "GITHUB_READ_TOKEN": "",
+  "TELEGRAM_BOT_TOKEN": "",
+  "TELEGRAM_CHAT_ID": "",
+  "practice_selftest_sec": 30,
+  "entry_wait_sec": 180,
+  "limits": {
+    "max_signal_age_sec": 90,
+    "max_price_gap_pts": 10.0,
+    "max_position": 1,
+    "max_entries_per_day": 2,
+    "max_consecutive_losses": 2,
+    "daily_loss_limit_usd": 300.0,
+    "active_from": "22:00",
+    "active_to": "02:00"
+  }
+}
