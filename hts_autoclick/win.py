@@ -101,9 +101,22 @@ async def _ocr_async(img: Image.Image):
     return await _engine().recognize_async(sb)
 
 
+def prep(img: Image.Image, upscale: int) -> tuple[Image.Image, int]:
+    """OCR 전처리: 흑백 → 어두운 바탕이면 반전 → 대비 최대 → 흰 여백 → 확대.
+    작은 숫자 칸(현재가·보유잔고)은 여백이 없으면 윈도우 OCR이 자주 놓친다."""
+    from PIL import ImageOps
+    g = ImageOps.grayscale(img)
+    if sum(g.getdata()) / max(1, g.width * g.height) < 128:
+        g = ImageOps.invert(g)
+    g = ImageOps.autocontrast(g)
+    pad = 12
+    g = ImageOps.expand(g, border=pad, fill=255)
+    return g.resize((g.width * upscale, g.height * upscale), Image.LANCZOS), pad
+
+
 def ocr_lines(img: Image.Image, upscale: int = 3) -> list[tuple[str, float]]:
-    """(줄 글자, 줄 가운데 y[원본 이미지 기준]) 목록. 작은 글씨라 3배로 키워 읽는다."""
-    big = img.resize((img.width * upscale, img.height * upscale), Image.LANCZOS)
+    """(줄 글자, 줄 가운데 y[원본 이미지 기준]) 목록."""
+    big, pad = prep(img, upscale)
     res = asyncio.run(_ocr_async(big))
     out = []
     for line in res.lines:
@@ -111,7 +124,7 @@ def ocr_lines(img: Image.Image, upscale: int = 3) -> list[tuple[str, float]]:
         if not words:
             continue
         ys = [w.bounding_rect.y + w.bounding_rect.height / 2 for w in words]
-        out.append(("".join(w.text for w in words), sum(ys) / len(ys) / upscale))
+        out.append(("".join(w.text for w in words), sum(ys) / len(ys) / upscale - pad))
     return out
 
 

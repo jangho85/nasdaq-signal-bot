@@ -164,6 +164,7 @@ class Screen:
             raise SystemExit("보정 정보가 없습니다. 먼저 'python app.py calibrate'를 실행하세요.")
         self.calib = calib
         self.p = calib["points"]
+        self.last_ladder = {"read": 0, "ok": False, "reason": "아직 안 읽음"}
 
     # --- 창 확인 -------------------------------------------------------------
     def window(self) -> tuple[bool, str, tuple[int, int]]:
@@ -194,13 +195,14 @@ class Screen:
         img = win.grab(box)
         if save_as:
             _save_crop(img, save_as)
-        rows = []
+        raw = []
         for text, y in win.ocr_lines(img):
             p = core.parse_price(text)
             if p is not None:
-                rows.append(core.Row(p, int(box[1] + y)))
-        rows.sort(key=lambda r: r.y)
-        return rows
+                raw.append(core.Row(p, int(box[1] + y)))
+        rows, ok, why = core.complete_ladder(raw, box[1], box[3])
+        self.last_ladder = {"read": len(raw), "ok": ok, "reason": why}
+        return rows   # 불일치면 빈 목록 → validate_ladder가 실패시킴
 
     def read_field(self, a: str, b: str, origin, save_as: str = "") -> str:
         import win
@@ -223,6 +225,8 @@ class Screen:
         tag = now_kst().strftime("%H%M%S") if save_crops else ""
         rows = self.read_ladder(origin, save_as=f"{tag}_ladder" if tag else "")
         lad_ok, lad_why = core.validate_ladder(rows)
+        if not rows:
+            lad_why = self.last_ladder["reason"]
         price = self.read_twice("price_tl", "price_br", origin, core.parse_price)
         qty = self.read_twice("qty_tl", "qty_br", origin, core.parse_int)
         pnl_txt = self.read_field("pnl_tl", "pnl_br", origin, save_as=f"{tag}_pnl" if tag else "")
@@ -232,7 +236,7 @@ class Screen:
         pnl = _parse_money(pnl_txt)
         return {"window_ok": True, "origin": origin, "ladder_ok": lad_ok, "ladder_reason": lad_why,
                 "ladder_top": rows[0].price if rows else None, "ladder_bottom": rows[-1].price if rows else None,
-                "ladder_rows": len(rows), "price": price, "qty": qty, "realized": pnl, "_rows": rows}
+                "ladder_rows": len(rows), "ladder_read": self.last_ladder["read"], "price": price, "qty": qty, "realized": pnl, "_rows": rows}
 
     def orders_text(self, origin) -> str:
         return self.read_field("orders_tl", "orders_br", origin)
@@ -274,7 +278,7 @@ def bring_into_view(scr: Screen, origin, target: float, ks, max_notches: int = 6
         rows = scr.read_ladder(origin)
         ok, why = core.validate_ladder(rows)
         if not ok:
-            log("LADDER_MISMATCH", reason=why)
+            log("LADDER_MISMATCH", reason=scr.last_ladder.get("reason", why))
             return None
         row = core.find_row(rows, target)
         if row:
