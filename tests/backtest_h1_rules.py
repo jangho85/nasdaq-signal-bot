@@ -106,11 +106,14 @@ def daily_sr_levels(ctx, s):
     return ctx["sr"][s]
 
 
-def _step(b, side, entry, st, partial, allow_move=True, tp_pts=None):
+def _step(b, side, entry, st, partial, allow_move=True, tp_pts=None, trail=None):
     """봉 1개 처리. st = {sl, peak, be}. 청산이면 손익 pt, 아니면 None. 봉 안에서는 손절 먼저(보수적).
 
     갭으로 손절선을 넘겨 시작하면 시가 체결(실전도 그 가격으로 기록).
     allow_move=False면 본절/추적 손절선 이동을 하지 않는다(01:00 창구 밖 실전 재현).
+      peak 는 창구 밖에서도 갱신한다(실전 봇이 밤새 peak 를 추적해 다음 창구에서 peak-35 를 안내하므로).
+    trail=(act, dist): 증권사 서버 측 1단계 트레일링 스탑. 수익이 act 이상이면 peak-dist 로 상시 추적
+      (창구와 무관, 본절·80/35 규칙 대신 사용).
     """
     sl = st["sl"]
     if side == "LONG":
@@ -127,12 +130,19 @@ def _step(b, side, entry, st, partial, allow_move=True, tp_pts=None):
             tp = bot.round_tick(entry - tp_pts)
             if b["low"] <= tp:
                 return entry - min(b["open"], tp)
+    fav = b["close"] if partial else (b["high"] if side == "LONG" else b["low"])
+    st["peak"] = max(st["peak"], fav) if side == "LONG" else min(st["peak"], fav)
+    gain = (st["peak"] - entry) if side == "LONG" else (entry - st["peak"])
+    if trail is not None:
+        act, dist = trail
+        if gain >= act:
+            st["sl"] = max(sl, bot.round_tick(st["peak"] - dist)) if side == "LONG" else min(sl, bot.round_tick(st["peak"] + dist))
+            st["be"] = True
+        return None
     if allow_move:
-        fav = b["close"] if partial else (b["high"] if side == "LONG" else b["low"])
-        st["peak"] = max(st["peak"], fav) if side == "LONG" else min(st["peak"], fav)
-        gain = (st["peak"] - entry) if side == "LONG" else (entry - st["peak"])
         if gain >= 80.0:
             st["sl"] = max(sl, bot.round_tick(st["peak"] - 35.0)) if side == "LONG" else min(sl, bot.round_tick(st["peak"] + 35.0))
+            st["be"] = True
         elif gain >= 35.0 and not st["be"]:
             be = bot.round_tick(entry + 5.0) if side == "LONG" else bot.round_tick(entry - 5.0)
             st["sl"] = max(sl, be) if side == "LONG" else min(sl, be)
@@ -140,23 +150,34 @@ def _step(b, side, entry, st, partial, allow_move=True, tp_pts=None):
     return None
 
 
-def run_exit(bars, i0, side, entry, sl, first_bar_partial, pre=None, freeze_after_01=False, tp_pts=None):
+def run_exit(bars, i0, side, entry, sl, first_bar_partial, pre=None, freeze_after_01=False, tp_pts=None,
+             at01=None, trail=None):
     """(pre 하위봉 →) i0 봉부터 청산까지 추적. (청산 봉 index, 손익 pt).
 
     pre: 진입 직후 남은 1H 구간의 하위봉(예: 22시봉 신호를 23:30 진입 → 23:30~24:00 5분봉).
          여기서 청산되면 청산 봉 index 는 i0 - 1.
     freeze_after_01: True면 KST 23시봉·00시봉(01:00 마감)까지만 본절/추적 이동, 이후 손절선 고정.
+      (다음 날 23시봉·00시봉에서는 다시 이동 — 다음 창구에서 손절을 옮길 수 있으므로)
+    at01: 진입 당일 00시봉(01:00 마감) 종가 시점 처리.
+      "exit"             → 무조건 그 종가로 청산
+      "protect_or_close" → 본절·추적에 도달(be)했으면 유지, 아니면 그 종가로 청산
+    trail: _step 참고(증권사 서버 측 1단계 트레일링).
     """
     st = {"sl": sl, "peak": entry, "be": False}
     for b in pre or []:
-        r = _step(b, side, entry, st, False, True, tp_pts)
+        r = _step(b, side, entry, st, False, True, tp_pts, trail)
         if r is not None:
             return i0 - 1, r
+    t0 = bars[i0]["dt"] if i0 < len(bars) else None
     for i in range(i0, len(bars)):
         allow_move = True if not freeze_after_01 else (bars[i]["dt"].hour in (23, 0))
-        r = _step(bars[i], side, entry, st, first_bar_partial and i == i0, allow_move, tp_pts)
+        r = _step(bars[i], side, entry, st, first_bar_partial and i == i0, allow_move, tp_pts, trail)
         if r is not None:
             return i, r
+        if at01 and bars[i]["dt"].hour == 0 and bars[i]["dt"] - t0 <= timedelta(hours=2):
+            if at01 == "exit" or (at01 == "protect_or_close" and not st["be"]):
+                c = bars[i]["close"]
+                return i, (c - entry) if side == "LONG" else (entry - c)
     last = bars[-1]["close"]
     return len(bars) - 1, (last - entry) if side == "LONG" else (entry - last)
 
@@ -239,7 +260,8 @@ def judge(bars, ctx, i):
     return out
 
 
-def simulate(bars, i_from, i_to, rules, lower=None, ctx=None, freeze_after_01=False, tp_pts=None, weekly_limit=False):
+def simulate(bars, i_from, i_to, rules, lower=None, ctx=None, freeze_after_01=False, tp_pts=None, weekly_limit=False,
+             at01=None, trail=None):
     """-> list[{dt(진입 판정 시각), side, pnl(pt), rule, bar_i(판정 봉 index)}]. bars 는 prepare() 완료 상태.
 
     rules 집합 중 RULE_ORDER 순서로 첫 신호를 채택. 세션당 1회, 청산 봉 다음부터 재판정.
@@ -257,7 +279,8 @@ def simulate(bars, i_from, i_to, rules, lower=None, ctx=None, freeze_after_01=Fa
         if weekly_limit and week_pnl.get(wk, 0.0) <= -3_000_000 / PT_KRW:
             i += 1
             continue
-        if h in (22, 23, 0) and sess not in used and not (h == 22 and lower is None) and i + 2 < len(bars):
+        hours = (22, 23) if at01 else (22, 23, 0)   # 01시 청산 모드에서는 00시봉(01:00 진입) 판정 제외
+        if h in hours and sess not in used and not (h == 22 and lower is None) and i + 2 < len(bars):
             sig = judge(bars, ctx, i)
             pick = next(((r, sig[r]) for r in RULE_ORDER if r in rules and r in sig), None)
             if pick:
@@ -274,11 +297,13 @@ def simulate(bars, i_from, i_to, rules, lower=None, ctx=None, freeze_after_01=Fa
                     entry = bot.round_tick(px)
                     sl = bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts)
                     pre = lower.between(close_at + timedelta(minutes=30), close_at + timedelta(hours=1))
-                    j, pnl = run_exit(bars, i + 2, side, entry, sl, False, pre=pre, freeze_after_01=freeze_after_01, tp_pts=tp_pts)
+                    j, pnl = run_exit(bars, i + 2, side, entry, sl, False, pre=pre, freeze_after_01=freeze_after_01, tp_pts=tp_pts,
+                                     at01=at01, trail=trail)
                 else:
                     entry = bot.round_tick(b["close"])
                     sl = bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts)
-                    j, pnl = run_exit(bars, i + 1, side, entry, sl, False, freeze_after_01=freeze_after_01, tp_pts=tp_pts)
+                    j, pnl = run_exit(bars, i + 1, side, entry, sl, False, freeze_after_01=freeze_after_01, tp_pts=tp_pts,
+                                      at01=at01, trail=trail)
                 trades.append({"dt": close_at, "side": side, "pnl": pnl, "rule": rule, "bar_i": i})
                 week_pnl[wk] = week_pnl.get(wk, 0.0) + (pnl - 0.25)
                 used.add(sess)
@@ -360,26 +385,29 @@ def rule_breakdown(trades):
     return "\n".join(out)
 
 
-def run(bars, lower, lo, hi, freeze_after_01=False, tp_pts=None, weekly_limit=False):
+def run(bars, lower, lo, hi, freeze_after_01=False, tp_pts=None, weekly_limit=False, at01=None, trail=None):
     ctx = prepare(bars)
     i_from = next((i for i, b in enumerate(bars) if b["dt"] >= lo), len(bars))
     i_to = next((i for i, b in enumerate(bars) if b["dt"] >= hi), len(bars))
     results, base = [], []
     for label, rules in combos():
-        tr = simulate(bars, i_from, i_to, rules, lower, ctx, freeze_after_01=freeze_after_01, tp_pts=tp_pts, weekly_limit=weekly_limit)
+        tr = simulate(bars, i_from, i_to, rules, lower, ctx, freeze_after_01=freeze_after_01, tp_pts=tp_pts, weekly_limit=weekly_limit,
+                      at01=at01, trail=trail)
         if not base:
             base = tr
         results.append((label, stats(tr)))
     lines = [f"구간: {lo:%Y-%m-%d} ~ {hi:%Y-%m-%d} · 봉 {i_to - i_from}개 (워밍업 포함 전체 {len(bars)}개)"]
     if lower is None:
         lines.append("※ 하위 봉(--lower) 없음: 23:30 판정이 필요한 22시봉 판정은 모든 조합에서 제외했습니다.")
-    if freeze_after_01 or tp_pts is not None or weekly_limit:
-        lines.append(f"※ 현실 제약 모드: freeze_after_01={freeze_after_01}, tp_pts={tp_pts}, weekly_limit={weekly_limit}")
+    if freeze_after_01 or tp_pts is not None or weekly_limit or at01 or trail:
+        lines.append(f"※ 현실 제약 모드: freeze_after_01={freeze_after_01}, tp_pts={tp_pts}, weekly_limit={weekly_limit}, "
+                     f"at01={at01}, trail={trail}")
     mid = bars[(i_from + i_to) // 2]["dt"] if i_to > i_from else lo
     halves = ["| 조합 | 전반 순손익(원) | 후반 순손익(원) | ①과 다른 거래 수 |", "| --- | --- | --- | --- |"]
     base_keys = {(t["dt"], t["side"]) for t in base}
     for label, rules in combos():
-        tr = simulate(bars, i_from, i_to, rules, lower, ctx, freeze_after_01=freeze_after_01, tp_pts=tp_pts, weekly_limit=weekly_limit)
+        tr = simulate(bars, i_from, i_to, rules, lower, ctx, freeze_after_01=freeze_after_01, tp_pts=tp_pts, weekly_limit=weekly_limit,
+                      at01=at01, trail=trail)
         h1 = stats([t for t in tr if t["dt"] < mid])
         h2 = stats([t for t in tr if t["dt"] >= mid])
         diff = len({(t["dt"], t["side"]) for t in tr} ^ base_keys)
@@ -392,6 +420,64 @@ def run(bars, lower, lo, hi, freeze_after_01=False, tp_pts=None, weekly_limit=Fa
     return "\n".join(lines), results, base
 
 
+def split_at01_report(bars, lower, lo, hi):
+    """진단: 실전 기본 규칙 + freeze_after_01 거래를 01:00 시점 상태로 3그룹 분류해 01:00 이후 손익을 본다."""
+    ctx = prepare(bars)
+    i_from = next((i for i, b in enumerate(bars) if b["dt"] >= lo), len(bars))
+    i_to = next((i for i, b in enumerate(bars) if b["dt"] >= hi), len(bars))
+    rules = combos()[0][1]
+    full = simulate(bars, i_from, i_to, rules, lower, ctx, freeze_after_01=True)
+    # 같은 거래를 01:00 종가에 끊었을 때의 손익(= 01:00 까지 손익)과 보호 여부를 다시 계산
+    cut = {(t["dt"], t["side"]): t for t in simulate(bars, i_from, i_to, rules, lower, ctx, freeze_after_01=True, at01="exit")}
+    groups = {"00시봉 진입(01:00)": [], "01:00 보호됨(본절·추적)": [], "01:00 미보호": [], "01:00 전 청산": []}
+    for t in full:
+        if t["dt"].hour == 1:
+            groups["00시봉 진입(01:00)"].append((t, None))
+            continue
+        c = cut.get((t["dt"], t["side"]))
+        if c is None:
+            continue
+        st_be = _be_at01(bars, t, lower)
+        key = "01:00 전 청산" if st_be is None else ("01:00 보호됨(본절·추적)" if st_be else "01:00 미보호")
+        groups[key].append((t, c))
+    out = ["[진단: 01:00 시점 상태별 손익 — freeze_after_01, 실전 기본 규칙]",
+           "| 그룹 | 건수 | 최종 순손익(원) | 01:00까지 손익(pt) | 01:00 이후 손익(pt) |", "| --- | --- | --- | --- | --- |"]
+    for k, rows in groups.items():
+        fin = sum(t["pnl"] for t, _ in rows)
+        krw = int(round(fin * PT_KRW - len(rows) * FEE_KRW))
+        upto = sum(c["pnl"] for _, c in rows if c is not None) if k != "00시봉 진입(01:00)" else 0.0
+        after = fin - upto
+        out.append(f"| {k} | {len(rows)}회 | {krw:+,}원 | {upto:+.1f}pt | {after:+.1f}pt |")
+    return "\n".join(out)
+
+
+def _be_at01(bars, t, lower):
+    """거래 t 의 01:00 시점 보호(be) 여부. 01:00 전에 끝났으면 None."""
+    i = t["bar_i"]
+    h = bars[i]["dt"].hour
+    side = t["side"]
+    if h == 22:
+        close_at = bars[i]["dt"] + timedelta(hours=1)
+        entry = bot.round_tick(lower.price_at(close_at + timedelta(minutes=30)))
+        pre = lower.between(close_at + timedelta(minutes=30), close_at + timedelta(hours=1))
+        i0 = i + 2
+    else:
+        entry = bot.round_tick(bars[i]["close"])
+        pre, i0 = [], i + 1
+    sl_pts = sl_pts_of(bars[i]["atr14"])
+    st = {"sl": bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts), "peak": entry, "be": False}
+    for b in pre:
+        if _step(b, side, entry, st, False) is not None:
+            return None
+    t0 = bars[i0]["dt"]
+    for k in range(i0, len(bars)):
+        if _step(bars[k], side, entry, st, False) is not None:
+            return None
+        if bars[k]["dt"].hour == 0 and bars[k]["dt"] - t0 <= timedelta(hours=2):
+            return st["be"]
+    return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("csv")
@@ -401,12 +487,21 @@ def main(argv=None):
     ap.add_argument("--freeze-after-01", action="store_true", help="01:00 이후(창구 밖) 본절·추적 손절선 이동 중단")
     ap.add_argument("--tp", type=float, default=None, help="고정 익절 목표가(pt)")
     ap.add_argument("--weekly-limit", action="store_true", help="주간 -300만 원 손실 한도 잠금 반영")
+    ap.add_argument("--at01", choices=("protect_or_close",), help="01:00(00시봉 종가) 시점: 본절 미도달이면 청산, 도달이면 유지. 00시봉 판정 제외")
+    ap.add_argument("--exit-at-01", action="store_true", help="01:00(00시봉 종가)에 무조건 청산. 00시봉 판정 제외")
+    ap.add_argument("--trail", help="증권사 서버 측 1단계 트레일링 'ACT,DIST'(pt). 예: 80,35")
+    ap.add_argument("--split-at01", action="store_true", help="진단: --freeze-after-01 거래를 01:00 시점 보호/미보호/00시봉 진입 3그룹으로 나눠 출력")
     args = ap.parse_args(argv)
     bars = load_csv(args.csv)
     lower = Lower(load_csv(args.lower)) if args.lower else None
     lo = datetime.strptime(args.d_from, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_from else bars[0]["dt"]
     hi = datetime.strptime(args.d_to, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_to else bars[-1]["dt"] + timedelta(hours=1)
-    text, _, _ = run(bars, lower, lo, hi, freeze_after_01=args.freeze_after_01, tp_pts=args.tp, weekly_limit=args.weekly_limit)
+    at01 = "exit" if args.exit_at_01 else args.at01
+    trail = tuple(float(x) for x in args.trail.split(",")) if args.trail else None
+    text, _, _ = run(bars, lower, lo, hi, freeze_after_01=args.freeze_after_01, tp_pts=args.tp, weekly_limit=args.weekly_limit,
+                     at01=at01, trail=trail)
+    if args.split_at01:
+        text += "\n\n" + split_at01_report(bars, lower, lo, hi)
     print(text)
     return text
 
