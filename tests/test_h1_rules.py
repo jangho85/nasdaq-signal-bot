@@ -25,7 +25,12 @@ KST = bot.KST
 
 def test_cfg_rules():
     print("\n[1] H1_RULES 기본값 · _cfg_rules 파싱")
-    check("기본 H1_RULES = 3개 정예 (daily_sr 제외)", set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry"} and len(bot.H1_RULES) == 3, str(bot.H1_RULES))
+    check("기본 H1_RULES = 4종 정예 (daily_sr 포함)",
+          set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry", "daily_sr"} and len(bot.H1_RULES) == 4,
+          str(bot.H1_RULES))
+    check("H1_DEFAULT_RULES 순서 = prevday → ema20 → larry → daily_sr",
+          tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "ema20_pullback", "larry", "daily_sr"),
+          str(bot.H1_DEFAULT_RULES))
     saved = dict(bot._CFG)
     env_saved = os.environ.pop("H1_RULES_T", None)
     try:
@@ -83,6 +88,11 @@ def test_rule_switch():
     check("기본 설정: rule=prevday_break (기존과 동일)", len(e) == 1 and e[0][2].startswith("rule=prevday_break"), str(e))
     e2 = _run_scenario(frozenset(bot.H1_RULE_ORDER) - {"prevday_break"})
     check("prevday_break OFF: prevday_break 진입 없음", not any(x[2].startswith("rule=prevday_break") for x in e2), str(e2))
+    # daily_sr을 끄면 일봉 레벨를 써야 하는 규칙이 아예 평가되지 않는다(기본 4종과 대조)
+    e3 = _run_scenario(frozenset({"daily_sr"}))
+    check("daily_sr 단독 ON: 레벨이 없으면(테스트 stub) 진입 없음", e3 == [], str(e3))
+    e4 = _run_scenario(frozenset({"larry"}))
+    check("larry 단독 ON: 다른 규칙 진입 없음", all(x[2].startswith("rule=larry") for x in e4), str(e4))
 
 
 def test_status_line():
