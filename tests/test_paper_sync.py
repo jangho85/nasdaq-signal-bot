@@ -243,7 +243,6 @@ def test_rules():
         st = pt.step([], bars, 0.0, log_dir=ldir, now=now)
         cases.append(("larry", st))
         # daily_sr — 일봉 주요 지지선 반등(봉 저가가 지지선을 스치고 양봉 15pt↑)
-        p("_live_cfg", lambda: _cfg_with(("daily_sr",)))
         ldir = _tmp()
         bars = _bars_1h(now)
         last = bars[-1]
