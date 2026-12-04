@@ -167,7 +167,7 @@ def test_b_unprotected_cleanup():
     m = hits[0] if hits else ""
     chk("지금 청산하세요" in m and "본절/추적 미도달" in m, "문구: 본절/추적 미도달 → 지금 청산하세요", m)
     chk("진입가" in m and "현재가" in m and "예상 손익" in m, "문구: 진입가·현재가·예상 손익 포함", m)
-    chk("+30.00pt" in m and "약 +804,000원" in m, "예상 손익 pt·원화 표기(+30pt = 804,000원)", m)
+    chk("+30pt" in m and "+797,300원" in m, "예상 손익 pt·원화 표기(+30pt = 804,000원 - 수수료 6,700원)", m)
     chk("이유" in m, "문구: 이유(01:00까지 보호 없음) 포함", m)
     ex = [l for l in logs if l["ev"] == "1H_EXIT"]
     chk(len(ex) == 1, "trade_log 1H_EXIT 1건", str(logs))
@@ -185,7 +185,7 @@ def test_b_unprotected_cleanup():
 
     # 손절선을 이미 맞았으면 정리 알림 대신 기존 손절 청산 알림
     st_h, msgs_h, logs_h = _track(_sig(), now, 20940.0)
-    chk(any("데이스윙 청산" in x for x in msgs_h) and not any("01:00 마감 정리" in x for x in msgs_h),
+    chk(any("🔔 청산 · 1시간봉" in x for x in msgs_h) and not any("01:00 마감 정리" in x for x in msgs_h),
         "손절 먼저 맞은 경우 = 기존 손절 청산 알림(정리 알림 아님)", str(msgs_h))
 
 

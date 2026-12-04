@@ -50,16 +50,48 @@ def need_margin_line(sl_pts: float) -> str:
     return f"⚠️ 필요 여유폭: 최소 -{pts:.0f}pt (1계약 약 {int(round(pts * PT_VAL_KRW)):,}원)"
 
 
+MSG_DIV = "━━━━━━━━━━━━"
+FEE_KRW = 6_700  # NQ 1계약 왕복 수수료
+
+
+def fmt_px(v: float) -> str:
+    """가격 표기: 천 단위 쉼표 + 0.25틱이면 소수 유지 (21,380 / 21,380.25)."""
+    v = round(float(v) * 4) / 4
+    return f"{v:,.0f}" if v == int(v) else f"{v:,.2f}".rstrip("0")
+
+
+def fmt_pts(v: float) -> str:
+    s = f"{float(v):+.2f}".rstrip("0").rstrip(".")
+    return "+0" if s in ("+0", "-0") else s
+
+
+def krw_approx(krw: float) -> str:
+    k = int(round(float(krw)))
+    sign = "+" if k >= 0 else "-"
+    a = abs(k)
+    return f"{sign}{a:,}원" if a < 10_000 else f"약 {sign}{a / 10_000:,.0f}만 원"
+
+
+def pnl_net_line(pnl_pts: float) -> str:
+    """청산 손익 한 줄 — 원화(수수료 차감) 먼저, pt 보조."""
+    net = int(round(float(pnl_pts) * PT_VAL_KRW - FEE_KRW))
+    return f"💰 {krw_approx(net)} ({fmt_pts(pnl_pts)}pt · 수수료 차감 {net:+,}원)"
+
+
 def build_swing_message(sw: dict) -> str:
     badge = "🟢 롱" if sw["side"] == "LONG" else "🔴 숏"
     return (
-        f"🌊 [일봉 스윙] {badge} (지정가 2일 유효)\n"
-        f"👉 지정가: {sw['limit_entry']:,.2f} (NQ 1계약)\n\n"
-        f"🛡️ 손절: {sw['sl']:,.2f} (-{sw['sl_dist']:.1f}pt)\n"
-        f"🎯 본절 이동: {sw['be_trigger']:,.2f} (+2×ATR)\n"
-        f"🚀 추적 시작: {sw['trail_trigger']:,.2f} (+3×ATR)\n"
-        f"🚪 청산: 일봉 종가가 60EMA 반대편으로 마감 시(백테스트 규칙)\n"
-        f"{need_margin_line(sw['sl_dist'])}\n\n"
+        f"{badge} 지정가 · 일봉 스윙 (NQ 1계약)\n"
+        f"⏳ 지정가 2거래일 유효\n"
+        f"{MSG_DIV}\n"
+        f"▶ 지정가 {fmt_px(sw['limit_entry'])}\n"
+        f"✖ 손절 {fmt_px(sw['sl'])} (-{float(sw['sl_dist']):.0f}pt)\n"
+        f"{MSG_DIV}\n"
+        f"🔒 본절: {fmt_px(sw['be_trigger'])} 닿으면 (+2×ATR)\n"
+        f"📈 추적: {fmt_px(sw['trail_trigger'])}부터 (+3×ATR)\n"
+        f"🚪 청산: 일봉 종가가 60EMA 반대편으로 마감 시\n"
+        f"{MSG_DIV}\n"
+        f"{need_margin_line(sw['sl_dist'])}\n"
         f"⚠️ FOMC·CPI 전날 보류"
     )
 
@@ -68,10 +100,12 @@ def build_long_message(lg: dict) -> str:
     badge = "🟢 롱" if lg["side"] == "LONG" else "🔴 숏"
     sl_pts = abs(float(lg["limit_entry"]) - float(lg["sl_ref"]))
     return (
-        f"🏔️ [주봉 장기] {badge} (대추세)\n"
-        f"👉 진입가: {lg['limit_entry']:,.2f} (NQ 1계약)\n\n"
-        f"🛡️ 방어선: {lg['sl_ref']:,.2f}\n"
-        f"🚀 청산: 12주선 2주 연속 이탈 시\n"
+        f"{badge} 진입 · 주봉 장기 (대추세 · NQ 1계약)\n"
+        f"{MSG_DIV}\n"
+        f"▶ 진입 {fmt_px(lg['limit_entry'])}\n"
+        f"✖ 방어선 {fmt_px(lg['sl_ref'])} (-{sl_pts:.0f}pt)\n"
+        f"{MSG_DIV}\n"
+        f"🚪 청산: 12주선 2주 연속 이탈 시\n"
         f"{need_margin_line(sl_pts)}\n"
     )
 
@@ -450,27 +484,38 @@ def advance_swing_pos(sp: dict | None, d_eval: list[dict], d_ema60: list[float],
 
 def build_swing_track_message(sp: dict, new_sp: dict | None, exit_key: str | None, was_filled: bool, old_sl: float) -> str | None:
     """1D 스윙 추적 결과를 재호님이 HTS에서 따라 할 알림 문구로 만든다(없으면 None)."""
-    side = "롱" if sp.get("side") == "LONG" else "숏"
+    badge = "🟢 롱" if sp.get("side") == "LONG" else "🔴 숏"
     entry = float(sp.get("entry", 0.0))
     if new_sp is None:
         reason = sp.get("exit_reason")
         if reason == "expired":
-            return (f"⌛ [1D 스윙 {side}] 지정가 {entry:,.2f} 2거래일 미체결 → 신호 만료\n"
+            return (f"⌛ 신호 만료 · 일봉 스윙 {badge}\n"
+                    f"지정가 {fmt_px(entry)} 2거래일 미체결\n"
+                    f"{MSG_DIV}\n"
                     f"👉 HTS에 걸어 둔 지정가 주문을 취소하세요")
         if exit_key and reason in ("stop", "ema60"):
             px = float(sp.get("exit_px", entry))
             pnl = (px - entry) if sp.get("side") == "LONG" else (entry - px)
-            krw = int(round(pnl * 26_800 - 6_700))
-            why = "손절선 터치" if reason == "stop" else "60일선 종가 이탈 (HTS 예약 불가 → 직접 청산)"
-            return (f"🔔 [1D 스윙 {side} 청산] {exit_key} 마감 기준 {why}\n"
-                    f"• 진입 {entry:,.2f} → 청산 기준 {px:,.2f} ({pnl:+.1f}pt · 약 {krw:+,}원, 수수료 포함)")
+            why = "손절선 터치" if reason == "stop" else "60일선 종가 이탈 → HTS 예약 불가, 직접 청산하세요"
+            return (f"🔔 청산 · 일봉 스윙 {badge}\n"
+                    f"{exit_key} 마감 기준 {why}\n"
+                    f"{MSG_DIV}\n"
+                    f"진입 {fmt_px(entry)} → 청산 기준 {fmt_px(px)}\n"
+                    f"{pnl_net_line(pnl)}")
         return None
     if new_sp.get("filled") and not was_filled:
-        return (f"✅ [1D 스윙 {side}] 지정가 {entry:,.2f} 체결 확인 (일봉 기준)\n"
-                f"🛡️ 손절 {float(new_sp['sl']):,.2f} 예약 유지")
+        return (f"✅ 체결 확인 · 일봉 스윙 {badge}\n"
+                f"지정가 {fmt_px(entry)} 체결 (일봉 기준)\n"
+                f"{MSG_DIV}\n"
+                f"✖ 손절 {fmt_px(new_sp['sl'])} 예약 유지")
     if new_sp.get("filled") and abs(float(new_sp["sl"]) - old_sl) >= 0.25:
-        return (f"🔒 [1D 스윙 {side}] 손절선 이동(본절·추적): {old_sl:,.2f} → {float(new_sp['sl']):,.2f}\n"
-                f"👉 HTS 손절 예약을 새 가격으로 옮기세요")
+        new_sl = float(new_sp["sl"])
+        locked = (new_sl - entry) if sp.get("side") == "LONG" else (entry - new_sl)
+        return (f"🔒 손절선 이동(본절·추적) · 일봉 스윙 {badge}\n"
+                f"진입 {fmt_px(entry)}\n"
+                f"{MSG_DIV}\n"
+                f"👉 HTS 손절 예약: {fmt_px(old_sl)} → {fmt_px(new_sl)}\n"
+                f"💰 확보: {krw_approx(locked * PT_VAL_KRW)} ({fmt_pts(locked)}pt · 수수료 전)")
     return None
 
 
@@ -499,21 +544,24 @@ def check_and_notify() -> bool:
             stop_hit = sl_ref is not None and lp.get("time", "") < w_key and (
                 (lp["side"] == "LONG" and w_eval[wi]["l"] <= float(sl_ref)) or (lp["side"] == "SHORT" and w_eval[wi]["h"] >= float(sl_ref)))
             if state.get("last_long_exit") != w_key and stop_hit:
-                side_k = "롱" if lp["side"] == "LONG" else "숏"
+                badge_k = "🟢 롱" if lp["side"] == "LONG" else "🔴 숏"
                 e_px = float(lp.get("entry", sl_ref))
                 pnl = (float(sl_ref) - e_px) if lp["side"] == "LONG" else (e_px - float(sl_ref))
-                if send_telegram(f"🔔 [장기 {side_k} 손절선 도달]\n• 방어선 {float(sl_ref):,.2f} 터치 ({w_key} 주봉)\n"
-                                 f"• 진입 {e_px:,.2f} 기준 {pnl:+.1f}pt · 약 {int(round(pnl * 26_800 - 6_700)):+,}원 (수수료 포함)\n"
-                                 f"• 장기 포지션 기록을 정리합니다"):
+                if send_telegram(f"🔔 방어선 도달 · 주봉 장기 {badge_k}\n"
+                                 f"방어선 {fmt_px(sl_ref)} 터치 ({w_key} 주봉)\n"
+                                 f"{MSG_DIV}\n"
+                                 f"진입 {fmt_px(e_px)} → 방어선 {fmt_px(sl_ref)}\n"
+                                 f"{pnl_net_line(pnl)}\n"
+                                 f"장기 포지션 기록을 정리합니다"):
                     state["long_pos"] = None
                     state["last_long_exit"] = w_key
             elif state.get("last_long_exit") != w_key and lp.get("time", "") < w_key:   # 신호 주봉 자체로는 청산하지 않음
                 if lp["side"] == "LONG" and w_eval[wi]["c"] < w_ema12[wi] and w_eval[wi - 1]["c"] < w_ema12[wi - 1]:
-                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 12주선({w_ema12[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
+                    if send_telegram(f"🔔 청산 알림 · 주봉 장기 🟢 롱\n12주선({fmt_px(w_ema12[wi])}) 2주 연속 종가 이탈 ({w_key} 마감)\n{MSG_DIV}\n👉 장기 롱 포지션을 정리하세요"):
                         state["long_pos"] = None
                         state["last_long_exit"] = w_key
                 elif lp["side"] == "SHORT" and w_eval[wi]["c"] > w_ema12[wi] and w_eval[wi - 1]["c"] > w_ema12[wi - 1]:
-                    if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 12주선({w_ema12[wi]:,.2f}) 2주 연속 종가 회복 확인\n• 숏 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
+                    if send_telegram(f"🔔 청산 알림 · 주봉 장기 🔴 숏\n12주선({fmt_px(w_ema12[wi])}) 2주 연속 종가 회복 ({w_key} 마감)\n{MSG_DIV}\n👉 장기 숏 포지션을 정리하세요"):
                         state["long_pos"] = None
                         state["last_long_exit"] = w_key
 

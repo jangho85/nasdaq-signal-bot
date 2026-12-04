@@ -117,7 +117,7 @@ def test_trail_tr90():
     st, msgs, logs = _track(_sig(), now, 21000.0 + 90.0)
     chk(abs(st["active_1h_signal"]["sl"] - 21050.0) < 1e-9, "+90pt: 추적 시작(고점-40 = 21050)",
         str(st.get("active_1h_signal")))
-    chk(any("추적 익절" in m for m in msgs), "추적 이동 알림 문구", str(msgs))
+    chk(any("추적 손절 올림" in m and "HTS 손절 예약: 20,950 → 21,050" in m for m in msgs), "추적 이동 알림 문구(이전 손절 → 새 손절)", str(msgs))
 
     # 숏 대칭: 저점이 진입-90pt → 저점+40pt
     st_s, msgs_s, _ = _track(_sig("SHORT", 21000.0, 21050.0), now, 21000.0 - 90.0)
@@ -137,8 +137,8 @@ def test_message_text():
     print("\n[(c) 알림 문구 — 새 수치]")
     msg = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20950.0, 50.0,
                                      {"basis_offset": 0.0})
-    chk("+90pt부터 -40pt 추적" in msg, "진입 알림 보호 문구 = +90pt / -40pt", msg)
-    chk("+35pt 본절" in msg, "진입 알림 본절 문구 = +35pt", msg)
+    chk("추적(+90pt): 21,090부터 고점 -40pt" in msg, "진입 알림 보호 문구 = +90pt / -40pt (실가격)", msg)
+    chk("본절(+35pt): 21,035 닿으면 손절 → 21,005" in msg, "진입 알림 본절 문구 = +35pt (실가격)", msg)
     chk("+80pt" not in msg and "-35pt 추적" not in msg, "옛 80/35 문구 없음", msg)
 
 
