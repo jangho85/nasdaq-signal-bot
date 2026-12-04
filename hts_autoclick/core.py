@@ -224,6 +224,18 @@ def find_row(rows: list[Row], price: float) -> Row | None:
     return None
 
 
+def row_at(rows: list[Row], y: int, tol: int = 4) -> Row | None:
+    """화면 y(마우스 높이)에 있는 호가 행. 없으면 None."""
+    best = min(rows, key=lambda r: abs(r.y - y), default=None)
+    return best if best is not None and abs(best.y - y) <= tol else None
+
+
+def hover_ok(rows: list[Row], target: float, mouse_y: int, tol: int = 4) -> bool:
+    """호가고정 OFF라 호가창이 스스로 움직인다 → 마우스 아래 칸이 아직 목표가인지 매번 확인."""
+    r = row_at(rows, mouse_y, tol)
+    return r is not None and abs(r.price - round_tick(target)) < 1e-9
+
+
 def wheel_needed(rows: list[Row], price: float) -> int:
     """목표가를 보이게 하려면 휠을 몇 칸·어느 쪽으로? (+: 위로 = 더 높은 가격 쪽, -: 아래로, 0: 이미 보임)
     칸당 몇 틱인지는 모르므로 '1칸씩 움직이고 다시 읽는' 데만 쓴다(부호만 신뢰)."""

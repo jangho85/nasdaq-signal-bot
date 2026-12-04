@@ -130,6 +130,7 @@ POINTS = [
     ("pnl_br", "'실현손익' 숫자 칸의 오른쪽 아래"),
     ("orders_tl", "아래쪽 주문 목록(타입·종목명·구분·수량·주문가…) 내용 칸의 왼쪽 위"),
     ("orders_br", "주문 목록 내용 칸의 오른쪽 아래"),
+    ("park", "더블클릭해도 아무 일도 안 일어나는 빈 곳(빠른주문 창 안, 호가창·버튼이 아닌 곳)"),
 ]
 
 
@@ -249,6 +250,12 @@ def _parse_money(text: str) -> float | None:
     return float(m.group(0)) if m else None
 
 
+def _orders_without(text: str, price: float) -> bool:
+    """주문 목록에 가격 숫자는 있는데 목표가는 없으면 True(엉뚱한 가격 주문 의심)."""
+    t = (text or "").replace(",", "").replace(" ", "")
+    return core.parse_price(t) is not None and f"{core.round_tick(price):.2f}" not in t
+
+
 def _save_crop(img, name: str) -> None:
     d = os.path.join(LOG_DIR, "crops")
     os.makedirs(d, exist_ok=True)
@@ -300,7 +307,61 @@ def point_at(scr: Screen, origin, target: float, col: str, ks) -> tuple[bool, st
         if again and abs(again.y - row.y) <= 3:
             return True, f"y={row.y}"
         log("LADDER_MOVED", attempt=attempt + 1)
-    return False, "호가가 계속 움직임 — HTS '호가고정'을 켜 주세요"
+    park(scr, origin)
+    return False, "호가창이 계속 움직여 칸을 붙잡지 못함"
+
+
+def park(scr: Screen, origin) -> None:
+    """마우스를 '눌러도 안전한 빈 곳'으로 뺀다."""
+    import win
+    win.move_to(*scr._abs("park", origin))
+
+
+class HoverGuard:
+    """호가고정 OFF 대비: 마우스를 칸에 올려 둔 동안 0.25초마다 '마우스 아래 칸 = 목표가'인지 확인.
+    - 어긋나면 즉시 마우스를 빈 곳으로 빼고(엉뚱한 가격 더블클릭 방지) 다시 맞춘다.
+    - 재호님이 마우스를 움직였으면 더 이상 마우스를 건드리지 않는다(손 뗌).
+    - 너무 자주 어긋나면(기본 5회) 빼 둔 채로 포기하고 직접 주문하라고 알린다."""
+
+    def __init__(self, target: float, col: str, max_repoints: int = 5):
+        self.target, self.col, self.max_repoints = target, col, max_repoints
+        self.pos: tuple[int, int] | None = None
+        self.repoints = 0
+        self.active = False
+
+    def start(self, scr: Screen, origin, ks) -> tuple[bool, str]:
+        import win
+        ok, why = point_at(scr, origin, self.target, self.col, ks)
+        self.active = ok
+        self.pos = win.cursor_pos() if ok else None
+        return ok, why
+
+    def watch(self, scr: Screen, origin, ks, seconds: float, alert) -> None:
+        import win
+        end = time.time() + seconds
+        while self.active and time.time() < end:
+            if ks.tripped():
+                park(scr, origin)
+                return
+            if win.cursor_pos() != self.pos:          # 재호님이 마우스를 잡음 → 손 뗌
+                self.active = False
+                log("HOVER_HANDOFF")
+                return
+            if not core.hover_ok(scr.read_ladder(origin), self.target, self.pos[1]):
+                park(scr, origin)
+                self.repoints += 1
+                log("HOVER_SHIFTED", n=self.repoints)
+                if self.repoints > self.max_repoints:
+                    self.active = False
+                    alert.send(f"⚠️ 호가창이 자꾸 움직여 마우스를 빈 곳으로 빼 두었습니다. "
+                               f"{COL_KO[self.col]} {self.target:,.2f}은 직접 찾아 주문하세요.")
+                    return
+                ok, _ = self.start(scr, origin, ks)
+                if not ok:
+                    self.active = False
+                    alert.send(f"⚠️ 칸을 다시 맞추지 못해 마우스를 빼 두었습니다. {COL_KO[self.col]} {self.target:,.2f} 직접 주문하세요.")
+                    return
+            time.sleep(0.25)
 
 
 # ============================================================================= 메인 루프
@@ -330,6 +391,8 @@ def run(mode: str) -> None:
 
     phase, cur, phase_t, last_selftest, last_nag = "IDLE", None, 0.0, 0.0, 0.0
     realized_at_entry = None
+    guard: HoverGuard | None = None
+    wrong_order_warned = False
 
     def halt(reason: str) -> None:
         st.halted_reason = reason
@@ -353,7 +416,11 @@ def run(mode: str) -> None:
         if mode == "practice" and time.time() - last_selftest >= selftest_sec:
             last_selftest = time.time()
             snap = scr.snapshot()
-            snap.pop("_rows", None)
+            rows1 = snap.pop("_rows", None) or []
+            if snap.get("window_ok") and rows1:
+                time.sleep(1.0)
+                rows2 = scr.read_ladder(snap["origin"])
+                snap["recenter_1s"] = (rows2[0].price - rows1[0].price) if rows2 else None   # 1초 사이 호가창이 움직인 폭
             log("SELFTEST", **snap)
 
         # ---------------------------------------------------------------- 새 신호
@@ -383,13 +450,17 @@ def run(mode: str) -> None:
                 alert.send(f"📝 [연습] 이렇게 했을 것: {plan}\n위치: {where}\n(마우스 입력 없음)")
                 continue
             ok_w, why_w, origin = scr.window()
-            ok, why = point_at(scr, origin, sig.entry_hts, cols["entry"], ks) if ok_w else (False, why_w)
+            if not ok_w:
+                halt(f"화면 불일치: {why_w}")
+            guard = HoverGuard(sig.entry_hts, cols["entry"])
+            ok, why = guard.start(scr, origin, ks)
             if not ok:
-                halt(f"진입 칸 맞추기 실패: {why}")
+                alert.send(f"⚠️ 진입 칸을 맞추지 못했습니다({why}). 마우스는 빈 곳에 있습니다. 직접 판단하세요.\n{plan}")
+                continue
             realized_at_entry = snap.get("realized")
-            cur, phase, phase_t = sig, "WAIT_FILL", time.time()
+            cur, phase, phase_t, wrong_order_warned = sig, "WAIT_FILL", time.time(), False
             alert.send(f"👉 진입 준비 끝. 마우스가 {COL_KO[cols['entry']]}칸 {sig.entry_hts:,.2f} 위에 있습니다.\n"
-                       f"화면의 가격을 눈으로 확인한 뒤 직접 더블클릭하세요. ({entry_wait_sec}초 안에)\n{plan}")
+                       f"호가창이 움직이면 마우스를 빈 곳으로 뺐다가 다시 맞춥니다. 마우스 아래 가격을 눈으로 확인한 뒤 직접 더블클릭하세요. ({entry_wait_sec}초 안에)\n{plan}")
 
         # ---------------------------------------------------------------- 2단계: 체결 대기 → 손절 예약 → 보유
         elif phase in ("WAIT_FILL", "WAIT_STOP", "HOLD") and cur:
@@ -408,23 +479,31 @@ def run(mode: str) -> None:
                     st.entries += 1
                     save_json(STATE_PATH, asdict(st))
                     log("FILLED", id=cur.signal_id)
-                    ok, why = point_at(scr, origin, cur.sl_hts, cols["stop"], ks)
+                    guard = HoverGuard(cur.sl_hts, cols["stop"])
+                    ok, why = guard.start(scr, origin, ks)
                     if not ok:
                         alert.send(f"🚨 손절 칸 맞추기 실패({why}) — 지금 직접 손절 {cur.sl_hts:,.2f} 예약하세요!")
                     else:
                         alert.send(f"✅ 체결 확인. 이제 손절: 마우스가 {COL_KO[cols['stop']]}칸 {cur.sl_hts:,.2f} 위에 있습니다. "
                                    f"직접 더블클릭하세요.")
                     phase, phase_t, last_nag = "WAIT_STOP", time.time(), time.time()
+                elif not wrong_order_warned and _orders_without(scr.orders_text(origin), cur.entry_hts):
+                    wrong_order_warned = True
+                    alert.send(f"🚨 주문 목록에 주문이 있는데 목표가 {cur.entry_hts:,.2f}가 안 보입니다. "
+                               f"다른 가격에 들어갔을 수 있으니 확인·취소하세요.")
                 elif time.time() - phase_t > entry_wait_sec:
                     log("ENTRY_TIMEOUT", id=cur.signal_id)
+                    if guard and guard.active:
+                        park(scr, origin)
                     alert.send("⌛ 진입 대기 시간 끝 — 미체결 주문이 남아 있으면 직접 취소하세요.")
-                    phase, cur = "IDLE", None
+                    phase, cur, guard = "IDLE", None, None
 
             elif phase == "WAIT_STOP":
                 if qty == 0:
                     phase = "DONE"
                 elif f"{cur.sl_hts:.2f}" in scr.orders_text(origin).replace(",", "").replace(" ", ""):
                     log("STOP_CONFIRMED", sl=cur.sl_hts)
+                    guard = None
                     alert.send(f"🛡 손절 예약 확인({cur.sl_hts:,.2f}). 이후 손절 이동·청산은 알림만 드립니다.")
                     phase = "HOLD"
                 elif time.time() - last_nag > 30:
@@ -451,9 +530,13 @@ def run(mode: str) -> None:
                 save_json(STATE_PATH, asdict(st))
                 log("FLAT", realized_before=r0, realized_after=r1, consecutive_losses=st.consecutive_losses)
                 alert.send(f"⬜ 포지션 0 확인. 남은 예약 주문이 있으면 직접 취소하세요. (실현손익 {r1})")
-                phase, cur = "IDLE", None
+                phase, cur, guard = "IDLE", None, None
 
-        time.sleep(1 if phase != "IDLE" else poll_sec)
+        w_ok, _w_why, w_origin = scr.window() if guard is not None and guard.active else (False, "", (0, 0))
+        if phase in ("WAIT_FILL", "WAIT_STOP") and w_ok:
+            guard.watch(scr, w_origin, ks, 1.0, alert)   # 1초 동안 0.25초 간격으로 마우스 아래 칸 확인
+        else:
+            time.sleep(1 if phase != "IDLE" else poll_sec)
 
 
 def report() -> None:
