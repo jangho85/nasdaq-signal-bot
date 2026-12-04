@@ -1612,7 +1612,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         state["price_source"] = src_tag
         if not state.get("manual_offset", False):
             state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
-    entry = round_tick(c)
+    entry = round_tick(_live_g if _live_g is not None else c)
     sl_pts_1h = min(90.0, max(45.0, float(round(float(last.get("atr14", 55.0)) * 1.1))))
     sl = round_tick(entry - sl_pts_1h) if sig_dir == "LONG" else round_tick(entry + sl_pts_1h)
     be_t = round_tick(entry + 35.0) if sig_dir == "LONG" else round_tick(entry - 35.0)
