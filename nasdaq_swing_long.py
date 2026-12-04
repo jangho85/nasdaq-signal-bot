@@ -500,10 +500,14 @@ def check_and_notify() -> bool:
                 (lp["side"] == "LONG" and w_eval[wi]["l"] <= float(sl_ref)) or (lp["side"] == "SHORT" and w_eval[wi]["h"] >= float(sl_ref)))
             if state.get("last_long_exit") != w_key and stop_hit:
                 side_k = "롱" if lp["side"] == "LONG" else "숏"
-                if send_telegram(f"🔔 [장기 {side_k} 손절선 도달]\n• 방어선 {float(sl_ref):,.2f} 터치 ({w_key} 주봉)\n• 장기 포지션 기록을 정리합니다"):
+                e_px = float(lp.get("entry", sl_ref))
+                pnl = (float(sl_ref) - e_px) if lp["side"] == "LONG" else (e_px - float(sl_ref))
+                if send_telegram(f"🔔 [장기 {side_k} 손절선 도달]\n• 방어선 {float(sl_ref):,.2f} 터치 ({w_key} 주봉)\n"
+                                 f"• 진입 {e_px:,.2f} 기준 {pnl:+.1f}pt · 약 {int(round(pnl * 26_800 - 6_700)):+,}원 (수수료 포함)\n"
+                                 f"• 장기 포지션 기록을 정리합니다"):
                     state["long_pos"] = None
                     state["last_long_exit"] = w_key
-            elif state.get("last_long_exit") != w_key:
+            elif state.get("last_long_exit") != w_key and lp.get("time", "") < w_key:   # 신호 주봉 자체로는 청산하지 않음
                 if lp["side"] == "LONG" and w_eval[wi]["c"] < w_ema12[wi] and w_eval[wi - 1]["c"] < w_ema12[wi - 1]:
                     if send_telegram(f"🔔 [장기 포지션 청산 알림]\n• 12주선({w_ema12[wi]:,.2f}) 2주 연속 종가 이탈 확인\n• 롱 장기 포지션 정리 기준 도달 ({w_key} 마감)"):
                         state["long_pos"] = None
