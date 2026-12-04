@@ -97,6 +97,18 @@ check("columns long", core.order_columns("LONG") == {"entry": "buy", "stop": "se
 check("columns short", core.order_columns("SHORT") == {"entry": "sell", "stop": "buy_mit"})
 check("stop text", "-60pt" in core.stop_text(s) and "$120" in core.stop_text(s))
 
+# 4-2) 호가고정 OFF 대비: 마우스 아래 칸 확인
+check("hover ok", core.hover_ok(rows, 27064.5, 140))
+check("hover ok within tol", core.hover_ok(rows, 27064.5, 143))
+shifted = [core.Row(r.price + 1.0, r.y) for r in rows]          # 호가창이 4틱 움직임
+check("hover shifted", not core.hover_ok(shifted, 27064.5, 140))
+check("hover between rows", not core.hover_ok(rows, 27064.5, 150))
+check("hover empty", not core.hover_ok([], 27064.5, 140))
+import app  # noqa: E402  (윈도우 모듈은 지연 import라 리눅스에서도 로드됨)
+check("orders empty ok", not app._orders_without("", 27140.5))
+check("orders right price", not app._orders_without("지정가 MNQZ26 매수 1 27,140.50 27,141.00", 27140.5))
+check("orders wrong price", app._orders_without("지정가 MNQZ26 매수 1 27,150.50 27,141.00", 27140.5))
+
 # 5) 날짜 경계(07:00 KST)
 check("trading day before 7", core.trading_day(T0.replace(hour=6) + timedelta(days=1)) == "2026-12-04")
 st2 = core.roll_day(core.DayState(day="2026-12-03", entries=2, halted_reason="x", seen_ids=["1"]), T0)
