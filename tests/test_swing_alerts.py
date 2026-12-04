@@ -122,8 +122,47 @@ def test_weekly_block_and_text():
         ok("반대 신호 후 long_pos 교체(sl_ref 저장)", state["long_pos"]["side"] == "SHORT" and state["long_pos"]["sl_ref"] == 21500.0)
 
 
+def _weekly_bars(n=70, last_two_below=True):
+    from datetime import datetime, timedelta
+    base = datetime(2025, 1, 6, 9, 0, tzinfo=nsl.ET)
+    out, p = [], 20000.0
+    for i in range(n):
+        c = p + 50.0
+        if last_two_below and i >= n - 2:
+            c = p - 900.0
+        out.append({"time": base + timedelta(weeks=i), "o": p, "h": max(p, c) + 20, "l": min(p, c) - 20, "c": c, "v": 1.0})
+        p = c
+    return out
+
+
+def test_weekly_exit_guards():
+    print("\n[4] 1W 청산·손절 가드")
+    bars = _make_uptrend_bars(80, step=45.0, range_pt=120.0)
+    wb = _weekly_bars()
+    last_key = wb[-1]["time"].strftime("%Y-%m-%d")
+    with tempfile.TemporaryDirectory() as td:
+        st = os.path.join(td, "s.json")
+        with open(st, "w", encoding="utf-8") as f:
+            json.dump({"long_pos": {"side": "LONG", "time": last_key, "entry": 20000.0, "sl_ref": 1.0}, "last_swing": "x"}, f)
+        sent = []
+        _run(bars, sent, st, lg=None, wbars=wb)
+        ok("신호 주봉 자체로는 12주선 청산 안 함", not any("청산 알림" in m for m in sent), str(sent))
+        with open(st, "w", encoding="utf-8") as f:
+            json.dump({"long_pos": {"side": "LONG", "time": "2024-01-01", "entry": 30000.0}, "last_swing": "x"}, f)
+        sent = []
+        _run(bars, sent, st, lg=None, wbars=wb)
+        ok("예전 long_pos(sl_ref 없음)도 12주선 2주 이탈 청산", any("청산 알림" in m for m in sent), str(sent))
+        with open(st, "w", encoding="utf-8") as f:
+            json.dump({"long_pos": {"side": "LONG", "time": "2024-01-01", "entry": wb[-2]["c"] + 100, "sl_ref": wb[-1]["l"] + 10}, "last_swing": "x"}, f)
+        sent = []
+        _run(bars, sent, st, lg=None, wbars=wb)
+        stop = [m for m in sent if "손절선 도달" in m]
+        ok("주봉 방어선 터치 알림에 pt·원화 손익", len(stop) == 1 and "pt" in stop[0] and "원" in stop[0], str(sent))
+
+
 if __name__ == "__main__":
     test_swing_exit_alert()
     test_swing_pending_retry()
     test_weekly_block_and_text()
+    test_weekly_exit_guards()
     print(f"\n결과: {PASS[0]} PASS / 0 FAIL")
