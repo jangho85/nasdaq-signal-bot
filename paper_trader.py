@@ -11,6 +11,12 @@
 `in_main_window` 컬럼(본장 창구 진입 여부)으로만 표시해, 나중에 창구 안/밖 성적을 나눠 볼 수 있게 한다.
 
 호출(스케줄 액션 check.sh): paper_trader.step(bars, b1h, offset, log_dir="state")
+
+FHB는 **원형대로 수집**한다(ET 10:30~16:00 진입 · 16:00 ET 청산). 실전 1H C안의 01:00 KST 제약은
+진입·청산을 막지 않고, 01:00 시점의 보호 여부와 손익을 CSV `at01`·`at01_pnl_pt`·`at01_at`에 남겨
+사후에 '01:00 제약'과 '원형' 둘 다 계산할 수 있게 한다. Noise Area 밴드는 원형대로
+상단 `max(오늘 시가, 전일 RTH 종가)+σ` · 하단 `min(오늘 시가, 전일 RTH 종가)-σ`이고
+σ 표본은 `|slot 종가 - 그날 시가|`다.
 """
 import csv
 import json
@@ -80,7 +86,9 @@ NOISE_STOP_ATR = 0.2         # 손절 = 0.2 × ATR14(1H)
 
 
 COLS = ["closed_at", "horizon", "style", "dir", "entry", "exit", "pnl_pt", "pnl_krw", "reason",
-        "opened_at", "in_main_window", "strategy"]
+        "opened_at", "in_main_window", "strategy",
+        # FHB 원형 수집용 — 01:00 KST 시점 상태(사후에 '01:00 제약' vs '원형' 둘 다 계산)
+        "at01", "at01_pnl_pt", "at01_at"]
 LEGACY_COLS = COLS[:9]          # 구 9컬럼(closed_at ~ reason) — 이 헤더일 때만 마이그레이션한다
 
 # 수집이 조용히 망가지는 것을 막기 위한 경고 보관함(최근 것만). step()이 state["warnings"]·events(WARN)로 내보낸다.
@@ -273,19 +281,19 @@ def _migrate_csv(csv_path: str) -> bool:
     header = [(c or "").strip().lstrip("\ufeff") for c in rows[0]]
     if header == COLS:
         return False
-    if header[:len(LEGACY_COLS)] != LEGACY_COLS:
+    if header[:len(LEGACY_COLS)] != LEGACY_COLS or len(header) > len(COLS):
         # 헤더 없음/모르는 포맷 — 기존 값을 지우지 않는다. 원본은 .bak, 새 CSV로 이어쓴다.
         bak = _backup_file(csv_path)
         _write_csv_file(csv_path, [])
         _warn(f"알 수 없는 CSV 헤더{header[:len(LEGACY_COLS)]} — 원본을 {os.path.basename(bak)}으로 보존하고 새 CSV로 시작")
         return True
+    # 구 9·11·12컬럼 = COLS의 앞부분 → 있는 컬럼은 이름으로, 모자란 컬럼은 빈 값으로 붙인다.
     recs = []
-    n_old = len(LEGACY_COLS)
     for r in rows[1:]:
-        if len(r) > n_old:
-            recs.append(dict(zip(COLS, r)))            # 10~11값 혼합 행 — 위치로 매핑(값 보존)
+        if len(r) > len(header):
+            recs.append(dict(zip(COLS, r)))                  # 값이 더 많은 혼합 행 — 위치로 매핑(값 보존)
         else:
-            recs.append(dict(zip(header[:n_old], r)))  # 구 9값 행 — 이름으로 매핑
+            recs.append(dict(zip(header, r)))                # 컬럼명으로 매핑(없는 신규 컬럼은 빈 값)
     _backup_file(csv_path)                            # 변환 전 원본 보존
     _write_csv_file(csv_path, recs)
     return True
@@ -392,6 +400,7 @@ def _close_row(pos: dict, exit_px: float, horizon: str, reason: str, offset: flo
     is_l = pos["dir"] == "LONG"
     fee = 0.5 if horizon == "1H" else 0.25   # 왕복 수수료·슬리피지 차감(pt)
     pnl = round(((exit_px - pos["ep"]) if is_l else (pos["ep"] - exit_px)) - fee, 2)
+    at01 = pos.get("at01") or {}
     return {
         "opened_at": pos.get("opened_at", ""),
         "closed_at": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -401,6 +410,10 @@ def _close_row(pos: dict, exit_px: float, horizon: str, reason: str, offset: flo
         "in_main_window": pos.get("in_main_window", ""),
         # 구 트랙은 5m/1h, 신규 트랙은 fhb_long·noise_area 로 구분한다.
         "strategy": pos.get("strategy") or (STRATEGY_1H if horizon == "1H" else STRATEGY_5M),
+        # FHB: 01:00 KST 시점 보호 여부와 그 시점 손익(pt, 수수료 전) — 01:00 제약 사후 계산용
+        "at01": at01.get("state", ""),
+        "at01_pnl_pt": at01.get("pnl_pt", ""),
+        "at01_at": at01.get("at", ""),
     }
 
 
@@ -564,6 +577,34 @@ def _bar_close_dt(bar: dict) -> datetime:
     return _as_kst(bar["dt"]) + timedelta(minutes=5)
 
 
+def _et_bar_end_hhmm(hhmm: int) -> int:
+    """ET 봉 시작 HHMM → 마감 HHMM(5분봉)."""
+    h, m = divmod(int(hhmm), 100)
+    m += 5
+    if m >= 60:
+        h, m = h + 1, m - 60
+    return h * 100 + m
+
+
+def _rth_close_reason(prefix: str, last_rth_end: int | None) -> str:
+    """RTH 장마감 청산 사유 — 정규장(16:00 ET)·반일장(13:00 ET)·데이터 공백을 문구로 구분한다.
+
+    반일장에는 16:00 봉이 없어 다음 봉(18:00 ET 재개)에서 청산되므로, 그때 '16:00 ET 청산'이라고
+    적으면 실제 가격(다음 봉 시가)과 시각이 어긋난다. 마지막 RTH 봉의 마감 시각을 적되,
+    공백으로 16:00도 13:00도 아니면 시각을 단정하지 않는다.
+    """
+    if last_rth_end is None or last_rth_end == RTH_CLOSE:
+        return f"{prefix} 16:00 ET 장마감 청산"
+    if last_rth_end == 1300:
+        return f"{prefix} 장마감(13:00 ET 반일장) 후 다음 봉 시가 청산"
+    return f"{prefix} 장마감 후 다음 봉 시가 청산(마지막 RTH 봉 {last_rth_end // 100:02d}:{last_rth_end % 100:02d} ET)"
+
+
+def _side_pnl(dirn: str, ep: float, px: float) -> float:
+    """방향 보정 손익(pt) — 수수료 차감 전."""
+    return (float(px) - float(ep)) if dirn == "LONG" else (float(ep) - float(px))
+
+
 def _new_bars(bars: list, last_ts: str) -> list:
     """last_ts 이후에 마감된 봉만 시간순으로(재시작·공백 후 따라잡기)."""
     out = [b for b in bars if _as_kst(b["dt"]).isoformat() > (last_ts or "")]
@@ -602,46 +643,55 @@ def _fhb_first_hour(bars: list, session) -> tuple:
 
 def _fhb_bar(fh: dict, bar: dict, bars: list, window: tuple, offset: float, events: list,
              ldir: str, cpath: str) -> None:
-    """FHB 5분봉 1개 처리 — 보유 추적 → 본절 → 01:00 KST 미보호 정리/16:00 ET 청산 → 신규 돌파 진입."""
+    """FHB 5분봉 1개 처리 — 보유 추적 → 본절 → 01:00 KST 상태 기록 → 16:00 ET 청산 → 신규 돌파 진입.
+
+    모의 수집 원칙(PR #16 리뷰 반영): FHB는 **원형**(10:30~16:00 ET 진입 · 16:00 ET 청산)대로 수집한다.
+    실전 1H C안의 01:00 KST 제약(미보호 청산 · 이후 진입 금지)은 진입·청산을 막지 않고,
+    01:00 시점의 보호 여부·손익을 `pos["at01"]`(CSV `at01`·`at01_pnl_pt`·`at01_at`)에 1회 남겨
+    사후에 '01:00 제약'과 '원형' 둘 다 계산할 수 있게 한다.
+    """
     close_dt = _bar_close_dt(bar)
     e = _et(bar["dt"])
     ses = e.date().isoformat()
     hhmm = e.hour * 100 + e.minute
-    kst_hhmm = _kst_hhmm(bar["dt"])
     if fh.get("session") != ses:
         if fh.get("pos"):
             _track_close(fh["pos"], float(bar["open"]), "5m", "FHB 세션 교체 정리", offset,
                          close_dt, ldir, cpath, events, STRATEGY_FHB)
-        fh.update({"session": ses, "entered": False, "cleanup_done": False, "pos": None})
+        fh.update({"session": ses, "entered": False, "pos": None, "rth_end": None})
+    if RTH_OPEN <= hhmm < RTH_CLOSE:
+        fh["rth_end"] = _et_bar_end_hhmm(hhmm)      # 마지막 RTH 봉 마감 시각(반일장 문구용)
 
     pos = fh.get("pos")
     if pos is not None:
+        # 01:00 KST 시점 상태 1회 기록 — 원형 보유는 그대로 두고, 01:00 제약 계산용 스냅샷만 남긴다.
+        if pos.get("at01") is None and _kst_after_0100(bar["dt"]):
+            pos["at01"] = {
+                "state": "protected" if pos.get("be") else "unprotected",
+                "at": _as_kst(bar["dt"]).strftime("%Y-%m-%d %H:%M:%S"),
+                "px": round(float(bar["open"]), 2),
+                "sl": round(float(pos["sl"]), 2),
+                "peak": round(float(pos["pk"]), 2),
+                "pnl_pt": round(_side_pnl(pos["dir"], pos["ep"], float(bar["open"])), 2),
+            }
         if float(bar["low"]) <= pos["sl"]:
             _track_close(pos, min(float(bar["open"]), pos["sl"]), "5m", "FHB 손절/추적", offset,
                          close_dt, ldir, cpath, events, STRATEGY_FHB)
             fh["pos"] = None
         elif hhmm >= RTH_CLOSE:
-            _track_close(pos, float(bar["open"]), "5m", "FHB 16:00 ET 장마감 청산", offset,
-                         close_dt, ldir, cpath, events, STRATEGY_FHB)
-            fh["pos"] = None
-        elif _kst_after_0100(bar["dt"]) and not pos.get("be") and not fh.get("cleanup_done"):
-            _track_close(pos, float(bar["open"]), "5m", "FHB 01:00 KST 미보호 청산", offset,
-                         close_dt, ldir, cpath, events, STRATEGY_FHB)
+            _track_close(pos, float(bar["open"]), "5m", _rth_close_reason("FHB", fh.get("rth_end")),
+                         offset, close_dt, ldir, cpath, events, STRATEGY_FHB)
             fh["pos"] = None
         else:
             pos["pk"] = max(float(pos["pk"]), float(bar["high"]))
             if float(pos["pk"]) - float(pos["ep"]) >= FHB_BE_TRIGGER_PTS and not pos.get("be"):
                 pos["sl"] = max(float(pos["sl"]), round_tick(float(pos["ep"]) + FHB_BE_LOCK_PTS))
                 pos["be"] = True
-    if _kst_after_0100(bar["dt"]):
-        fh["cleanup_done"] = True
 
     if fh.get("pos") is not None or fh.get("entered"):
         return
     if not (FHB_FIRST_HOUR_END <= hhmm < RTH_CLOSE):
         return
-    if _kst_after_0100(bar["dt"]):
-        return      # 01:00 KST 이후 신규 진입 금지 (실전 1H C안과 같은 이유)
     hi, lo, _n = _fhb_first_hour(bars, e.date())
     if hi is None:
         return      # 첫 1시간 봉이 모자라면 그날 FHB는 건넌다
@@ -655,7 +705,10 @@ def _fhb_bar(fh: dict, bar: dict, bars: list, window: tuple, offset: float, even
     fh["entered"] = True
     fh["pos"] = {"dir": "LONG", "ep": ep, "sl": sl, "pk": ep, "be": False, "strategy": STRATEGY_FHB,
                  "style": "FHB첫1시간돌파", "opened_at": close_dt.strftime("%Y-%m-%d %H:%M:%S"),
-                 "in_main_window": in_main_window(close_dt, close_dt, window)}
+                 "in_main_window": in_main_window(close_dt, close_dt, window),
+                 # 01:00 KST 이후 진입 = 01:00 제약 시나리오에서는 없을 거래
+                 "at01": ({"state": "after", "at": _as_kst(bar["dt"]).strftime("%Y-%m-%d %H:%M:%S")}
+                          if _kst_after_0100(bar["dt"]) else None)}
     events.append({"type": "OPEN", "horizon": "5m", "style": "FHB첫1시간돌파", "strategy": STRATEGY_FHB,
                    "dir": "LONG", "entry": round(ep + offset, 2), "sl": round(sl + offset, 2),
                    "opened_at": fh["pos"]["opened_at"], "in_main_window": fh["pos"]["in_main_window"]})
@@ -667,7 +720,7 @@ def _manage_fhb(st: dict, bars: list, window: tuple, offset: float, events: list
     fh = st.get("fhb")
     if not isinstance(fh, dict):
         fh = {}
-    for k, v in (("session", ""), ("entered", False), ("cleanup_done", False), ("pos", None), ("last_ts", "")):
+    for k, v in (("session", ""), ("entered", False), ("pos", None), ("last_ts", ""), ("rth_end", None)):
         fh.setdefault(k, v)
     st["fhb"] = fh
     if not fh.get("last_ts"):
@@ -679,28 +732,63 @@ def _manage_fhb(st: dict, bars: list, window: tuple, offset: float, events: list
 
 
 # ── 트랙 2: Noise Area Breakout(노이즈 밴드 돌파 · 롱/숏) ──────────────────
-def _noise_ref(open_px: float, prev_close: float | None) -> float:
-    """노이즈 밴드 기준선 = max(오늘 시가, 전일 RTH 종가)."""
-    return float(open_px) if prev_close is None else max(float(open_px), float(prev_close))
+def _noise_refs(open_px: float, prev_close: float | None) -> tuple:
+    """노이즈 밴드 기준선 — 상단 = max(오늘 시가, 전일 RTH 종가), 하단 = min(오늘 시가, 전일 RTH 종가).
+
+    Noise Area 원형은 밴드를 오늘 시가 기준으로 대칭으로 만들기 때문에, 하락갭 날 하단 밴드가
+    갭 폭만큼 위로 올라가면 안 된다(밴드를 하나의 max로 쓰면 하락갭 날 숏이 너무 일찍 나온다).
+    """
+    o = float(open_px)
+    if prev_close is None:
+        return o, o
+    pc = float(prev_close)
+    return max(o, pc), min(o, pc)
 
 
 def _noise_sigma(hist: list, slot: int) -> tuple:
-    """그 시간대(:00/:30)의 최근 14거래일 평균 절대 이동폭 σ. 표본이 모자라면 (None, n)."""
-    vals = [abs(float(s["slots"][str(slot)]) - float(s["ref"]))
-            for s in hist if str(slot) in (s.get("slots") or {}) and s.get("ref") is not None]
+    """그 시간대(:00/:30)의 최근 14거래일 평균 |slot 종가 - 그날 시가| σ. 표본이 모자라면 (None, n).
+
+    구 state(히스토리에 open 없이 ref만 있는 항목)는 ref를 시가로 간주해 이어 쓴다.
+    """
+    vals = []
+    for s in hist:
+        if str(slot) not in (s.get("slots") or {}):
+            continue
+        base = s.get("open", s.get("ref"))
+        if base is None:
+            continue
+        vals.append(abs(float(s["slots"][str(slot)]) - float(base)))
     if len(vals) < NOISE_LOOKBACK:
         return None, len(vals)
     return sum(vals) / len(vals), len(vals)
 
 
+def _noise_norm_sess(sess: dict) -> dict:
+    """구 state 세션(ref 하나만 있던 구조)을 밴드 상·하단 기준선 구조로 보정한다."""
+    if not isinstance(sess, dict):
+        return sess
+    if "ref_up" not in sess or "ref_lo" not in sess:
+        o = sess.get("open", sess.get("ref"))
+        if o is not None:
+            sess["open"] = float(o)
+            sess["ref_up"], sess["ref_lo"] = _noise_refs(o, sess.get("prev_close"))
+    return sess
+
+
 def _noise_push(nz: dict, sess: dict) -> None:
-    """마감된 세션 → 히스토리(최근 14거래일 + 여유 1)."""
-    if not sess or not sess.get("slots") or sess.get("ref") is None:
+    """마감된 세션 → 히스토리(최근 14거래일 + 여유 1). 슬롯 기록이 없으면 히스토리에는 넣지 않는다.
+
+    슬롯이 없는 세션도 '직전 세션 종가'(nz["last_close"])에는 반영된다 — 다음 날 갭 기준
+    (prev_close)이 그보다 이전 세션 종가로 밀리지 않게 하기 위함(PR #16 리뷰 경미 1).
+    """
+    if not sess or not sess.get("slots") or sess.get("open") is None:
         return
     if any(h.get("date") == sess.get("date") for h in nz["hist"]):
         return
-    nz["hist"].append({"date": sess["date"], "ref": float(sess["ref"]),
-                       "slots": dict(sess["slots"]), "close": sess.get("close")})
+    ref_up, ref_lo = _noise_refs(sess["open"], sess.get("prev_close"))
+    nz["hist"].append({"date": sess["date"], "open": float(sess["open"]),
+                       "ref_up": ref_up, "ref_lo": ref_lo, "slots": dict(sess["slots"]),
+                       "close": sess.get("close")})
     nz["hist"] = nz["hist"][-(NOISE_LOOKBACK + 1):]
 
 
@@ -712,21 +800,26 @@ def _noise_bar(nz: dict, bar: dict, window: tuple, offset: float, atr14: float |
     hhmm = e.hour * 100 + e.minute
     pos = nz.get("pos")
     if pos is not None and hhmm >= RTH_CLOSE:
-        _track_close(pos, float(bar["open"]), "5m", "노이즈 16:00 ET 장마감 청산", offset,
-                     close_dt, ldir, cpath, events, STRATEGY_NOISE)
+        _track_close(pos, float(bar["open"]), "5m", _rth_close_reason("노이즈", nz.get("rth_end")),
+                     offset, close_dt, ldir, cpath, events, STRATEGY_NOISE)
         nz["pos"] = None
         return
     if not (RTH_OPEN <= hhmm < RTH_CLOSE):
         return
+    nz["rth_end"] = _et_bar_end_hhmm(hhmm)
     ses = e.date().isoformat()
     sess = nz.get("sess")
     if sess is None or sess.get("date") != ses:
         if sess is not None:
             _noise_push(nz, sess)
-        prev_close = nz["hist"][-1].get("close") if nz["hist"] else (sess or {}).get("close")
+            if sess.get("close") is not None:
+                nz["last_close"] = float(sess["close"])
+        prev_close = nz.get("last_close")
+        if prev_close is None and nz["hist"]:
+            prev_close = nz["hist"][-1].get("close")
         sess = {"date": ses, "open": float(bar["open"]), "prev_close": prev_close,
                 "slots": {}, "close": float(bar["close"]), "entered": []}
-        sess["ref"] = _noise_ref(sess["open"], prev_close)
+        sess["ref_up"], sess["ref_lo"] = _noise_refs(sess["open"], prev_close)
         nz["sess"] = sess
     sess["close"] = float(bar["close"])
     slot = None
@@ -757,7 +850,7 @@ def _noise_bar(nz: dict, bar: dict, window: tuple, offset: float, atr14: float |
         elif slot in NOISE_SLOTS and vwap is not None:
             sig, _n = _noise_sigma(nz["hist"], slot)
             if sig is not None:
-                up, lo_b = float(sess["ref"]) + sig, float(sess["ref"]) - sig
+                up, lo_b = float(sess["ref_up"]) + sig, float(sess["ref_lo"]) - sig
                 if is_l and (c < lo_b or c < float(vwap)):
                     _track_close(pos, c, "5m", "노이즈 밴드/VWAP 이탈", offset,
                                  close_dt, ldir, cpath, events, STRATEGY_NOISE)
@@ -778,8 +871,8 @@ def _noise_bar(nz: dict, bar: dict, window: tuple, offset: float, atr14: float |
         nz["warmup"] = {"slot": slot, "sessions": _n, "need": NOISE_LOOKBACK}
         return       # 14거래일 히스토리가 모이기 전에는 밴드를 만들지 않는다
     nz.pop("warmup", None)
-    ref = float(sess["ref"])
-    up, lo_b = ref + sig, ref - sig
+    ref_up, ref_lo = float(sess["ref_up"]), float(sess["ref_lo"])
+    up, lo_b = ref_up + sig, ref_lo - sig
     gap = float(sess["open"]) - float(sess["prev_close"]) if sess.get("prev_close") is not None else 0.0
     thr = NOISE_GAP_ATR * float(atr14)
     allow_long = allow_short = True
@@ -832,13 +925,14 @@ def _noise_seed(nz: dict, bars: list) -> None:
     for d in order:
         s = sessions[d]
         s["prev_close"] = prev_close
-        s["ref"] = _noise_ref(s["open"], prev_close)
+        s["ref_up"], s["ref_lo"] = _noise_refs(s["open"], prev_close)
         prev_close = s["close"]
     done = [sessions[d] for d in order]
     if done and bars and _et_hhmm(bars[-1]["dt"]) < RTH_CLOSE:
         nz["sess"] = done[-1]          # 마지막 세션은 진행 중 → 다음 봉부터 이어서 기록
         done = done[:-1]
     nz["hist"] = [s for s in done if s["slots"]][-(NOISE_LOOKBACK + 1):]
+    nz["last_close"] = float(done[-1]["close"]) if done and done[-1].get("close") is not None else None
 
 
 def _manage_noise(st: dict, bars: list, window: tuple, offset: float, atr14: float | None,
@@ -847,8 +941,10 @@ def _manage_noise(st: dict, bars: list, window: tuple, offset: float, atr14: flo
     nz = st.get("noise")
     if not isinstance(nz, dict):
         nz = {}
-    for k, v in (("hist", []), ("sess", None), ("pos", None), ("last_ts", "")):
+    for k, v in (("hist", []), ("sess", None), ("pos", None), ("last_ts", ""), ("last_close", None),
+                 ("rth_end", None)):
         nz.setdefault(k, v)
+    nz["sess"] = _noise_norm_sess(nz.get("sess"))      # 구 state 호환(밴드 상·하단 기준선)
     st["noise"] = nz
     if not nz.get("last_ts"):
         _noise_seed(nz, bars)
