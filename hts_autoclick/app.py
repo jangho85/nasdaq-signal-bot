@@ -66,14 +66,20 @@ def log(event: str, **kw) -> None:
 
 
 class Alerter:
-    def __init__(self, cfg: dict):
-        self.token = str(cfg.get("TELEGRAM_BOT_TOKEN", "")).strip()
-        self.chat = str(cfg.get("TELEGRAM_CHAT_ID", "")).strip()
+    """콘솔·로그에는 항상 남기고, 텔레그램은 telegram=True일 때 + local_only가 아닌 알림만 보낸다.
+    연습 모드는 텔레그램을 아예 쓰지 않는다(시그널봇 대화방이 도구 알림으로 어지럽지 않게)."""
 
-    def send(self, text: str) -> None:
+    def __init__(self, cfg: dict, telegram: bool = True):
+        self.token = str(cfg.get("TELEGRAM_BOT_TOKEN", "")).strip() if telegram else ""
+        self.chat = str(cfg.get("TELEGRAM_CHAT_ID", "")).strip() if telegram else ""
+
+    def send(self, text: str, local_only: bool = False) -> None:
         import win
         win.beep()
         print("\n" + text + "\n")
+        log("ALERT", text=text)
+        if local_only:
+            return
         if not (self.token and self.chat):
             return
         body = json.dumps({"chat_id": self.chat, "text": "🖱 HTS 도구\n" + text}).encode("utf-8")
@@ -411,7 +417,7 @@ def run(mode: str) -> None:
     cfg = load_json(CFG_PATH, {})
     lim = core.Limits(**{k: v for k, v in cfg.get("limits", {}).items() if k in core.Limits.__dataclass_fields__})
     scr = Screen(load_json(CALIB_PATH, {}))
-    feed, alert = SignalFeed(cfg), Alerter(cfg)
+    feed, alert = SignalFeed(cfg), Alerter(cfg, telegram=(mode != "practice"))
     ks = win.KillSwitch(STOP_FILE, corner=(mode != "practice"))   # 연습 모드는 모서리 정지 없음
     st = core.DayState(**load_json(STATE_PATH, {}))
     poll_sec = 5 if feed.token else 60
@@ -424,7 +430,7 @@ def run(mode: str) -> None:
         sys.exit(f"오늘은 정지 상태입니다: {st.halted_reason}  (내일 자동 해제, 또는 {STATE_PATH} 삭제)")
     if not feed.token:
         print("[주의] GITHUB_READ_TOKEN이 없어 60초마다만 신호를 읽습니다(신호 오래됨 차단에 걸리기 쉬움).")
-    alert.send(f"{'1단계 연습' if mode == 'practice' else '2단계 확인'} 모드 시작 · 비상정지 Ctrl+Alt+Q" + ("" if mode == "practice" else " / 마우스 왼쪽 위 모서리"))
+    alert.send(f"{'1단계 연습' if mode == 'practice' else '2단계 확인'} 모드 시작 · 비상정지 Ctrl+Alt+Q" + ("" if mode == "practice" else " / 마우스 왼쪽 위 모서리"), local_only=True)
     log("START", mode=mode, limits=asdict(lim))
 
     phase, cur, phase_t, last_selftest, last_nag = "IDLE", None, 0.0, 0.0, 0.0
