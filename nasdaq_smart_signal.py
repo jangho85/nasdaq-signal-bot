@@ -1304,6 +1304,77 @@ def get_past_daily_sr_levels(target_date) -> tuple[list[float], list[float]]:
     return hist_h, hist_l
 
 
+# ── 1H 빗각(추세선) 역추세 차단 필터 (2026-12-05, 사용자 선택 2번) ─────────────────
+# 마감이 끝난 1H 봉만으로 스윙 피벗(left=4, right=4)을 확정하고, 확정된 피벗 2개로 그은
+# 하락 빗각의 현재 연장선 위 / 상승 빗각의 현재 연장선 아래에 종가가 있으면 daily_sr 역추세
+# 신호를 차단한다(추세 방향 쪽 daily_sr 신호는 그대로 통과).
+# 피벗 p 는 p + right <= i (i = 방금 마감된 봉 index)일 때만 확정된 것으로 쓰므로 현재 진행 중인
+# 봉·다음 봉은 참조하지 않는다 → 리페인팅·미래 봉 참조 없음.
+TL_PIVOT_LEFT = 4      # 피벗 확정에 쓰는 왼쪽 봉 수
+TL_PIVOT_RIGHT = 4     # 피벗 확정에 필요한 오른쪽 봉 수 (p + 4 <= 현재 마감 봉 index)
+TL_MAX_AGE = 80        # 최근 확정 피벗(2번째)이 현재 봉에서 이만큼 안쪽이어야 현재 빗각으로 인정
+
+
+def _swing_pivots(bars: list[dict], i: int, kind: str) -> list[tuple[int, float]]:
+    """i 번(마감 완료) 봉까지 확정된 스윙 피벗 [(index, price)] — kind: "high"(고점) / "low"(저점).
+
+    p 번 봉이 피벗이려면 좌우 4봉보다 엄격히 높아야(고점) / 낮아야(저점) 하고, 오른쪽 4봉이
+    이미 마감돼야 확정이므로 p + TL_PIVOT_RIGHT <= i 인 피벗만 돌려준다(무리페인팅).
+    """
+    out = []
+    for p in range(TL_PIVOT_LEFT, i - TL_PIVOT_RIGHT + 1):
+        v = float(bars[p][kind])
+        near = [float(bars[p - k][kind]) for k in range(1, TL_PIVOT_LEFT + 1)] + \
+               [float(bars[p + k][kind]) for k in range(1, TL_PIVOT_RIGHT + 1)]
+        if (kind == "high" and all(v > x for x in near)) or (kind == "low" and all(v < x for x in near)):
+            out.append((p, v))
+    return out
+
+
+def h1_trendline_state(bars: list[dict], i: int | None = None) -> dict:
+    """마감 완료 1H 봉 기준 빗각 상태 (미래 봉 미참조). i = 판정할 마감 봉 index(기본 마지막 봉).
+
+    above_dntl: 최근 확정 스윙 고점 2개로 그린 '하락' 빗각의 현재 연장값보다 종가가 위
+    below_uptl: 최근 확정 스윙 저점 2개로 그린 '상승' 빗각의 현재 연장값보다 종가가 아래
+    dntl/uptl  : 빗각을 만든 피벗·기울기·연장값(디버깅·로그용, 없으면 None)
+    """
+    n = len(bars)
+    if i is None:
+        i = n - 1
+    out = {"i": i, "close": None, "above_dntl": False, "below_uptl": False, "dntl": None, "uptl": None}
+    if i >= n or i < 2 * TL_PIVOT_LEFT:
+        return out
+    close = float(bars[i]["close"])
+    out["close"] = close
+
+    hi = _swing_pivots(bars, i, "high")
+    if len(hi) >= 2:
+        (x1, y1), (x2, y2) = hi[-2], hi[-1]
+        if x2 > x1 and (i - x2) <= TL_MAX_AGE:
+            slope = (y2 - y1) / float(x2 - x1)
+            if slope < 0:
+                cur = y2 + slope * float(i - x2)
+                out["dntl"] = {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "slope": slope, "cur": cur}
+                out["above_dntl"] = close > cur
+
+    lo = _swing_pivots(bars, i, "low")
+    if len(lo) >= 2:
+        (a1, b1), (a2, b2) = lo[-2], lo[-1]
+        if a2 > a1 and (i - a2) <= TL_MAX_AGE:
+            slope = (b2 - b1) / float(a2 - a1)
+            if slope > 0:
+                cur = b2 + slope * float(i - a2)
+                out["uptl"] = {"x1": a1, "y1": b1, "x2": a2, "y2": b2, "slope": slope, "cur": cur}
+                out["below_uptl"] = close < cur
+    return out
+
+
+def h1_trendline_blocks(direction: str, tl: dict) -> bool:
+    """daily_sr 신호가 빗각 역추세인지 — LONG은 상승 빗각 아래, SHORT은 하락 빗각 위일 때 차단."""
+    return (direction == "LONG" and bool(tl.get("below_uptl"))) or \
+           (direction == "SHORT" and bool(tl.get("above_dntl")))
+
+
 def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, sl_pts_1h: float, state: dict,
                            rule: str = "") -> str:
     """1시간봉 진입 알림 문구 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용).
@@ -1811,6 +1882,15 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             sig_dir = "SHORT"
             reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
             rule_1h = "daily_sr"
+        if sig_dir is not None:
+            # 빗각 역추세 차단: 상승 빗각 아래 롱 / 하락 빗각 위 숏은 daily_sr 만 버리고 다음 규칙으로 넘긴다
+            _tl_1h = h1_trendline_state(bars)
+            if h1_trendline_blocks(sig_dir, _tl_1h):
+                _edge = "상승 빗각 아래" if sig_dir == "LONG" else "하락 빗각 위"
+                print(f"[daily_sr 차단] {sig_dir} 신호 — 1H {_edge} 종가 {c:.1f} (역추세 빗각)")
+                sig_dir = None
+                reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
+                rule_1h = "prevday_break"
     if sig_dir is None and "larry" in H1_RULES:
         compute_indicators(bars)
         st_1h = int(bars[-1].get("supertrend_dir", 1))

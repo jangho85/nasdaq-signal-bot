@@ -23,6 +23,10 @@ CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volu
 [근사 주의] daily_sr 는 실전(Yahoo 일봉 - basis_offset)과 달리, 같은 CSV(CFD 가격 공간)의 1H 봉을
 세션(dt-8h) 일봉으로 묶어 계산한 근사다. 규칙은 get_past_daily_sr_levels 와 동일(현재 세션 이전 일봉 중
 최근 5일 최고/최저 + 최근 60일 2-2 스윙 고/저). 실전과 레벨이 수 pt 다를 수 있다.
+
+[빗각 역추세 차단] 2026-12-05 사용자 선택 2번 — 마감 1H 봉의 스윙 피벗(4/4)으로 그린 하락 빗각 위·
+상승 빗각 아래에서 daily_sr 신호를 버린다. 판정 함수는 실전과 같은 bot.h1_trendline_state /
+bot.h1_trendline_blocks 이고, 차단 전 성적을 보려면 TRENDLINE_FILTER=False 로 둔다.
 """
 import argparse
 import bisect
@@ -40,6 +44,9 @@ import nasdaq_smart_signal as bot  # noqa: E402
 PT_KRW = 26_800
 FEE_KRW = 6_700
 RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
+# 1H 빗각 역추세 차단 필터 (실전 bot.h1_trendline_state 와 같은 함수를 그대로 쓴다).
+# False 로 두면 차단 전(현행 4종) 성적을 그대로 재현할 수 있다.
+TRENDLINE_FILTER = True
 
 
 def load_csv(path):
@@ -256,6 +263,10 @@ def judge(bars, ctx, i):
         out["daily_sr"] = "LONG"
     elif hh and any(b["high"] >= lv - 20 and c < lv and c < b["open"] and (b["open"] - c) >= 15 for lv in hh):
         out["daily_sr"] = "SHORT"
+    if out.get("daily_sr") and TRENDLINE_FILTER:
+        # 빗각 역추세(상승 빗각 아래 롱·하락 빗각 위 숏)면 daily_sr 만 버리고 다음 규칙으로 넘긴다
+        if bot.h1_trendline_blocks(out["daily_sr"], bot.h1_trendline_state(win)):
+            out.pop("daily_sr")
     rng = p["high"] - p["low"]
     st = int(b.get("supertrend_dir", 1))
     if c > b["open"] + 0.5 * rng and st == 1:
