@@ -142,7 +142,8 @@ def test_live_sync():
     cfg = pt._live_cfg()
     check("정예 규칙 4종(prevday_break·ema20_pullback·daily_sr·larry)",
           cfg["rules"] == ("prevday_break", "ema20_pullback", "daily_sr", "larry"), str(cfg["rules"]))
-    check("실전 H1_RULES와 동일", set(cfg["rules"]) == set(bot.H1_RULES), str(bot.H1_RULES))
+    check("실전 H1_RULES 중 모의 판정 규칙과 동일", set(cfg["rules"]) == set(bot.H1_RULES) & set(pt.H1_RULE_ORDER),
+          str(bot.H1_RULES))
     check("daily_sr이 기본 규칙에 포함", "daily_sr" in cfg["rules"] and "daily_sr" in bot.H1_DEFAULT_RULES,
           f"{cfg['rules']} / {bot.H1_DEFAULT_RULES}")
     check("daily_sr 레벨 함수 동기화(실전 get_past_daily_sr_levels)",

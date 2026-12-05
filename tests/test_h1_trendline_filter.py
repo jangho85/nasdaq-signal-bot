@@ -278,8 +278,8 @@ def test_backtest_harness():
     chk(diff == [], "다른 규칙(prevday_break·ema20_pullback·larry) 판정 불변", f"바뀐 봉 {diff}")
     chk((bot.H1_BE_TRIGGER_PTS, bot.H1_TRAIL_START_PTS, bot.H1_TRAIL_GAP_PTS) == (35.0, 90.0, 40.0),
         "TR90/40 보호 수치 불변", "")
-    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry"),
-        "1H 판정 순서 불변", str(bot.H1_RULE_ORDER))
+    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak"),
+        "1H 판정 순서 불변(빗각은 5번째)", str(bot.H1_RULE_ORDER))
 
 
 # ─────────────────────────────────────────────────────────── 실행

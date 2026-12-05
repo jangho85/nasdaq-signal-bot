@@ -52,9 +52,9 @@ class Patch:
 # ─────────────────────────────────────────────────────────────── (a)
 def test_defaults():
     print("\n[(a) 기본값 · 4종 정예]")
-    chk(set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry", "daily_sr"},
-        "기본 H1_RULES = 4종 (daily_sr 포함)", str(bot.H1_RULES))
-    chk(tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "ema20_pullback", "larry", "daily_sr"),
+    chk(set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"},
+        "기본 H1_RULES = 정예 4종 + 빗각(daily_sr 포함)", str(bot.H1_RULES))
+    chk(tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"),
         "H1_DEFAULT_RULES 순서", str(bot.H1_DEFAULT_RULES))
     chk((bot.H1_BE_TRIGGER_PTS, bot.H1_BE_LOCK_PTS, bot.H1_TRAIL_START_PTS, bot.H1_TRAIL_GAP_PTS) ==
         (35.0, 5.0, 90.0, 40.0), "TR90/40 상수", f"{bot.H1_BE_TRIGGER_PTS}/{bot.H1_TRAIL_START_PTS}/{bot.H1_TRAIL_GAP_PTS}")
@@ -68,8 +68,13 @@ def test_defaults():
         chk(got == frozenset({"prevday_break", "ema20_pullback", "larry"}),
             "config 문자열로 daily_sr 끄기(3종 복귀)", str(got))
         bot._CFG["H1_RULES_4T"] = "prevday_break,ema20_pullback,larry,daily_sr"
-        chk(bot._cfg_rules("H1_RULES_4T", bot.H1_DEFAULT_RULES, allowed=bot.H1_RULE_ORDER) == frozenset(bot.H1_DEFAULT_RULES),
-            "config 문자열로 4종 지정", str(bot._CFG["H1_RULES_4T"]))
+        chk(bot._cfg_rules("H1_RULES_4T", bot.H1_DEFAULT_RULES, allowed=bot.H1_RULE_ORDER) ==
+            frozenset({"prevday_break", "ema20_pullback", "daily_sr", "larry"}),
+            "config 문자열로 4종만 지정(빗각 끔)", str(bot._CFG["H1_RULES_4T"]))
+        bot._CFG["H1_RULES_4T"] = "prevday_break,ema20_pullback,daily_sr,larry,bitgak"
+        chk(bot._cfg_rules("H1_RULES_4T", bot.H1_DEFAULT_RULES, allowed=bot.H1_RULE_ORDER) ==
+            frozenset(bot.H1_DEFAULT_RULES),
+            "config 문자열로 5종(빗각 포함) 지정", str(bot._CFG["H1_RULES_4T"]))
     finally:
         bot._CFG.clear()
         bot._CFG.update(saved)
@@ -251,8 +256,8 @@ def test_others_untouched():
     import nasdaq_swing_long as swl  # noqa: E402
     chk(callable(getattr(swl, "evaluate_swing_signal", None)), "1D 스윙 모듈 유지")
     chk(callable(getattr(swl, "evaluate_long_signal", None)), "1W 장기 모듈 유지")
-    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry"),
-        "판정 순서 고정(prevday → ema20 → daily_sr → larry)", str(bot.H1_RULE_ORDER))
+    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak"),
+        "판정 순서 고정(prevday → ema20 → daily_sr → larry → 빗각)", str(bot.H1_RULE_ORDER))
 
 
 if __name__ == "__main__":
