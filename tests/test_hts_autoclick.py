@@ -97,6 +97,19 @@ check("columns long", core.order_columns("LONG") == {"entry": "buy", "stop": "se
 check("columns short", core.order_columns("SHORT") == {"entry": "sell", "stop": "buy_mit"})
 check("stop text", "-60pt" in core.stop_text(s) and "$120" in core.stop_text(s))
 
+# 4-1) 일부 줄만 읽혀도 직선으로 채우기 (재호님 PC 실측: 22px/틱, 5줄만 읽힘)
+raw = [core.Row(27034.75, 459), core.Row(27033.75, 547), core.Row(27033.25, 591),
+       core.Row(27032.75, 635), core.Row(27031.75, 723)]
+full, ok, why = core.complete_ladder(raw, 440, 745)
+check("complete ok", ok)
+check("complete fills gaps", core.find_row(full, 27034.5).y == 481 and core.find_row(full, 27032.0).y == 701)
+check("complete within box", all(440 <= r.y <= 745 for r in full) and len(full) >= 12)
+check("complete misread", not core.complete_ladder(raw[:4] + [core.Row(27081.75, 723)], 440, 745)[1])
+check("complete moved row", not core.complete_ladder(raw[:4] + [core.Row(27031.75, 730)], 440, 745)[1])
+check("complete too few", not core.complete_ladder(raw[:2], 440, 745)[1])
+check("complete order", not core.complete_ladder([core.Row(27030.0, 459)] + raw[1:], 440, 745)[1])
+check("int O->0", core.parse_int("O") == 0)
+
 # 4-2) 호가고정 OFF 대비: 마우스 아래 칸 확인
 check("hover ok", core.hover_ok(rows, 27064.5, 140))
 check("hover ok within tol", core.hover_ok(rows, 27064.5, 143))

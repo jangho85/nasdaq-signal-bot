@@ -9,3 +9,4 @@ hts_autoclick/calibration.json
 hts_autoclick/day_state.json
 hts_autoclick/STOP
 hts_autoclick/logs/
+hts_autoclick/zero_*.png

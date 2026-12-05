@@ -4,6 +4,7 @@
   python app.py practice    1단계 연습 모드: 마우스 입력 0. 읽고 기록만
   python app.py confirm     2단계 확인 모드: 휠로 가격만 맞추고 멈춤. 더블클릭은 재호님이 직접
   python app.py report      연습 기록에서 화면 판독 정확도 요약
+  python app.py save-zero   포지션 없을 때 1회: '0' 칸 견본 저장(보정 직후)
 
 3단계(자동 클릭)는 없다. 별도 승인 전까지 만들지 않는다.
 네트워크는 '나가는 연결'만 쓴다(GitHub에서 신호 읽기, 텔레그램 알림 보내기). 포트를 열지 않는다.
@@ -126,6 +127,8 @@ POINTS = [
     ("price_br", "'현재가' 숫자 칸의 오른쪽 아래"),
     ("qty_tl", "왼쪽 위 '보유잔고' 아래 숫자 칸의 왼쪽 위"),
     ("qty_br", "'보유잔고' 숫자 칸의 오른쪽 아래"),
+    ("avg_tl", "'평균단가' 아래 숫자 칸(평소 0.00)의 왼쪽 위"),
+    ("avg_br", "'평균단가' 숫자 칸의 오른쪽 아래"),
     ("pnl_tl", "'실현손익' 아래 숫자 칸의 왼쪽 위"),
     ("pnl_br", "'실현손익' 숫자 칸의 오른쪽 아래"),
     ("orders_tl", "아래쪽 주문 목록(타입·종목명·구분·수량·주문가…) 내용 칸의 왼쪽 위"),
@@ -164,6 +167,7 @@ class Screen:
             raise SystemExit("보정 정보가 없습니다. 먼저 'python app.py calibrate'를 실행하세요.")
         self.calib = calib
         self.p = calib["points"]
+        self.last_ladder = {"read": 0, "ok": False, "reason": "아직 안 읽음"}
 
     # --- 창 확인 -------------------------------------------------------------
     def window(self) -> tuple[bool, str, tuple[int, int]]:
@@ -194,27 +198,59 @@ class Screen:
         img = win.grab(box)
         if save_as:
             _save_crop(img, save_as)
-        rows = []
+        raw = []
         for text, y in win.ocr_lines(img):
             p = core.parse_price(text)
             if p is not None:
-                rows.append(core.Row(p, int(box[1] + y)))
-        rows.sort(key=lambda r: r.y)
-        return rows
+                raw.append(core.Row(p, int(box[1] + y)))
+        rows, ok, why = core.complete_ladder(raw, box[1], box[3])
+        self.last_ladder = {"read": len(raw), "ok": ok, "reason": why}
+        return rows   # 불일치면 빈 목록 → validate_ladder가 실패시킴
 
-    def read_field(self, a: str, b: str, origin, save_as: str = "") -> str:
+    def read_field(self, a: str, b: str, origin, save_as: str = "", small: bool = False) -> str:
         import win
         img = win.grab(self._box(a, b, origin))
         if save_as:
             _save_crop(img, save_as)
-        return win.ocr_text(img)
+        return win.ocr_text(img, small=small)
+
+    def read_number(self, a: str, b: str, origin, parser, tol: float = 0.0, zero: str = ""):
+        """0.15초 간격 2번 읽기. 두 값 차이가 tol 이하일 때만 인정(현재가는 시세가 움직여 tol=3pt).
+        글자를 못 읽었는데 칸이 '0 견본'(save-zero로 저장)과 같으면 0으로 인정."""
+        import win
+        vals = []
+        for i in range(2):
+            img = win.grab(self._box(a, b, origin))
+            v = parser(win.ocr_text(img, small=True))
+            if v is None and zero:
+                tpl = os.path.join(HERE, f"zero_{zero}.png")
+                if os.path.exists(tpl):
+                    from PIL import Image
+                    with Image.open(tpl) as t:
+                        if win.same_image(img, t.convert(img.mode)):
+                            v = 0
+            vals.append(v)
+            if i == 0:
+                time.sleep(0.15)
+        a1, a2 = vals
+        if a1 is None or a2 is None or abs(a1 - a2) > tol:
+            return None
+        return a2
 
     def read_twice(self, a: str, b: str, origin, parser):
-        """같은 값이 0.3초 간격으로 2번 연속 읽혀야 인정(깜빡임·오독 방지)."""
-        v1 = parser(self.read_field(a, b, origin))
-        time.sleep(0.3)
-        v2 = parser(self.read_field(a, b, origin))
-        return v1 if v1 is not None and v1 == v2 else None
+        return self.read_number(a, b, origin, parser)
+
+    def position(self, origin) -> int | None:
+        """보유 수량. '보유잔고' 칸을 우선 쓰고, 못 읽으면 '평균단가'(0.00이면 0, 가격이면 1 이상)로 대신한다."""
+        qty = self.read_number("qty_tl", "qty_br", origin, core.parse_int, zero="qty")
+        if qty is not None:
+            return qty
+        if "avg_tl" not in self.p:
+            return None
+        avg = self.read_number("avg_tl", "avg_br", origin, _parse_money, zero="avg")
+        if avg is None:
+            return None
+        return 0 if avg == 0 else 1
 
     def snapshot(self, save_crops: bool = False) -> dict:
         ok, why, origin = self.window()
@@ -223,16 +259,18 @@ class Screen:
         tag = now_kst().strftime("%H%M%S") if save_crops else ""
         rows = self.read_ladder(origin, save_as=f"{tag}_ladder" if tag else "")
         lad_ok, lad_why = core.validate_ladder(rows)
-        price = self.read_twice("price_tl", "price_br", origin, core.parse_price)
-        qty = self.read_twice("qty_tl", "qty_br", origin, core.parse_int)
-        pnl_txt = self.read_field("pnl_tl", "pnl_br", origin, save_as=f"{tag}_pnl" if tag else "")
+        if not rows:
+            lad_why = self.last_ladder["reason"]
+        price = self.read_number("price_tl", "price_br", origin, core.parse_price, tol=3.0)
+        qty = self.position(origin)
+        pnl = self.read_number("pnl_tl", "pnl_br", origin, _parse_money, tol=0.0, zero="pnl")
         if tag:
-            self.read_field("price_tl", "price_br", origin, save_as=f"{tag}_price")
-            self.read_field("qty_tl", "qty_br", origin, save_as=f"{tag}_qty")
-        pnl = _parse_money(pnl_txt)
+            for k in ("price", "qty", "pnl", "avg"):
+                if f"{k}_tl" in self.p:
+                    self.read_field(f"{k}_tl", f"{k}_br", origin, save_as=f"{tag}_{k}")
         return {"window_ok": True, "origin": origin, "ladder_ok": lad_ok, "ladder_reason": lad_why,
                 "ladder_top": rows[0].price if rows else None, "ladder_bottom": rows[-1].price if rows else None,
-                "ladder_rows": len(rows), "price": price, "qty": qty, "realized": pnl, "_rows": rows}
+                "ladder_rows": len(rows), "ladder_read": self.last_ladder["read"], "price": price, "qty": qty, "realized": pnl, "_rows": rows}
 
     def orders_text(self, origin) -> str:
         return self.read_field("orders_tl", "orders_br", origin)
@@ -274,7 +312,7 @@ def bring_into_view(scr: Screen, origin, target: float, ks, max_notches: int = 6
         rows = scr.read_ladder(origin)
         ok, why = core.validate_ladder(rows)
         if not ok:
-            log("LADDER_MISMATCH", reason=why)
+            log("LADDER_MISMATCH", reason=scr.last_ladder.get("reason", why))
             return None
         row = core.find_row(rows, target)
         if row:
@@ -467,7 +505,7 @@ def run(mode: str) -> None:
             ok_w, why_w, origin = scr.window()
             if not ok_w:
                 halt(f"보유/대기 중 화면 불일치: {why_w}")
-            qty = scr.read_twice("qty_tl", "qty_br", origin, core.parse_int)
+            qty = scr.position(origin)
             if qty is None:
                 halt("보유잔고를 읽지 못함")
             if qty > lim.max_position:
@@ -539,6 +577,20 @@ def run(mode: str) -> None:
             time.sleep(1 if phase != "IDLE" else poll_sec)
 
 
+def save_zero() -> None:
+    """포지션 없고 실현손익 0일 때 1회: '0' 칸 견본 저장(윈도우 OCR이 '0' 한 글자를 못 읽을 때 대조용)."""
+    import win
+    scr = Screen(load_json(CALIB_PATH, {}))
+    ok, why, origin = scr.window()
+    if not ok:
+        sys.exit(why)
+    for k in ("qty", "pnl", "avg"):
+        if f"{k}_tl" in scr.p:
+            win.grab(scr._box(f"{k}_tl", f"{k}_br", origin)).save(os.path.join(HERE, f"zero_{k}.png"))
+            print(f"저장: zero_{k}.png")
+    print("화면에서 보유잔고 0 · 평균단가 0.00 · 실현손익 0 인 상태였는지 꼭 확인하세요.")
+
+
 def report() -> None:
     """연습 기록의 SELFTEST 줄로 판독 성공률을 낸다."""
     tot = ok = 0
@@ -564,5 +616,7 @@ if __name__ == "__main__":
         run(cmd)
     elif cmd == "report":
         report()
+    elif cmd == "save-zero":
+        save_zero()
     else:
         print(__doc__)

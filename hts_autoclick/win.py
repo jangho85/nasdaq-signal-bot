@@ -101,9 +101,22 @@ async def _ocr_async(img: Image.Image):
     return await _engine().recognize_async(sb)
 
 
+def prep(img: Image.Image, upscale: int) -> tuple[Image.Image, int]:
+    """OCR 전처리: 흑백 → 어두운 바탕이면 반전 → 대비 최대 → 흰 여백 → 확대.
+    작은 숫자 칸(현재가·보유잔고)은 여백이 없으면 윈도우 OCR이 자주 놓친다."""
+    from PIL import ImageOps
+    g = ImageOps.grayscale(img)
+    if sum(g.getdata()) / max(1, g.width * g.height) < 128:
+        g = ImageOps.invert(g)
+    g = ImageOps.autocontrast(g)
+    pad = 12
+    g = ImageOps.expand(g, border=pad, fill=255)
+    return g.resize((g.width * upscale, g.height * upscale), Image.LANCZOS), pad
+
+
 def ocr_lines(img: Image.Image, upscale: int = 3) -> list[tuple[str, float]]:
-    """(줄 글자, 줄 가운데 y[원본 이미지 기준]) 목록. 작은 글씨라 3배로 키워 읽는다."""
-    big = img.resize((img.width * upscale, img.height * upscale), Image.LANCZOS)
+    """(줄 글자, 줄 가운데 y[원본 이미지 기준]) 목록."""
+    big, pad = prep(img, upscale)
     res = asyncio.run(_ocr_async(big))
     out = []
     for line in res.lines:
@@ -111,12 +124,39 @@ def ocr_lines(img: Image.Image, upscale: int = 3) -> list[tuple[str, float]]:
         if not words:
             continue
         ys = [w.bounding_rect.y + w.bounding_rect.height / 2 for w in words]
-        out.append(("".join(w.text for w in words), sum(ys) / len(ys) / upscale))
+        out.append(("".join(w.text for w in words), sum(ys) / len(ys) / upscale - pad))
     return out
 
 
-def ocr_text(img: Image.Image) -> str:
-    return " ".join(t for t, _ in ocr_lines(img))
+def ocr_text(img: Image.Image, small: bool = False) -> str:
+    """small=True: 숫자 한두 글자 칸('0', '1')은 윈도우 OCR이 못 읽는 경우가 많아,
+    비면 같은 칸을 4번 옆으로 이어 붙여 다시 읽고 4번 똑같이 반복된 경우만 인정한다."""
+    t = " ".join(t for t, _ in ocr_lines(img))
+    if t.strip() or not small:
+        return t
+    return ocr_tiled(img)
+
+
+def ocr_tiled(img: Image.Image, n: int = 4) -> str:
+    rgb = img.convert("RGB")
+    canvas = Image.new("RGB", (rgb.width * n, rgb.height), rgb.getpixel((0, 0)))
+    for i in range(n):
+        canvas.paste(rgb, (i * rgb.width, 0))
+    s = "".join(t for t, _ in ocr_lines(canvas)).replace(" ", "")
+    if s and len(s) % n == 0:
+        chunk = s[: len(s) // n]
+        if chunk * n == s:
+            return chunk
+    return ""
+
+
+def same_image(a: Image.Image, b: Image.Image, tol: float = 6.0) -> bool:
+    """두 칸 이미지가 사실상 같은지(흑백 평균 픽셀 차 tol 이하). '0' 칸 견본 비교용."""
+    from PIL import ImageChops, ImageOps
+    if a.size != b.size:
+        return False
+    d = ImageChops.difference(ImageOps.grayscale(a), ImageOps.grayscale(b))
+    return sum(d.getdata()) / max(1, a.width * a.height) <= tol
 
 
 # ----------------------------------------------------------------------------- 마우스 (이동·휠만)

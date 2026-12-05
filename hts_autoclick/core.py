@@ -44,7 +44,7 @@ _INT_RE = re.compile(r"-?\d[\d,]*")
 def parse_int(text: str) -> int | None:
     if not text:
         return None
-    m = _INT_RE.search(text.replace(" ", ""))
+    m = _INT_RE.search(text.replace(" ", "").replace("O", "0").replace("o", "0"))
     if not m:
         return None
     try:
@@ -205,7 +205,7 @@ class Row:
 
 
 def validate_ladder(rows: list[Row]) -> tuple[bool, str]:
-    """OCR로 읽은 호가 열이 '위→아래로 0.25씩 내려가는' 모양인지. 하나라도 어긋나면 불일치."""
+    """완성된 호가 열(complete_ladder 결과)이 '위→아래로 0.25씩 내려가는' 모양인지."""
     if len(rows) < 5:
         return False, f"호가를 {len(rows)}줄만 읽음(5줄 미만)"
     for a, b in zip(rows, rows[1:]):
@@ -214,6 +214,38 @@ def validate_ladder(rows: list[Row]) -> tuple[bool, str]:
         if abs((a.price - b.price) - TICK) > 1e-9:
             return False, f"호가 간격 이상: {a.price:,.2f} 다음 {b.price:,.2f}"
     return True, "OK"
+
+
+def complete_ladder(raw: list[Row], y_min: int, y_max: int, *, min_read: int = 3,
+                    tol_px: float = 3.0, pitch_range: tuple[float, float] = (8.0, 80.0)
+                    ) -> tuple[list[Row], bool, str]:
+    """OCR이 일부 줄만 읽어도 된다: 읽힌 줄들이 '가격 ↔ 화면 높이' 한 직선 위에 정확히 놓이는지 확인한 뒤,
+    그 직선으로 보이는 범위의 모든 칸(0.25 간격)을 채워 돌려준다.
+    읽힌 줄이 min_read 미만이거나, 하나라도 직선에서 tol_px 넘게 벗어나면(오독·호가창 이동) 불일치."""
+    pts = sorted({r.price: r for r in raw}.values(), key=lambda r: r.y)
+    if len(pts) < min_read:
+        return [], False, f"호가 숫자를 {len(pts)}줄만 읽음({min_read}줄 미만)"
+    pitches = []
+    for a, b in zip(pts, pts[1:]):
+        ticks = (a.price - b.price) / TICK
+        if ticks <= 0 or abs(ticks - round(ticks)) > 1e-9:
+            return [], False, f"호가 순서 이상: {a.price:,.2f} 아래 {b.price:,.2f}"
+        pitches.append((b.y - a.y) / ticks)
+    pitches.sort()
+    pitch = pitches[len(pitches) // 2]
+    if not pitch_range[0] <= pitch <= pitch_range[1]:
+        return [], False, f"칸 높이 이상({pitch:.1f}px)"
+    p0, y0 = pts[0].price, pts[0].y
+    for r in pts:
+        expect = y0 + (p0 - r.price) / TICK * pitch
+        if abs(r.y - expect) > tol_px:
+            return [], False, f"{r.price:,.2f} 위치가 {r.y - expect:+.0f}px 어긋남(오독 의심)"
+    k_lo = int((y_min - y0) // pitch) - 1
+    k_hi = int((y_max - y0) // pitch) + 1
+    rows = [Row(round_tick(p0 - k * TICK), int(round(y0 + k * pitch)))
+            for k in range(k_lo, k_hi + 1) if y_min + pitch / 2 <= y0 + k * pitch <= y_max - pitch / 2 + 1]
+    ok, why = validate_ladder(rows)
+    return rows, ok, why
 
 
 def find_row(rows: list[Row], price: float) -> Row | None:
