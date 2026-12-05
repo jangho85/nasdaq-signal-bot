@@ -188,10 +188,13 @@ def beep() -> None:
 
 # ----------------------------------------------------------------------------- 비상 정지
 class KillSwitch:
-    """Ctrl+Alt+Q · 마우스를 화면 왼쪽 위 모서리로 · STOP 파일 — 셋 중 하나면 정지."""
+    """Ctrl+Alt+Q · 마우스를 화면 왼쪽 위 모서리로 · STOP 파일 — 셋 중 하나면 정지.
+    corner=False(연습 모드)면 모서리 정지는 끈다. 연습 모드는 마우스를 쓰지 않으므로
+    평소 PC 사용 중 모서리에 닿아 하루 기록이 멈추는 일을 막기 위함."""
 
-    def __init__(self, stop_file: str):
+    def __init__(self, stop_file: str, corner: bool = True):
         self.stop_file = stop_file
+        self.corner = corner
         self._ev = threading.Event()
         self.reason = ""
         threading.Thread(target=self._hotkey_loop, daemon=True).start()
@@ -216,7 +219,7 @@ class KillSwitch:
         if not self._ev.is_set():
             x, y = cursor_pos()
             vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)   # 가상 화면 왼쪽 위
-            if x <= vx + 2 and y <= vy + 2:
+            if self.corner and x <= vx + 2 and y <= vy + 2:
                 self.trip("마우스 왼쪽 위 모서리")
             elif os.path.exists(self.stop_file):
                 self.trip("STOP 파일")

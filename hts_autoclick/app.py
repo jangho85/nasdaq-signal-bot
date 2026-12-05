@@ -412,7 +412,7 @@ def run(mode: str) -> None:
     lim = core.Limits(**{k: v for k, v in cfg.get("limits", {}).items() if k in core.Limits.__dataclass_fields__})
     scr = Screen(load_json(CALIB_PATH, {}))
     feed, alert = SignalFeed(cfg), Alerter(cfg)
-    ks = win.KillSwitch(STOP_FILE)
+    ks = win.KillSwitch(STOP_FILE, corner=(mode != "practice"))   # 연습 모드는 모서리 정지 없음
     st = core.DayState(**load_json(STATE_PATH, {}))
     poll_sec = 5 if feed.token else 60
     selftest_sec = int(cfg.get("practice_selftest_sec", 30))
@@ -424,7 +424,7 @@ def run(mode: str) -> None:
         sys.exit(f"오늘은 정지 상태입니다: {st.halted_reason}  (내일 자동 해제, 또는 {STATE_PATH} 삭제)")
     if not feed.token:
         print("[주의] GITHUB_READ_TOKEN이 없어 60초마다만 신호를 읽습니다(신호 오래됨 차단에 걸리기 쉬움).")
-    alert.send(f"{'1단계 연습' if mode == 'practice' else '2단계 확인'} 모드 시작 · 비상정지 Ctrl+Alt+Q / 마우스 왼쪽 위 모서리")
+    alert.send(f"{'1단계 연습' if mode == 'practice' else '2단계 확인'} 모드 시작 · 비상정지 Ctrl+Alt+Q" + ("" if mode == "practice" else " / 마우스 왼쪽 위 모서리"))
     log("START", mode=mode, limits=asdict(lim))
 
     phase, cur, phase_t, last_selftest, last_nag = "IDLE", None, 0.0, 0.0, 0.0

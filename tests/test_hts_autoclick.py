@@ -133,5 +133,12 @@ for fn in ("win.py", "app.py", "core.py"):
     code = "\n".join(l for l in src.splitlines() if not l.strip().startswith("#"))
     check(f"no click in {fn}", not re.search(r"LEFTDOWN|RIGHTDOWN|0x0002|0x0008|double_click|left_click|SendInput|pyautogui", code))
 
+# 7) 연습 모드만 모서리 정지 끔, Ctrl+Alt+Q는 모든 모드 유지
+app_src = open(os.path.join(ROOT, "hts_autoclick", "app.py"), encoding="utf-8").read()
+win_src = open(os.path.join(ROOT, "hts_autoclick", "win.py"), encoding="utf-8").read()
+check("corner off only in practice", 'KillSwitch(STOP_FILE, corner=(mode != "practice"))' in app_src)
+check("corner check gated", "if self.corner and x <=" in win_src)
+check("hotkey not gated", "RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT" in win_src)
+
 print(f"{PASS} PASS / {FAIL} FAIL")
 sys.exit(1 if FAIL else 0)
