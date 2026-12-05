@@ -148,10 +148,12 @@ ENABLE_5M_ALERTS = _cfg_bool("ENABLE_5M_ALERTS", False)
 # 나스닥100 단일 종목 집중: 오일(CL) 자동 감시·알림 기본 OFF. 켜려면 config.json에 "ENABLE_CL_BOT": true
 ENABLE_CL_BOT = _cfg_bool("ENABLE_CL_BOT", False)
 
-# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 4종 정예
+# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 4종 정예 + 빗각(5번째)
 # 2026-12-04: daily_sr(과거 일봉 지지·저항 반등/반락)을 기본 4번째 규칙으로 승격.
-# config.json의 "H1_RULES"("prevday_break,ema20_pullback,larry" 등)로 언제든 되돌릴 수 있다.
-H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
+# 2026-12-05: 상태형 앵커 빗각(K=3,W=48,R=12)을 5번째(마지막) 규칙으로 반영 — 1년 Holdout 188회
+#   PF 2.05 · +1억 6,929만 원 · MDD -490.5pt. 앞의 4종이 먼저 판정되고, 빗각은 그 뒤에만 본다.
+# config.json의 "H1_RULES"("prevday_break,ema20_pullback,daily_sr,larry" 등)로 언제든 4종으로 되돌릴 수 있다.
+H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak")
 
 
 def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | None = None) -> frozenset[str]:
@@ -177,7 +179,7 @@ def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | No
     return picked or frozenset(default)
 
 
-H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry", "daily_sr")
+H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak")
 H1_RULES = _cfg_rules("H1_RULES", H1_DEFAULT_RULES, allowed=H1_RULE_ORDER)
 
 # 1H 보호 수치 (TR90/40): +35pt 본절(진입±5pt) · +90pt부터 고점∓40pt 추적.
@@ -186,6 +188,13 @@ H1_BE_TRIGGER_PTS = 35.0   # 본절 이동 발동 수익폭
 H1_BE_LOCK_PTS = 5.0       # 본절 손절선 = 진입가 ±5pt
 H1_TRAIL_START_PTS = 90.0  # 추적 손절 발동 수익폭
 H1_TRAIL_GAP_PTS = 40.0    # 추적 손절 거리 = 고점∓40pt
+# 1H 빗각(bitgak) 전용 보호 수치 (2026-12-05 · 백테스트 150,70,50과 같은 값)
+#   +50pt 본절(진입±5) · +150pt부터 peak∓70 추적 · 01:00 정리 없이 손절 예약만 걸고 오버나잇 유지
+BITGAK_BE_TRIGGER_PTS = 50.0
+BITGAK_BE_LOCK_PTS = 5.0
+BITGAK_TRAIL_START_PTS = 150.0
+BITGAK_TRAIL_GAP_PTS = 70.0
+BITGAK_MOVE_HOURS = (23, 0)   # 손절선을 옮길 수 있는 창구 봉(23시봉·00시봉)의 KST 시각
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================
@@ -1375,6 +1384,112 @@ def h1_trendline_blocks(direction: str, tl: dict) -> bool:
            (direction == "SHORT" and bool(tl.get("above_dntl")))
 
 
+# ── 1H 상태형 앵커 빗각 진입 규칙 (K=3, W=48, R=12 · 2026-12-05 정식 반영) ─────────────
+# 2026-12-05 1년 실차트 Holdout: 4종 대비 188회(빗각 57회) · PF 2.05 · +1억 6,929만 원 ·
+# 전반 +8,508만/후반 +8,421만 · MDD -490.5pt(기준 -327.0pt의 1.5배 이내).
+#  - 확정 피벗: 좌우 K봉 (j + K <= i 인 피벗만 사용 → 무리페인팅 없음)
+#  - 앵커 2개: 최근 W봉 안 확정 피벗 중 가장 높은(낮은) A + A+6봉 이후 기울기가 가장 완만한 B
+#  - 신선도 R봉: 최근 R봉 안에 종가가 선을 돌파(이탈)했고, 판정 봉 종가도 아직 선 밖일 때만 유효
+# 백테스트(tests/backtest_h1_rules.py)가 이 함수들을 그대로 가져다 쓴다(단일 소스).
+BITGAK_K = 3      # 피벗 확정 좌우 봉 수
+BITGAK_W = 48     # 앵커를 찾는 최근 봉 수
+BITGAK_R = 12     # 돌파·이탈 후 유효 봉 수(신선도)
+BITGAK_ANCHOR_GAP = 6   # 첫 앵커 A 에서 이만큼 지난 확정 피벗만 두 번째 앵커 B 후보
+
+
+def bitgak_pivots(bars: list[dict], k: int = BITGAK_K, i: int | None = None) -> tuple[list[int], list[int]]:
+    """(저점 피벗 index, 고점 피벗 index) — i 번 마감 봉 시점에 확정된 것만.
+
+    피벗 j 는 좌우 k봉(총 2k+1봉) 중 최저(최고)이고, 오른쪽 k봉이 이미 마감돼야(j + k <= i) 확정이다.
+    동률은 피벗으로 인정한다(백테스트 하네스와 같은 규칙).
+    """
+    n = len(bars)
+    if i is None:
+        i = n - 1
+    if k < 1 or i < 2 * k:
+        return [], []
+    lo = [float(b["low"]) for b in bars]
+    hi = [float(b["high"]) for b in bars]
+    lows = [j for j in range(k, i - k + 1) if lo[j] == min(lo[j - k:j + k + 1])]
+    highs = [j for j in range(k, i - k + 1) if hi[j] == max(hi[j - k:j + k + 1])]
+    return lows, highs
+
+
+def bitgak_line(bars: list[dict], i: int, kind: str, k: int = BITGAK_K, w: int = BITGAK_W,
+                pivots: tuple[list[int], list[int]] | None = None,
+                anchor_gap: int = BITGAK_ANCHOR_GAP):
+    """i 봉 시점의 앵커 빗각 연장함수 f(m) 또는 None (kind: "down" 하락선 / "up" 상승선).
+
+    kind="down": 최근 w봉 확정 고점 중 가장 높은 A 에서, A+anchor_gap 이후 고점 B 중 기울기가 가장
+    완만한(위쪽) 점으로 그은 하락선(그 사이 고점들 위). kind="up" 은 저점으로 같은 방식의 상승선.
+    """
+    lows, highs = pivots if pivots is not None else bitgak_pivots(bars, k, i)
+    pivs = highs if kind == "down" else lows
+    key = "high" if kind == "down" else "low"
+    ps = [j for j in pivs if i - w <= j <= i - k]
+    if len(ps) < 2:
+        return None
+    arr = lambda j: float(bars[j][key])  # noqa: E731
+    a = max(ps, key=arr) if kind == "down" else min(ps, key=arr)
+    after = [j for j in ps if j >= a + anchor_gap]
+    if not after:
+        return None
+    slope_of = lambda j: (arr(j) - arr(a)) / float(j - a)  # noqa: E731
+    b = max(after, key=slope_of) if kind == "down" else min(after, key=slope_of)
+    slope = slope_of(b)
+    if (kind == "down" and slope >= 0) or (kind == "up" and slope <= 0):
+        return None
+    return lambda m: arr(a) + slope * float(m - a)
+
+
+def bitgak_signal(bars: list[dict], i: int | None = None, k: int = BITGAK_K, w: int = BITGAK_W,
+                  r: int = BITGAK_R, pivots: tuple[list[int], list[int]] | None = None) -> str | None:
+    """상태형 앵커 빗각 진입 — 하락선 돌파+선 위 유지 = LONG, 상승선 이탈+선 아래 유지 = SHORT.
+
+    최근 r봉 안에서 종가가 선을 넘은 적이 있고, 판정 봉(i) 종가도 아직 선 밖에 있어야 한다.
+    과거·현재 마감 봉만 본다(리페인팅 없음). pivots 를 미리 계산해 넘기면 재계산을 건너뛴다
+    (백테스트 하네스가 전체 봉 기준 피벗을 캐시해 넘긴다 — 미래 피벗은 bitgak_line 이 걸러낸다).
+    """
+    n = len(bars)
+    if i is None:
+        i = n - 1
+    if i < 2 * k + 1:
+        return None
+    c = float(bars[i]["close"])
+    if pivots is None:
+        pivots = bitgak_pivots(bars, k, i)
+    for kind, side in (("down", "LONG"), ("up", "SHORT")):
+        for m in range(i, max(i - r, 1), -1):
+            f = bitgak_line(bars, m, kind, k, w, pivots)
+            if f is None:
+                continue
+            cm, cp = float(bars[m]["close"]), float(bars[m - 1]["close"])
+            crossed = (cm > f(m) and cp <= f(m - 1)) if side == "LONG" else (cm < f(m) and cp >= f(m - 1))
+            if crossed:
+                if (c > f(i)) if side == "LONG" else (c < f(i)):
+                    return side
+                break
+    return None
+
+
+def bitgak_protect_sl(side: str, entry: float, peak: float, act: float = BITGAK_TRAIL_START_PTS,
+                      dist: float = BITGAK_TRAIL_GAP_PTS, be: float = BITGAK_BE_TRIGGER_PTS,
+                      lock: float = BITGAK_BE_LOCK_PTS) -> float | None:
+    """빗각 전용 보호 손절선 — 수익(peak 기준) 150pt↑ = peak∓70, 50pt↑ = 본절(진입±5), 아니면 None."""
+    sgn = 1.0 if side == "LONG" else -1.0
+    gain = (float(peak) - float(entry)) * sgn
+    if gain >= act:
+        return round_tick(float(peak) - dist * sgn)
+    if gain >= be:
+        return round_tick(float(entry) + lock * sgn)
+    return None
+
+
+def h1_bitgak_can_move(now_kst: datetime) -> bool:
+    """빗각 전용 손절선 이동 창구(23시봉·00시봉)인지 — 그 밖에는 손절선을 고정한다."""
+    return now_kst.hour in BITGAK_MOVE_HOURS
+
+
 def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, sl_pts_1h: float, state: dict,
                            rule: str = "") -> str:
     """1시간봉 진입 알림 문구 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용).
@@ -1389,7 +1504,14 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
     grade = grade_1h.replace("(길게 추천)", " → 길게 추천").replace("(짧게 추천)", " → 짧게 추천")
     sub = grade + (f" · {rule_kr(rule)}" if rule else "")
     ext = "고점" if sgn > 0 else "저점"
-    gap = f"-{H1_TRAIL_GAP_PTS:.0f}pt" if sgn > 0 else f"+{H1_TRAIL_GAP_PTS:.0f}pt"
+    # 빗각(bitgak) 거래는 전용 보호 수치(50/150/70)를 쓰고, 01:00 정리 없이 오버나잇 유지한다.
+    if rule == "bitgak":
+        be_trig, be_lock, tr_start, tr_gap = BITGAK_BE_TRIGGER_PTS, BITGAK_BE_LOCK_PTS, BITGAK_TRAIL_START_PTS, BITGAK_TRAIL_GAP_PTS
+        overnight = "🌙 오버나잇: 01:00 정리 없음 — 손절 예약만 걸고 유지 (손절선은 23시·00시 봉에서만 이동)\n"
+    else:
+        be_trig, be_lock, tr_start, tr_gap = H1_BE_TRIGGER_PTS, H1_BE_LOCK_PTS, H1_TRAIL_START_PTS, H1_TRAIL_GAP_PTS
+        overnight = ""
+    gap = f"-{tr_gap:.0f}pt" if sgn > 0 else f"+{tr_gap:.0f}pt"
     return (
         f"{badge} 진입 · 1시간봉 (NQ 1계약)\n"
         f"{sub}\n"
@@ -1397,8 +1519,9 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
         f"▶ 진입 {px(entry)}\n"
         f"✖ 손절 {px(sl)} (-{int(sl_pts_1h)}pt)\n"
         f"{MSG_DIV}\n"
-        f"🔒 본절(+{H1_BE_TRIGGER_PTS:.0f}pt): {rel(H1_BE_TRIGGER_PTS)} 닿으면 손절 → {rel(H1_BE_LOCK_PTS)}\n"
-        f"📈 추적(+{H1_TRAIL_START_PTS:.0f}pt): {rel(H1_TRAIL_START_PTS)}부터 {ext} {gap}\n"
+        f"🔒 본절(+{be_trig:.0f}pt): {rel(be_trig)} 닿으면 손절 → {rel(be_lock)}\n"
+        f"📈 추적(+{tr_start:.0f}pt): {rel(tr_start)}부터 {ext} {gap}\n"
+        f"{overnight}"
         f"🎯 목표: {rel(50.0)} (짧게) · {rel(150.0)} (길게)\n"
         f"{MSG_DIV}\n"
         f"{need_margin_line(sl_pts_1h)}\n"
@@ -1407,17 +1530,18 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
 
 
 def build_1h_sl_move_message(kind: str, dr: str, entry: float, prev_sl: float, new_sl: float,
-                             extreme: float, state: dict) -> str:
+                             extreme: float, state: dict, trigger_pts: float | None = None) -> str:
     """1H 손절선 이동 알림 (kind: "be" 본절 / "trail" 추적) — 표시 전용.
 
     HTS에서 할 일(이전 손절 → 새 손절)과 확보된 손익(원화 먼저)을 한눈에 보이게 한다.
+    trigger_pts: 본절 발동 수익폭 표시값(빗각 거래는 +50pt, 4종은 +35pt).
     """
     px = lambda p: fmt_px(to_hts(p, state))
     sgn = 1.0 if dr == "LONG" else -1.0
     locked = round_tick(sgn * (new_sl - entry))
     if kind == "be":
         head = f"🛡️ 본절 이동 · 1시간봉 {side_badge(dr)}"
-        sub = f"진입 {px(entry)} → +{H1_BE_TRIGGER_PTS:.0f}pt 도달"
+        sub = f"진입 {px(entry)} → +{float(trigger_pts if trigger_pts is not None else H1_BE_TRIGGER_PTS):.0f}pt 도달"
     else:
         head = f"{'📈' if dr == 'LONG' else '📉'} 추적 손절 {'올림' if dr == 'LONG' else '내림'} · 1시간봉 {side_badge(dr)}"
         sub = f"진입 {px(entry)} · {'고점' if dr == 'LONG' else '저점'} {px(extreme)} ({fmt_pts(sgn * (extreme - entry))}pt)"
@@ -1582,9 +1706,18 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
+        # 빗각(bitgak) 거래는 전용 보호 수치(50/150/70)와 창구(23시·00시) 제한·오버나잇 유지를 쓴다.
+        # 기존 4종 거래는 아래 수치·조건이 그대로(TR90/40 · 본절 +35 · 01:00 정리).
+        is_bitgak = sig1h.get("rule") == "bitgak"
+        be_trig = BITGAK_BE_TRIGGER_PTS if is_bitgak else H1_BE_TRIGGER_PTS
+        be_lock = BITGAK_BE_LOCK_PTS if is_bitgak else H1_BE_LOCK_PTS
+        tr_start = BITGAK_TRAIL_START_PTS if is_bitgak else H1_TRAIL_START_PTS
+        tr_gap = BITGAK_TRAIL_GAP_PTS if is_bitgak else H1_TRAIL_GAP_PTS
+        can_move = (not is_bitgak) or h1_bitgak_can_move(now_kst)
         # 01:00~07:59 내내 봇이 꺼져 있었으면 미보호 포지션이 그대로 남는다 →
         # 소급 청산·기록은 하지 않되 HTS 확인 경고를 세션당 1회 보낸다(포지션 추적은 계속).
-        if h1_missed_at01_warn_due(now_kst, sig1h, state):
+        # 빗각 거래는 오버나잇 보유가 정상이므로 이 경고 대상이 아니다.
+        if (not is_bitgak) and h1_missed_at01_warn_due(now_kst, sig1h, state):
             warn_missed_1h_at01(now_kst, sig1h, state)
         # 현재가·직전 확인 이후 1분봉 고저를 1회 수집으로 함께 구한다(기존 2회 순차 호출 병합)
         cur_p, ext_hi, ext_lo = _live_price_and_range(float(sig1h.get("last_chk", time.time() - 60.0)))
@@ -1595,7 +1728,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         old_sl = float(sig1h["sl"])
         last_notified_sl = float(sig1h.get("last_notified_sl", old_sl))
         # 표시용: 사용자가 HTS에 마지막으로 걸어 둔 손절(본절 알림 후면 본절가) — 판정에는 쓰지 않음
-        _be_px = round_tick(entry + H1_BE_LOCK_PTS) if sig1h["dir"] == "LONG" else round_tick(entry - H1_BE_LOCK_PTS)
+        _be_px = round_tick(entry + be_lock) if sig1h["dir"] == "LONG" else round_tick(entry - be_lock)
         _told_sl = last_notified_sl
         if sig1h.get("be_notified"):
             _told_sl = max(_told_sl, _be_px) if sig1h["dir"] == "LONG" else min(_told_sl, _be_px)
@@ -1604,20 +1737,21 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if dr == "LONG":
             sig1h["peak"] = max(old_peak, cur_p, ext_hi if ext_hi is not None else cur_p)
             gain = sig1h["peak"] - entry
-            if gain >= H1_TRAIL_START_PTS:
-                new_sl = max(old_sl, round_tick(sig1h["peak"] - H1_TRAIL_GAP_PTS))
+            if can_move and gain >= tr_start:
+                new_sl = max(old_sl, round_tick(sig1h["peak"] - tr_gap))
                 if new_sl > old_sl:
                     sig1h["sl"] = new_sl
                     if new_sl - last_notified_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
-            elif gain >= H1_BE_TRIGGER_PTS:
-                be_sl = round_tick(entry + H1_BE_LOCK_PTS)
+            elif can_move and gain >= be_trig:
+                be_sl = round_tick(entry + be_lock)
                 if be_sl > old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state), state)
+                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state,
+                                                               trigger_pts=be_trig), state)
             _w = ext_lo is not None and ext_lo <= old_sl
             hit = cur_p <= float(sig1h["sl"]) or _w
             if _w and cur_p > old_sl:
@@ -1625,20 +1759,21 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         else:
             sig1h["peak"] = min(old_peak, cur_p, ext_lo if ext_lo is not None else cur_p)
             gain = entry - sig1h["peak"]
-            if gain >= H1_TRAIL_START_PTS:
-                new_sl = min(old_sl, round_tick(sig1h["peak"] + H1_TRAIL_GAP_PTS))
+            if can_move and gain >= tr_start:
+                new_sl = min(old_sl, round_tick(sig1h["peak"] + tr_gap))
                 if new_sl < old_sl:
                     sig1h["sl"] = new_sl
                     if last_notified_sl - new_sl >= 10.0:
                         sig1h["last_notified_sl"] = new_sl
                         send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
-            elif gain >= H1_BE_TRIGGER_PTS:
-                be_sl = round_tick(entry - H1_BE_LOCK_PTS)
+            elif can_move and gain >= be_trig:
+                be_sl = round_tick(entry - be_lock)
                 if be_sl < old_sl:
                     sig1h["sl"] = be_sl
                     if not sig1h.get("be_notified", False):
                         sig1h["be_notified"] = True
-                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state), state)
+                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state,
+                                                               trigger_pts=be_trig), state)
             _w = ext_hi is not None and ext_hi >= old_sl
             hit = cur_p >= float(sig1h["sl"]) or _w
             if _w and cur_p < old_sl:
@@ -1650,8 +1785,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                             note=f"rule={sig1h.get('rule', 'unknown')}")
             send_reliable(build_1h_exit_message(dr, entry, cur_p, pnl_pts, state), state)
             state["active_1h_signal"] = None
-        elif h1_at01_cleanup_due(now_kst, sig1h, state):
+        elif (not is_bitgak) and h1_at01_cleanup_due(now_kst, sig1h, state):
             # C안: 01:00까지 본절·추적 보호가 없던 1H 포지션은 세션당 1회 정리 알림 + 기록
+            # (빗각 거래는 01:00 정리 없이 손절 예약만 걸고 오버나잇 유지)
             close_unprotected_1h_at01(now_kst, sig1h, cur_p, state)   # 상태 저장 포함
             return
         else:
@@ -1903,6 +2039,14 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             sig_dir = "SHORT"
             reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 숏"
             rule_1h = "larry"
+    # 5번째(마지막) 규칙 — 상태형 앵커 빗각(K=3, W=48, R=12). 앞의 4종이 먼저다.
+    if sig_dir is None and "bitgak" in H1_RULES:
+        _bg_dir = bitgak_signal(bars)
+        if _bg_dir:
+            sig_dir = _bg_dir
+            reason_1h = ("📐 상태형 앵커 빗각 — 하락 빗각 돌파 후 선 위 유지" if _bg_dir == "LONG"
+                         else "📐 상태형 앵커 빗각 — 상승 빗각 이탈 후 선 아래 유지")
+            rule_1h = "bitgak"
     if not sig_dir:
         return
 
@@ -2874,6 +3018,7 @@ H1_RULE_KR = {
     "ema20_pullback": "EMA20 눌림",
     "daily_sr": "일봉 지지·저항",
     "larry": "래리 돌파",
+    "bitgak": "빗각 돌파",
 }
 
 
