@@ -41,6 +41,9 @@
 
 - **1H 정예 4종** — `prevday_break` · `ema20_pullback` · `daily_sr`(과거 일봉 주요 지지·저항 반등/반락) · `larry`.
   판정 순서·개별 ON/OFF는 그대로이고 `config.json`의 `H1_RULES`(예: `"prevday_break,ema20_pullback,larry"`)로 3종으로 되돌릴 수 있습니다.
+- **1H 빗각(bitgak) 5번째 규칙 (2026-12-05)** — 상태형 앵커 빗각 `K=3, W=48, R=12`를 마지막 순위로 판정합니다(`prevday_break → ema20_pullback → daily_sr → larry → bitgak`). 하락 빗각 돌파 후 선 위 유지 = 롱, 상승 빗각 이탈 후 선 아래 유지 = 숏, 최근 12봉 안 돌파만 유효합니다.
+  빗각 거래만 전용 청산을 씁니다 — `+50pt` 본절(진입±5pt) · `+150pt`부터 고점∓70pt 추적 · `01:00` 미보호 정리 없이 손절 예약만 걸고 오버나잇. 기존 4종의 `TR90/40`·`+35pt` 본절·`01:00` 정리는 그대로입니다.
+  되돌리려면 `config.json`의 `H1_RULES`에 `bitgak`을 빼면 됩니다. 검증: `python3 tests/test_h1_bitgak_live.py`
 - **TR90/40 추적** — 본절 `+35pt`(진입±5pt) 유지, 추적은 **`+90pt`부터 고점∓40pt**(기존 `+80pt`/∓35pt).
 - **모의투자 신규 2트랙**(텔레그램 알림 없음 · `paper_trades.csv` 기록만) — `fhb_long`(ET 첫 1시간 고점 돌파 롱) · `noise_area`(최근 14거래일 시간대별 노이즈 밴드 돌파). 기존 행은 `strategy`가 `5m`/`1h`로 채워집니다.
   · `fhb_long`은 **원형대로 수집**합니다(ET 10:30~16:00 진입 · 16:00 ET 청산). 실전 C안의 01:00 KST 제약은 진입·청산을 막지 않고 `at01`·`at01_pnl_pt`·`at01_at` 컬럼에 그 시점 보호 여부·손익을 남겨, 나중에 '01:00 제약'과 '원형'을 둘 다 계산할 수 있습니다.

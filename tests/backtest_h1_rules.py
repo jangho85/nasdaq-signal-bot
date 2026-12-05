@@ -47,11 +47,11 @@ RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry")
 # 1H 빗각 역추세 차단 필터 (실전 bot.h1_trendline_state 와 같은 함수를 그대로 쓴다).
 # False 로 두면 차단 전(현행 4종) 성적을 그대로 재현할 수 있다.
 TRENDLINE_FILTER = True
-# [빗각 추세 — 백테스트 전용, 실전 미반영] `--bitgak` 를 줄 때만 켠다. None 이면 기존과 완전히 같다.
+# [빗각 추세 — 2026-12-05 실전 반영(K=3, W=48, R=12)] `--bitgak` 를 줄 때만 표에 켠다. None 이면 기존 4종과 같다.
 #   k: 스윙 피벗 좌우 봉 수(확정은 j+k 봉 이후), w: 앵커를 찾는 최근 봉 수, r: 돌파·이탈 후 유효 봉 수
 #   exit: 빗각 거래 전용 청산 (시작pt, 간격pt, 본절트리거pt) 또는 None(= 4종과 같은 TR90/40·C안)
 BITGAK = None
-BITGAK_DEFAULT = {"k": 3, "w": 48, "r": 24, "exit": (150.0, 70.0, 50.0)}
+BITGAK_DEFAULT = {"k": 3, "w": 48, "r": 12, "exit": (150.0, 70.0, 50.0)}
 
 
 def load_csv(path):
@@ -246,64 +246,36 @@ def _window_view(bars, i):
 
 
 def _bitgak_pivots(bars, ctx, k):
-    """스윙 저점·고점 index. 피벗 j 는 j+k 봉이 마감돼야 확정되므로 호출 측은 j <= i-k 만 쓴다."""
+    """스윙 저점·고점 index (실전 bot.bitgak_pivots 와 같은 함수·같은 규칙 = 단일 소스).
+
+    피벗 j 는 j+k 봉이 마감돼야 확정되므로 호출 측은 j <= i-k 만 쓴다.
+    """
     key = ("bitgak_piv", k)
     if key not in ctx:
-        lo = [b["low"] for b in bars]
-        hi = [b["high"] for b in bars]
-        n = len(bars)
-        ctx[key] = ([j for j in range(k, n - k) if lo[j] == min(lo[j - k:j + k + 1])],
-                    [j for j in range(k, n - k) if hi[j] == max(hi[j - k:j + k + 1])])
+        ctx[key] = bot.bitgak_pivots(bars, k, len(bars) - 1)
     return ctx[key]
 
 
 def _bitgak_line(bars, ctx, i, kind):
-    """i 봉 시점의 앵커 빗각 -> f(m) 또는 None.
-
-    kind="down": 최근 w봉의 확정 스윙 고점 중 가장 높은 A 에서, A+6봉 이후 고점 B 중 기울기가 가장 완만한(위쪽) 점으로
-    그은 하락선(모든 고점 위). kind="up": 가장 낮은 저점 A 에서 같은 방식으로 그은 상승선(모든 저점 아래).
-    """
-    k, w = BITGAK["k"], BITGAK["w"]
-    pl, ph = _bitgak_pivots(bars, ctx, k)
-    pivs, key = (ph, "high") if kind == "down" else (pl, "low")
-    ps = pivs[bisect.bisect_left(pivs, i - w):bisect.bisect_right(pivs, i - k)]
-    if len(ps) < 2:
-        return None
-    arr = lambda j: bars[j][key]  # noqa: E731
-    a = max(ps, key=arr) if kind == "down" else min(ps, key=arr)
-    after = [j for j in ps if j >= a + 6]
-    if not after:
-        return None
-    slope_of = lambda j: (arr(j) - arr(a)) / (j - a)  # noqa: E731
-    b = max(after, key=slope_of) if kind == "down" else min(after, key=slope_of)
-    sl = slope_of(b)
-    if (kind == "down" and sl >= 0) or (kind == "up" and sl <= 0):
-        return None
-    return lambda m: arr(a) + sl * (m - a)
+    """i 봉 시점의 앵커 빗각 -> f(m) 또는 None (실전 bot.bitgak_line 과 같은 함수 = 단일 소스)."""
+    return bot.bitgak_line(bars, i, kind, BITGAK["k"], BITGAK["w"], pivots=_bitgak_pivots(bars, ctx, BITGAK["k"]))
 
 
 def bitgak_signal(bars, ctx, i):
-    """상태형 빗각: 최근 r봉 안에 종가가 하락선을 돌파(상승선을 이탈)했고, i 봉 종가도 아직 선 밖이면 LONG(SHORT)."""
-    c = bars[i]["close"]
-    for kind, side in (("down", "LONG"), ("up", "SHORT")):
-        for m in range(i, max(i - BITGAK["r"], 1), -1):
-            f = _bitgak_line(bars, ctx, m, kind)
-            if f is None:
-                continue
-            cm, cp = bars[m]["close"], bars[m - 1]["close"]
-            crossed = (cm > f(m) and cp <= f(m - 1)) if side == "LONG" else (cm < f(m) and cp >= f(m - 1))
-            if crossed:
-                if (c > f(i)) if side == "LONG" else (c < f(i)):
-                    return side
-                break
-    return None
+    """상태형 빗각: 최근 r봉 안에 종가가 하락선을 돌파(상승선을 이탈)했고, i 봉 종가도 아직 선 밖이면 LONG(SHORT).
+
+    실전 bot.bitgak_signal 과 같은 함수(단일 소스) — 피벗만 ctx 에 캐시해 넘긴다.
+    """
+    return bot.bitgak_signal(bars, i, BITGAK["k"], BITGAK["w"], BITGAK["r"],
+                             pivots=_bitgak_pivots(bars, ctx, BITGAK["k"]))
 
 
 def run_exit_bitgak(bars, i0, side, entry, sl, pre=None):
     """빗각 거래 전용 청산: 손절선은 창구 봉(23시·00시봉)에서만 옮긴다(창구 밖 고정 = 실전 조건).
 
     수익(peak 기준)이 be 이상이면 본절(entry±5), act 이상이면 peak∓dist. 01:00 정리(at01)는 적용하지 않는다
-    (손절 예약을 걸어 둔 채 오버나잇 보유). 같은 봉 안에서는 손절 먼저.
+    (손절 예약을 걸어 둔 채 오버나잇 보유). 같은 봉 안에서는 손절 먼저. 보호선 계산은 실전
+    bot.bitgak_protect_sl 과 같은 함수를 쓴다(단일 소스).
     """
     act, dist, be = BITGAK["exit"]
     sgn = 1 if side == "LONG" else -1
@@ -327,10 +299,8 @@ def run_exit_bitgak(bars, i0, side, entry, sl, pre=None):
             return i, r
         if bars[i]["dt"].hour not in (23, 0):
             continue
-        gain = (st["peak"] - entry) * sgn
-        ns = (st["peak"] - dist * sgn) if gain >= act else (entry + 5 * sgn if gain >= be else None)
+        ns = bot.bitgak_protect_sl(side, entry, st["peak"], act, dist, be, 5.0)
         if ns is not None:
-            ns = bot.round_tick(ns)
             st["sl"] = max(st["sl"], ns) if side == "LONG" else min(st["sl"], ns)
     last = bars[-1]["close"]
     return len(bars) - 1, (last - entry) * sgn
@@ -461,8 +431,12 @@ def stats(trades):
 
 
 def combos():
-    """기준 = 실전 기본 규칙(bot.H1_RULES, config.json 반영). 빼기·더하기 조합은 기준 기준으로 만든다."""
-    base = frozenset(bot.H1_RULES)
+    """기준 = 실전 기본 규칙(bot.H1_RULES, config.json 반영) 중 이 하네스가 지원하는 규칙.
+
+    2026-12-05부터 실전 기본은 5종(H1 4종 + 빗각)이다. 빗각은 `--bitgak` 로 켜야 RULE_ORDER 에 들어오므로,
+    끈 상태의 기준은 4종(= 빗각 제외)이다.
+    """
+    base = frozenset(r for r in bot.H1_RULES if r in RULE_ORDER)
     num = iter("②③④⑤⑥⑦⑧")
     names = " · ".join(r for r in RULE_ORDER if r in base)
     rows = [(f"① 실전 기본 {len(base)}종(기준: {names})", base)]
@@ -521,6 +495,8 @@ def run(bars, lower, lo, hi, freeze_after_01=False, tp_pts=None, weekly_limit=Fa
     lines = [f"구간: {lo:%Y-%m-%d} ~ {hi:%Y-%m-%d} · 봉 {i_to - i_from}개 (워밍업 포함 전체 {len(bars)}개)"]
     if lower is None:
         lines.append("※ 하위 봉(--lower) 없음: 23:30 판정이 필요한 22시봉 판정은 모든 조합에서 제외했습니다.")
+    if "bitgak" in bot.H1_RULES and BITGAK is None:
+        lines.append("※ 빗각은 실전 기본 5번째 규칙입니다. 이 실행에서는 `--bitgak 3,48,12` 로 켜야 포함됩니다.")
     if freeze_after_01 or tp_pts is not None or weekly_limit or at01 or trail:
         lines.append(f"※ 현실 제약 모드: freeze_after_01={freeze_after_01}, tp_pts={tp_pts}, weekly_limit={weekly_limit}, "
                      f"at01={at01}, trail={trail}")
@@ -627,8 +603,8 @@ def main(argv=None):
     ap.add_argument("--exit-at-01", action="store_true", help="01:00(00시봉 종가)에 무조건 청산. 00시봉 판정 제외")
     ap.add_argument("--trail", help="증권사 서버 측 1단계 트레일링 'ACT,DIST'(pt). 예: 90,40")
     ap.add_argument("--split-at01", action="store_true", help="진단: --freeze-after-01 거래를 01:00 시점 보호/미보호/00시봉 진입 3그룹으로 나눠 출력")
-    ap.add_argument("--bitgak", nargs="?", const="3,48,24", metavar="K,W,R",
-                    help="[백테스트 전용] 상태형 앵커 빗각 규칙을 마지막 순위로 추가한 조합을 표에 넣는다. 기본 3,48,24")
+    ap.add_argument("--bitgak", nargs="?", const="3,48,12", metavar="K,W,R",
+                    help="[백테스트 전용] 상태형 앵커 빗각 규칙을 마지막 순위로 추가한 조합을 표에 넣는다. 기본 3,48,12(실전 값)")
     ap.add_argument("--bitgak-exit", default="150,70,50", metavar="ACT,DIST,BE",
                     help="빗각 거래 전용 청산(창구 봉에서만 이동). 'base' 면 4종과 같은 TR90/40·C안. 기본 150,70,50")
     args = ap.parse_args(argv)

@@ -126,7 +126,9 @@ def _live_cfg() -> dict:
     """
     try:
         live = _import_live()
-        rules = tuple(r for r in live.H1_RULE_ORDER if r in live.H1_RULES)
+        # 모의가 실제로 판정하는 규칙(paper H1_RULE_ORDER ∩ 실전 H1_RULES)만 싣는다.
+        # 2026-12-05 실전에 추가된 빗각(bitgak)은 전용 청산(50/150/70·오버나잇)이 필요해 모의 수집에서는 뺀다.
+        rules = tuple(r for r in H1_RULE_ORDER if r in live.H1_RULES)
         return {
             "rules": rules or H1_DEFAULT_RULES,
             "window": tuple(live.H1_ENTRY_WINDOW),

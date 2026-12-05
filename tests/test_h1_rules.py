@@ -25,11 +25,11 @@ KST = bot.KST
 
 def test_cfg_rules():
     print("\n[1] H1_RULES 기본값 · _cfg_rules 파싱")
-    check("기본 H1_RULES = 4종 정예 (daily_sr 포함)",
-          set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry", "daily_sr"} and len(bot.H1_RULES) == 4,
+    check("기본 H1_RULES = 정예 4종 + 빗각(5번째, daily_sr 포함)",
+          set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"} and len(bot.H1_RULES) == 5,
           str(bot.H1_RULES))
-    check("H1_DEFAULT_RULES 순서 = prevday → ema20 → larry → daily_sr",
-          tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "ema20_pullback", "larry", "daily_sr"),
+    check("H1_DEFAULT_RULES 순서 = prevday → ema20 → larry → daily_sr → bitgak(마지막)",
+          tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"),
           str(bot.H1_DEFAULT_RULES))
     saved = dict(bot._CFG)
     env_saved = os.environ.pop("H1_RULES_T", None)
@@ -170,7 +170,8 @@ def test_backtest():
     rows = [l for l in main_tbl.splitlines() if l.startswith("| ") and ("제외" in l or "기준" in l or "단독" in l or "추가" in l)]
     n_combo = len(bt.combos())
     check("조합 표 행 수 = combos() 수", len(rows) == n_combo, f"{len(rows)}행 / {n_combo}")
-    check("기준(①) = 실전 기본 규칙(H1_RULES)", bt.combos()[0][1] == frozenset(bt.bot.H1_RULES), str(bt.combos()[0]))
+    check("기준(①) = 실전 기본 규칙 중 하네스가 지원하는 규칙",
+          bt.combos()[0][1] == frozenset(bt.bot.H1_RULES) & frozenset(bt.RULE_ORDER), str(bt.combos()[0]))
     check("전반 구간 규칙별 기여 표 출력", "전반 구간만" in out)
     half_tbl = out.split("[전반·후반 일관성")[-1] if "[전반·후반 일관성" in out else ""
     check("전반·후반 일관성 표 행 수 = combos() 수", sum(1 for l in half_tbl.splitlines() if l.startswith("| ") and "원 |" in l) == n_combo, half_tbl[:300])
