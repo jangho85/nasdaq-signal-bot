@@ -24,6 +24,7 @@
 | `DAILY_LOSS_LIMIT_KRW` | 1500000 | 하루 실현손실이 이 금액을 넘으면 경보 + 당일 신규 진입 잠금 |
 | `WEEKLY_LOSS_LIMIT_KRW` | 3000000 | 이번 주 실현손실이 이 금액을 넘으면 경보 + 주간 신규 진입 잠금 |
 | `ENABLE_5M_ALERTS` | false | 5분봉 단타 진입 알림 ON/OFF. 기본 OFF = 1H·1D·1W 고승률 신호만 발송(보유 중인 5분봉 포지션은 청산까지 추적) |
+| `ENABLE_1H_SL_MOVE_ALERTS` | false | 1H 중간 손절선 이동(본절·추적) 알림 ON/OFF. 기본 OFF = 이동 알림 없이 **청산 알림만** 받고, 손절선 이동·내부 추적(`sl`·`peak`·매매일지)은 그대로 |
 | `INDICATOR_ENGINE` | auto | `auto`(NumPy 있으면 가속) / `python`(순수 파이썬 강제) |
 | `UPGRADES` | - | 기존 전략 플래그(momentum_short_limit 만 기본 ON) |
 
@@ -55,6 +56,12 @@
   · `fhb_long`은 **원형대로 수집**합니다(ET 10:30~16:00 진입 · 16:00 ET 청산). 실전 C안의 01:00 KST 제약은 진입·청산을 막지 않고 `at01`·`at01_pnl_pt`·`at01_at` 컬럼에 그 시점 보호 여부·손익을 남겨, 나중에 '01:00 제약'과 '원형'을 둘 다 계산할 수 있습니다.
   · `noise_area` 밴드는 상단 `max(오늘 시가, 전일 RTH 종가)+σ` · 하단 `min(오늘 시가, 전일 RTH 종가)-σ`이고 σ 표본은 `|slot 종가 - 그날 시가|`입니다.
 - 검증: `python3 tests/test_h1_4rules_tr90.py` · `python3 tests/test_paper_strategies.py` · `python3 tests/test_paper_sync.py`
+
+## 1H 알림 간소화 (2026-12-06 · 재호님 요청)
+
+- **진입 알림 = 진입가 + 목표가만.** 1시간봉 진입은 방향·기법명, `▶ 진입: HTS 가격`, `🎯 1차 목표(+50pt)`, `🎯 2차 목표`(추세형 3종 `+200pt` · 빗각 `+150pt` · daily_sr 등 `+90pt`), 필요 여유폭 한 줄로 끝납니다. 손절·본절·추적 문구는 빼고 손절은 직접 걸 수 있게 했습니다.
+- **중간 손절 올림 알림 기본 OFF** — 본절·추적 이동 알림은 `ENABLE_1H_SL_MOVE_ALERTS`(기본 `false`)로 꺼져 있고, 청산 알림(`🔔 청산 · 1시간봉` 3줄: 진입→청산 가격 + 원화 순손익)은 그대로 나갑니다. 손절선 이동·내부 추적·모의 일지 기록은 스위치와 무관하게 동일합니다.
+- 검증: `python3 tests/test_alert_format.py` (기본 OFF에서 이동 알림 0건·청산 알림 1건, 스위치 ON에서 기존 문구 복원)
 
 ## 시세
 
