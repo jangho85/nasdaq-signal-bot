@@ -656,26 +656,146 @@ def _parse_margin_krw(text: str) -> int | None:
     return int(num)
 
 
+# ============ 텔레그램 수신: 전용 스레드 + 큐 (2026-12-06 · 정각 지연 제거) ============
+# 기존에는 메인 루프가 2초마다 getUpdates(timeout=1, HTTP timeout=5s)를 동기 호출해
+# 시세·시그널 루프가 매번 1~5초씩 멈췄다(23:30·00:00 정각 판정이 그만큼 늦어짐).
+# 이제 getUpdates 네트워크 대기만 데몬 스레드가 전담하고, 수신한 update 는 queue.Queue 에
+# 쌓아 메인 루프가 get_nowait() 로 0ms 만에 꺼내 처리한다.
+# ★ state 읽기/쓰기는 지금처럼 메인 루프에서만 한다 — 수신 스레드는 state 를 건드리지 않는다.
+_TG_UPDATE_QUEUE: "queue.Queue" = queue.Queue(maxsize=200)
+_TG_NEXT_OFFSET = 0              # 수신 스레드만 만지는 다음 getUpdates offset
+_TG_POLL_THREAD: "threading.Thread | None" = None
+_TG_POLL_STARTED = False         # 한 번이라도 시작했는지(스레드가 죽었을 때만 메인 루프가 재시작)
+_TG_POLL_LOCK = threading.Lock()
+_TG_STOP = threading.Event()     # 테스트·정상 종료용 정지 신호
+_TG_ABORT_REQUESTED = False      # 5회 연속 수신 실패 → 메인 루프가 자가 재시작 판단(기존 동작)
+TG_POLL_GAP_SEC = 2.0            # getUpdates 호출 간격(기존 2초 주기 유지)
+TG_POLL_TIMEOUT_SEC = 1          # 텔레그램 long-poll 대기(서버 측)
+TG_POLL_HTTP_TIMEOUT = 5
 _POLL_NET_ERR_COUNT = 0
-_LAST_TG_POLL_TS = 0.0
+
+
+def _tg_fetch_updates() -> list | None:
+    """getUpdates 1회 (수신 스레드 전용). 성공 시 update 목록, 실패 시 None."""
+    global _TG_NEXT_OFFSET, _POLL_NET_ERR_COUNT, _TG_ABORT_REQUESTED
+    token = TELEGRAM_BOT_TOKEN.strip()
+    if not token:
+        return None
+    url = f"https://api.telegram.org/bot{token}/getUpdates?offset={_TG_NEXT_OFFSET}&timeout={TG_POLL_TIMEOUT_SEC}"
+    try:
+        req = urllib.request.Request(url, headers={"Connection": "close", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=TG_POLL_HTTP_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        err_s = str(exc)
+        _ignore_net = ("timed out", "104", "Connection reset", "EOF", "RemoteDisconnected", "Broken pipe")
+        if not any(k in err_s for k in _ignore_net):
+            print(f"[명령 수신 오류] {exc}")
+        _POLL_NET_ERR_COUNT += 1
+        if _POLL_NET_ERR_COUNT >= 5:
+            _TG_ABORT_REQUESTED = True   # 재시작 여부는 포지션 상태를 아는 메인 루프가 정한다
+        return None
+    _POLL_NET_ERR_COUNT = 0
+    return data.get("result", []) or []
+
+
+def _tg_poll_loop() -> None:
+    """getUpdates 네트워크 대기 전담 데몬 스레드 — 수신분은 큐에 넣고 다음 대기로.
+
+    큐에 넣은 뒤에만 offset 을 올린다(큐가 가득 차면 offset 을 그대로 두고 다음 주기에 다시 받는다).
+    state 는 읽지도 쓰지도 않는다.
+    """
+    global _TG_NEXT_OFFSET
+    while not _TG_STOP.is_set():
+        t0 = time.time()
+        try:
+            updates = _tg_fetch_updates()
+            if updates:
+                for upd in updates:
+                    try:
+                        _TG_UPDATE_QUEUE.put_nowait(upd)
+                    except queue.Full:
+                        break
+                    _TG_NEXT_OFFSET = max(_TG_NEXT_OFFSET, int(upd.get("update_id", 0) or 0) + 1)
+        except Exception as exc:
+            print(f"[텔레그램 수신 스레드 오류] {exc}")
+        gap = TG_POLL_GAP_SEC - (time.time() - t0)
+        _TG_STOP.wait(gap if gap > 0 else 0.05)
+
+
+def start_telegram_poller(state: dict) -> bool:
+    """텔레그램 수신 스레드 시작 (이미 살아 있으면 아무 것도 하지 않는다).
+
+    시작 offset 은 state['last_update_id'] 다음부터 — 재시작해도 이미 처리한 명령을 다시 받지 않는다.
+    state 는 여기(메인 스레드)서 한 번만 읽는다.
+    """
+    global _TG_POLL_THREAD, _TG_NEXT_OFFSET, _TG_POLL_STARTED
+    if not TELEGRAM_BOT_TOKEN.strip() or not TELEGRAM_CHAT_ID.strip():
+        return False
+    with _TG_POLL_LOCK:
+        if _TG_POLL_THREAD is not None and _TG_POLL_THREAD.is_alive():
+            return False
+        _TG_NEXT_OFFSET = max(_TG_NEXT_OFFSET, int(state.get("last_update_id", 0) or 0) + 1)
+        _TG_STOP.clear()
+        _TG_POLL_THREAD = threading.Thread(target=_tg_poll_loop, name="tg-poller", daemon=True)
+        _TG_POLL_THREAD.start()
+        _TG_POLL_STARTED = True
+    return True
+
+
+def stop_telegram_poller(timeout: float = 1.0) -> None:
+    """수신 스레드 정지(테스트용) — 정지 신호만 세우고 짧게 기다린다."""
+    global _TG_POLL_THREAD, _TG_POLL_STARTED
+    _TG_STOP.set()
+    th = _TG_POLL_THREAD
+    if th is not None and th.is_alive():
+        th.join(timeout=timeout)
+    _TG_POLL_THREAD = None
+    _TG_POLL_STARTED = False
+
+
+def _drain_telegram_updates(max_items: int = 50) -> list:
+    """큐에 쌓인 update 를 블로킹 없이 꺼낸다(메인 루프)."""
+    out = []
+    for _ in range(max_items):
+        try:
+            out.append(_TG_UPDATE_QUEUE.get_nowait())
+        except queue.Empty:
+            break
+    return out
+
+
+def _handle_tg_net_abort(state: dict) -> None:
+    """5회 연속 수신 실패 → 기존과 같은 자가 재시작 판단(포지션 보유 중이면 보류)."""
+    global _TG_ABORT_REQUESTED, _POLL_NET_ERR_COUNT
+    if not _TG_ABORT_REQUESTED:
+        return
+    _TG_ABORT_REQUESTED = False
+    if state.get("active_signal") or state.get("active_1h_signal"):
+        print("⚠️ [포지션 감시 우선] 텔레그램 네트워크 오류 5회 누적되었으나 포지션 보유 중이므로 재시작을 보류합니다.")
+        _POLL_NET_ERR_COUNT = 0   # 같은 경고를 매 주기 반복하지 않는다
+    else:
+        print("♻️ [자가 복구] 네트워크 오류 5회 연속 발생 -> 5초 후 자동 재시작합니다.")
+        sys.exit(1)
+
 
 def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
-    global _POLL_NET_ERR_COUNT, _LAST_TG_POLL_TS
-    now_ts = time.time()
-    if now_ts - _LAST_TG_POLL_TS < 2.0:
-        return
-    _LAST_TG_POLL_TS = now_ts
+    """큐에 쌓인 텔레그램 update 처리 — 네트워크 대기 0ms(수신은 _tg_poll_loop 담당).
+
+    state 갱신은 이 함수(메인 루프)에서만 한다 → 레이스 컨디션 원천 차단.
+    """
+    global _POLL_NET_ERR_COUNT
     token = TELEGRAM_BOT_TOKEN.strip()
     chat_id = TELEGRAM_CHAT_ID.strip()
     if not token or not chat_id:
         return
-    offset = state.get("last_update_id", 0) + 1
-    url = f"https://api.telegram.org/bot{token}/getUpdates?offset={offset}&timeout=1"
+    updates = _drain_telegram_updates()
+    _handle_tg_net_abort(state)
+    if _TG_POLL_STARTED and (_TG_POLL_THREAD is None or not _TG_POLL_THREAD.is_alive()):
+        start_telegram_poller(state)   # 스레드가 죽었을 때만 메인 루프가 스스로 복구
+    if not updates:
+        return
     try:
-        req = urllib.request.Request(url, headers={"Connection": "close", "User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        updates = data.get("result", [])
         for upd in updates:
             state["last_update_id"] = max(state.get("last_update_id", 0), upd.get("update_id", 0))
             cb = upd.get("callback_query")
@@ -909,10 +1029,11 @@ def poll_telegram_commands(state: dict, cached_bias: tuple) -> None:
                     )
                 else:
                     send_telegram("❓ 최소 10만원 이상으로 입력해 주세요. (예: 증거금 40 또는 300만원)")
-        if updates:
-            save_bot_state(state)
+        save_bot_state(state)
         _POLL_NET_ERR_COUNT = 0
+        return
     except Exception as exc:
+        # 명령 처리 중 예외는 기존과 같이 카운트한다(5회 연속이면 포지션 유무에 따라 재시작 판단).
         err_s = str(exc)
         _ignore_net = ("timed out", "104", "Connection reset", "EOF", "RemoteDisconnected", "Broken pipe")
         if not any(k in err_s for k in _ignore_net):
@@ -1622,6 +1743,59 @@ def h1_bottom_short_levels(now_kst: datetime, session: str) -> list[float] | Non
     return got
 
 
+# ── 정각 시그널 사전 워밍업 (2026-12-06 · 정각 지연 제거) ────────────────────
+# 23:30·00:00 에 1H 봉이 마감되는 순간 처음 조회하면 일봉 180봉(Yahoo 지지/저항)과
+# 60분봉 1,600봉(바닥 숏 차단용 20세션 저가)의 네트워크 대기가 그대로 정각 시그널 지연이 된다.
+# 평일 23:25~23:29 / 23:55~23:59 에 미리 받아 캐시해 두면 정각 판정은 네트워크 대기 0초다.
+# 캐시 키가 세션 날짜이고 값도 세션 중 변하지 않으므로(현재 세션은 바닥 숏 문맥에서 제외)
+# 판정 결과는 워밍업 전과 100% 같다 — 시점만 앞당길 뿐 계산은 그대로다.
+WARMUP_WINDOWS = ((2325, 2329), (2355, 2359))   # KST HHMM, 평일만
+WARMUP_RETRY_SEC = 300                          # 같은 세션 재시도 간격(30초 루프에서 매번 재조회 금지)
+_WARMUP_ATTEMPT_TS: dict[str, float] = {}
+
+
+def warm_1h_signal_caches(now_kst: datetime, state: dict) -> list[str]:
+    """정각 1H 판정에 필요한 캐시를 미리 채운다 (평일 23:25~23:29 / 23:55~23:59).
+
+    - state 에 active_1h_signal 이 있으면 신규 판정이 없으므로 하지 않는다.
+    - 이미 캐시된 항목은 다시 받지 않는다(두 번째 창구는 실패분 재시도 역할).
+    - 반환값: 이번 호출에서 실제로 준비한 캐시 이름 목록(로그·테스트용).
+    """
+    if state.get("active_1h_signal") is not None:
+        return []
+    if now_kst.weekday() >= 5:          # 주말은 1H 신규 진입 없음
+        return []
+    hhmm = now_kst.hour * 100 + now_kst.minute
+    if not any(lo <= hhmm <= hi for lo, hi in WARMUP_WINDOWS):
+        return []
+    s_date = session_date_kst(now_kst)
+    now_ts = time.time()
+    if now_ts - _WARMUP_ATTEMPT_TS.get(s_date, 0.0) < WARMUP_RETRY_SEC:
+        return []
+    if len(_WARMUP_ATTEMPT_TS) > 16:
+        _WARMUP_ATTEMPT_TS.clear()
+    _WARMUP_ATTEMPT_TS[s_date] = now_ts
+    target = date.fromisoformat(s_date)
+    warmed: list[str] = []
+    if s_date not in _DAILY_SR_CACHE and now_ts - _DAILY_SR_FAIL_TS.get(s_date, 0.0) >= DAILY_SR_RETRY_SEC:
+        try:
+            get_past_daily_sr_levels(target)
+        except Exception as exc:
+            print(f"[정각 워밍업] daily_sr 실패 — 이번엔 생략({type(exc).__name__}: {exc})")
+        if s_date in _DAILY_SR_CACHE:
+            warmed.append("daily_sr")
+    if s_date not in _H1_CTX_CACHE:
+        try:
+            h1_bottom_short_levels(now_kst, s_date)
+        except Exception as exc:
+            print(f"[정각 워밍업] 1H 문맥 실패 — 이번엔 생략({type(exc).__name__}: {exc})")
+        if s_date in _H1_CTX_CACHE:
+            warmed.append("h1_ctx")
+    if warmed:
+        print(f"[정각 워밍업] {s_date} 캐시 준비: {', '.join(warmed)}")
+    return warmed
+
+
 def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, sl_pts_1h: float, state: dict,
                            rule: str = "") -> str:
     """1시간봉 진입 알림 문구 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용).
@@ -1715,6 +1889,16 @@ def in_1h_entry_window(now_kst: datetime) -> bool:
     hhmm = now_kst.hour * 100 + now_kst.minute
     start, end = H1_ENTRY_WINDOW
     return hhmm >= start or hhmm <= end
+
+
+def in_signal_pinch(now_kst: datetime) -> bool:
+    """정각 시그널 판정 창구(23:29~23:31 · 23:59~00:01) 여부.
+
+    이 구간에서는 오프셋 갱신·글로벌 바이어스·자동 업데이트 같은 비필수 동기 호출을 건너뛰어
+    23:30·00:00 1H 봉 마감 판정이 네트워크 대기 없이 바로 돌게 한다(판정 수식은 그대로).
+    """
+    hhmm = now_kst.hour * 100 + now_kst.minute
+    return (2329 <= hhmm <= 2331) or hhmm == 2359 or hhmm <= 1   # 00:00·00:01 포함
 
 
 def session_date_kst(now_kst: datetime) -> str:
@@ -3828,6 +4012,7 @@ def main() -> None:
     print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
     start_bg_worker()  # 텔레그램 파일·차트 전송용 백그라운드 워커
     state = load_bot_state()
+    start_telegram_poller(state)  # getUpdates 네트워크 대기는 전용 스레드가 전담 → 메인 루프 블로킹 0ms
     if state.get("active_signal") is None and state.get("active_1h_signal") is None:
         try:
             _, init_feed = fetch_5m_bars()
@@ -3858,7 +4043,8 @@ def main() -> None:
         now = datetime.now(KST)
         poll_telegram_commands(state, cached_bias)
         flush_tg_queue(state)
-        check_and_auto_update(force=False, active_signal=(state.get('active_signal') or state.get('active_1h_signal')))
+        if not in_signal_pinch(now):   # 정각 창구에는 git fetch 등 비필수 동기 작업 미실행
+            check_and_auto_update(force=False, active_signal=(state.get('active_signal') or state.get('active_1h_signal')))
 
         today = (now - timedelta(hours=6)).date().isoformat()
         if state.get("trade_date") != today and now.hour >= 6:
@@ -3878,7 +4064,9 @@ def main() -> None:
         for _ev in take_feed_events():
             send_reliable(_ev, state)
 
-        if (now - last_offset_refresh).total_seconds() >= 15:
+        if (now - last_offset_refresh).total_seconds() >= 15 and not in_signal_pinch(now):
+            # 정각 판정 창구(23:29~23:31·23:59~00:01)에는 15초 오프셋 갱신을 건너뛴다
+            # → 23:30·00:00 1H 봉 마감 판정이 네트워크 대기 없이 바로 돈다(창구가 끝나면 즉시 갱신).
             if state.get("active_signal") is None and state.get("active_1h_signal") is None and not state.get("manual_offset", False):
                 try:
                     cur_src = state.get("price_source", "oanda")
@@ -3895,7 +4083,7 @@ def main() -> None:
                     pass
             last_offset_refresh = now
 
-        if (now - last_bias_refresh).total_seconds() >= 1800 and not in_trading_window(now):  # 장중 최대 1분 블로킹 방지
+        if (now - last_bias_refresh).total_seconds() >= 1800 and not in_trading_window(now) and not in_signal_pinch(now):  # 장중·정각 창구에는 블로킹 방지
             cached_bias = get_global_bias()
             if state.get("active_signal") is None and state.get("active_1h_signal") is None:
                 try:
@@ -3928,6 +4116,7 @@ def main() -> None:
             _TV_STATS["ok"] = _TV_STATS["fail"] = 0
             save_bot_state(state)
 
+        warm_1h_signal_caches(now, state)   # 23:25~23:29 / 23:55~23:59 사전 워밍업(정각 판정 네트워크 대기 0초)
         try:
             process_1h_dayswing(now, state)
         except Exception as exc:
