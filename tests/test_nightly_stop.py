@@ -80,6 +80,17 @@ def main() -> int:
         n = len(sent)
         bot.process_1h_dayswing(datetime(2026, 12, 7, 15, 0, tzinfo=KST), s)
         chk(len(sent) == n, "00:00·01:00 창구 밖에서는 발송 없음", sent[n:])
+
+        # 01:00 정리 대상(미보호 daily_sr)이면 밤 손절선 대신 '지금 청산하세요'만 보낸다
+        sent.clear()
+        sg2 = dict(sig, rule="daily_sr", sl=20960.0, be_notified=False, session_date="2026-12-06",
+                   last_notified_sl=20960.0)
+        s2 = {"basis_offset": 40.0, "active_1h_signal": sg2, "last_1h_stop_sent": 20960.0,
+              "last_1h_trade_date": "2026-12-06", "last_1h_bar": "2026-12-07T00:00:00+09:00"}
+        track["moves"] = [("trail", 20960.0, 20990.0)]
+        bot.process_1h_dayswing(datetime(2026, 12, 7, 1, 0, 30, tzinfo=KST), s2)
+        chk(any("지금 청산하세요" in m for m in sent), "daily_sr 01:00 → 정리 알림", sent)
+        chk(not [m for m in sent if "밤 손절선" in m], "정리 대상에는 밤 손절선 1줄 미발송(모순 방지)", sent)
     finally:
         for k, v in saved.items():
             setattr(bot, k, v)

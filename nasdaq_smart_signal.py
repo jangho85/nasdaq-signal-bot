@@ -2200,8 +2200,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, new_sl, sig1h["peak"], state,
                                                            trigger_pts=be_trig), state)
         hit = res["exit_px"] is not None
+        # 01:00 정리 대상(미보호 daily_sr)이면 밤 손절선 대신 '지금 청산하세요'만 보낸다(서로 모순되는 지시 방지)
+        _cleanup_due = (not overnight_rule) and h1_at01_cleanup_due(now_kst, sig1h, state)
         # 이동 알림 OFF여도 00:00·01:00(백테스트 손절 이동 창구)에는 HTS 손절선 1줄만 보낸다.
-        if (not hit) and now_kst.hour in (0, 1) and now_kst.minute <= 10:
+        if (not hit) and (not _cleanup_due) and now_kst.hour in (0, 1) and now_kst.minute <= 10:
             _sl_now = float(sig1h["sl"])
             _prev_sent = state.get("last_1h_stop_sent")
             if _prev_sent is None or abs(_sl_now - float(_prev_sent)) >= 1.0:
@@ -2216,7 +2218,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
             send_reliable(build_1h_exit_message(dr, entry, cur_p, pnl_pts, state), state)
             state["active_1h_signal"] = None
             state["last_1h_stop_sent"] = None
-        elif (not overnight_rule) and h1_at01_cleanup_due(now_kst, sig1h, state):
+        elif _cleanup_due:
             # C안: 01:00까지 본절·추적 보호가 없던 1H 포지션은 세션당 1회 정리 알림 + 기록
             # (오버나잇 규칙(추세형 3종·빗각)은 01:00 정리 없이 손절 예약만 걸고 밤새 유지)
             close_unprotected_1h_at01(now_kst, sig1h, cur_p, state)   # 상태 저장 포함
