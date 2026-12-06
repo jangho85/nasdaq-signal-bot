@@ -1551,11 +1551,28 @@ def h1_closed_bar_start(now_kst: datetime) -> datetime:
     return now_kst.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
 
 
+def h1_entry_move_key(now_kst: datetime, signal_bar_dt: datetime, rule: str | None = None) -> str:
+    """진입 때 기록할 last_move_bar — 첫 손절선 이동 시점을 백테스트와 맞춘다.
+
+    00:00 진입(23시봉 신호): 신호 봉(23시봉)을 기록 → 첫 이동은 00시봉 마감(01:00).
+    23:30 진입(22시봉 신호): 진행 중인 23시봉을 기록 → 00:00 에는 옮기지 않고 첫 이동은 01:00.
+    (백테스트 run_exit_bitgak 은 23:30 진입 뒤 23:30~24:00 을 하위봉으로 손절만 보고, 00시봉부터 봉 마감 이동을 한다)
+    daily_sr 등 01:00 정리 규칙은 백테스트(run_exit)가 23:30~24:00 에도 손절선을 옮기므로 신호 봉을 기록해
+    00:00(23시봉 마감)에 첫 이동을 한다.
+    """
+    if not h1_is_overnight(rule):
+        return signal_bar_dt.isoformat()
+    cur_bar = now_kst.replace(minute=0, second=0, microsecond=0)
+    if cur_bar > signal_bar_dt + timedelta(hours=1) - timedelta(seconds=1) and now_kst.minute >= 5:
+        return cur_bar.isoformat()
+    return signal_bar_dt.isoformat()
+
+
 def h1_track_update(sig: dict, now_kst: datetime, cur_p: float, bars_1m: list[dict]) -> dict:
     """1H 보유 포지션 1회 추적 — 백테스트(run_exit · run_exit_bitgak)와 같은 순서로 판정한다.
 
     ① 직전 확인 이후 1분봉을 시간순으로 보며 '현재' 손절선에 닿았는지 먼저 본다(봉 안에서는 손절 먼저).
-    ② 1H 봉이 새로 마감됐으면(sig["last_move_bar"] 와 다르면) 그 봉까지의 peak 로 본절·추적선을 옮긴다.
+    ② sig["last_move_bar"] 보다 새로 마감된 1H 봉이 있으면 그 봉까지의 peak 로 본절·추적선을 옮긴다.
        추세형 3종·빗각은 마감 봉이 23시봉·00시봉일 때만(= 00:00·01:00), daily_sr 등은 매 봉 마감마다.
     ③ 마감 이후(현재 봉) 1분봉·현재가는 새 손절선으로 다시 본다.
     봉 중간에는 손절선을 옮기지 않는다 — 예전처럼 장중 고점으로 본절을 올렸다가 같은 봉 안에서 되돌림에
@@ -1571,7 +1588,11 @@ def h1_track_update(sig: dict, now_kst: datetime, cur_p: float, bars_1m: list[di
     closed = h1_closed_bar_start(now_kst)
     cur_start = closed + timedelta(hours=1)
     closed_key = closed.isoformat()
-    pending = sig.get("last_move_bar") != closed_key
+    try:
+        _lm = datetime.fromisoformat(sig["last_move_bar"]) if sig.get("last_move_bar") else None
+    except (TypeError, ValueError):
+        _lm = None
+    pending = _lm is None or closed > _lm   # 기록보다 '새로' 마감된 봉이 있을 때만(23:30 진입의 23시봉 기록 보호)
     seq = sorted(bars_1m or [], key=lambda b: b["dt"])
     pre = [b for b in seq if b["dt"] < cur_start] if pending else []
     post = [b for b in seq if b["dt"] >= cur_start] if pending else seq
@@ -2270,7 +2291,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
         "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False, "last_chk": time.time(),
-        "rule": rule_1h, "session_date": s_date, "last_move_bar": last["dt"].isoformat(),
+        "rule": rule_1h, "session_date": s_date, "last_move_bar": h1_entry_move_key(now_kst, last["dt"], rule_1h),
     }
     save_bot_state(state)
 

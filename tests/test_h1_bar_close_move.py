@@ -111,10 +111,28 @@ def test_window_and_gap():
     chk(sh["sl"] == 26995.0 and r["moves"], "숏 대칭: 23시봉 마감 +70pt → 본절(진입-5)", str(r) + str(sh["sl"]))
 
 
+def test_entry_key():
+    print("\n[(e) 첫 이동 시점 = 백테스트와 같게]")
+    d22 = datetime(2026, 12, 3, 22, 0, tzinfo=KST)
+    d23 = datetime(2026, 12, 3, 23, 0, tzinfo=KST)
+    k = bot.h1_entry_move_key(datetime(2026, 12, 3, 23, 30, 5, tzinfo=KST), d22, "bitgak")
+    chk(k == d23.isoformat(), "23:30 진입(오버나잇 규칙) → 23시봉 기록(00:00 이동 없음, 첫 이동 01:00)", k)
+    k = bot.h1_entry_move_key(datetime(2026, 12, 4, 0, 0, 26, tzinfo=KST), d23, "larry")
+    chk(k == d23.isoformat(), "00:00 진입 → 신호 봉(23시봉) 기록 → 첫 이동 01:00", k)
+    k = bot.h1_entry_move_key(datetime(2026, 12, 3, 23, 30, 5, tzinfo=KST), d22, "daily_sr")
+    chk(k == d22.isoformat(), "daily_sr 23:30 진입 → 신호 봉 기록(00:00 첫 이동, 백테스트 run_exit 와 같은 쪽)", k)
+    s = sig(rule="bitgak", direction="SHORT", entry=30476.75, sl=30566.75, last_move_bar=d23.isoformat())
+    s["peak"] = 30417.75
+    r = bot.h1_track_update(s, datetime(2026, 12, 3, 23, 55, 20, tzinfo=KST), 30440.0, [])
+    chk(not r["moves"] and s["last_move_bar"] == d23.isoformat(), "23:55: 더 오래된 22시봉 마감으로 기록을 되돌리지 않음", str(s))
+    r = bot.h1_track_update(s, datetime(2026, 12, 4, 0, 0, 20, tzinfo=KST), 30488.5, [])
+    chk(not r["moves"] and s["sl"] == 30566.75, "00:00(23시봉 마감): 23:30 진입 빗각은 이동 없음(10/14 사례: 예전 방식은 본절 청산)", str(r))
+
+
 def test_process_integration():
     print("\n[(d) 실전 경로 — 진입 시 마감 봉 기록 · 청산 기록가]")
     src = open(os.path.join(ROOT, "nasdaq_smart_signal.py"), encoding="utf-8").read()
-    chk('"last_move_bar": last["dt"].isoformat()' in src, "1H 진입 때 신호 봉을 last_move_bar 로 저장(진입 봉 재이동 없음)")
+    chk('"last_move_bar": h1_entry_move_key(now_kst, last["dt"], rule_1h)' in src, "1H 진입 때 첫 이동 기준 봉(last_move_bar) 저장")
     logs, msgs = [], []
     s = sig(sl=27456.5)
     s["last_move_bar"] = "2026-12-04T00:00:00+09:00"
@@ -139,6 +157,7 @@ if __name__ == "__main__":
     test_no_mid_bar_move()
     test_move_at_close_then_check()
     test_window_and_gap()
+    test_entry_key()
     test_process_integration()
     print(f"\n결과: {len(PASS)} PASS / {len(FAIL)} FAIL")
     sys.exit(1 if FAIL else 0)
