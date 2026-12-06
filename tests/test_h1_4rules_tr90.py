@@ -94,13 +94,18 @@ def _bar_at_close(now, cur):
     return {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
 
 
-def _track(sig, now, cur):
-    """보유 1H 포지션 추적 1회 — (state, 보낸 알림, 매매일지 기록)."""
+def _track(sig, now, cur, sl_move_alerts=True):
+    """보유 1H 포지션 추적 1회 — (state, 보낸 알림, 매매일지 기록).
+
+    sl_move_alerts: 이 파일은 본절·추적 알림 문구를 검증하므로 기본 True로 켜고 본다
+    (실전 기본값은 False — 진입가+목표만 보고 청산 알림만 받는 설정).
+    """
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": sig.get("session_date", ""), "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs, logs = [], []
     p = Patch()
     try:
+        p("ENABLE_1H_SL_MOVE_ALERTS", sl_move_alerts)
         p("_live_price_and_bars", lambda since: (cur, [_bar_at_close(now, cur)]))
         p("send_reliable", lambda m, s, reply_markup=None: (msgs.append(m), True)[1])
         p("save_bot_state", lambda s: None)
@@ -145,12 +150,16 @@ def test_trail_tr90():
 
 
 def test_message_text():
-    print("\n[(c) 알림 문구 — 새 수치]")
-    msg = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20950.0, 50.0,
-                                     {"basis_offset": 0.0})
-    chk("추적(+90pt): 21,090부터 고점 -40pt" in msg, "진입 알림 보호 문구 = +90pt / -40pt (실가격)", msg)
-    chk("본절(+35pt): 21,035 닿으면 봉 마감 때 손절 → 21,005" in msg, "진입 알림 본절 문구 = +35pt (실가격)", msg)
-    chk("+80pt" not in msg and "-35pt 추적" not in msg, "옛 80/35 문구 없음", msg)
+    print("\n[(c) 알림 문구 — 진입은 진입가+목표만]")
+    st = {"basis_offset": 0.0}
+    msg = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20950.0, 50.0, st)
+    chk("▶ 진입: 21,000" in msg, "진입 HTS 가격", msg)
+    chk("🎯 1차 목표: 21,050 (+50pt)" in msg and "🎯 2차 목표: 21,090 (+90pt)" in msg,
+        "목표 1·2차 실가격(daily_sr 기본 50/90)", msg)
+    chk("손절" not in msg and "본절" not in msg and "추적" not in msg, "손절·본절·추적 문구 없음", msg)
+    msg_t = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20950.0, 50.0, st, rule="larry")
+    chk("🎯 2차 목표: 21,200 (+200pt)" in msg_t, "추세형 3종 2차 목표 +200pt", msg_t)
+    chk("⚠️ 필요 여유폭: 최소 -50pt" in msg, "여유폭 줄 유지", msg)
 
 
 # ─────────────────────────────────────────────────────────────── (d)

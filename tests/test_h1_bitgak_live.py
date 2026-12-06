@@ -7,7 +7,7 @@
   (b) 무리페인팅 없음 — 확정 피벗 j ≤ i-K, 뒤 봉을 붙여도 과거 판정 불변(실전·백테스트 동일)
   (c) R=12 신선도 — 12봉 안 돌파만 유효, 13봉 지난 돌파는 신호 없음
   (d) 4종 우선 — daily_sr 신호가 있으면 빗각 신호가 있어도 daily_sr 로 진입
-  (e) 진입 알림 — +50pt 본절 · +150pt/70pt 추적 · 오버나잇 유지 · 필요 여유폭
+  (e) 진입 알림 — 진입가 + 1·2차 목표(빗각 50/150) · 필요 여유폭 (손절·본절·추적 문구 없음)
   (f) 빗각 전용 청산 — 23시·00시 봉에서만 손절선 이동(창구 밖 고정), 01:00 정리 없음(오버나잇 유지)
   (g) 기존 4종 불변 — TR90/40(+35 본절 · +90∓40 추적) · 01:00 미보호 정리 그대로
 
@@ -257,16 +257,17 @@ def test_alert_text():
     now = datetime(2026, 3, 3, 0, 0, tzinfo=KST)
     st, msgs, _ = _entry(bars, now, {"bitgak"}, levels=([], [20690.0]))
     msg = msgs[0] if msgs else ""
-    chk("본절(+50pt)" in msg, "본절 +50pt 표시", msg)
-    chk("추적(+150pt)" in msg and "고점 -70pt" in msg, "추적 +150pt / 고점-70pt 표시", msg)
-    chk("오버나잇" in msg and "01:00 정리 없음" in msg, "오버나잇 유지(01:00 정리 없음) 안내", msg)
+    chk("빗각 돌파" in msg, "기법명 표시", msg)
+    chk("🎯 1차 목표: " in msg and "(+50pt)" in msg, "1차 목표 +50pt 표시", msg)
+    chk("🎯 2차 목표: " in msg and "(+150pt)" in msg, "빗각 2차 목표 +150pt 표시", msg)
     chk("필요 여유폭" in msg, "필요 여유폭 안내", msg)
-    chk("+35pt" not in msg and "+90pt" not in msg, "4종 수치(35/90)가 섞이지 않음", msg)
+    chk("손절" not in msg and "본절" not in msg and "추적" not in msg, "손절·본절·추적 문구 없음", msg)
+    chk("+90pt" not in msg and "+200pt" not in msg, "다른 규칙 목표(90/200)가 섞이지 않음", msg)
 
     st4 = {"active_signal": None, "active_1h_signal": None, "last_1h_trade_date": "", "last_1h_bar": "",
            "basis_offset": 0.0, "manual_offset": True}
     m4 = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20945.0, 55.0, st4, rule="daily_sr")
-    chk("본절(+35pt)" in m4 and "추적(+90pt)" in m4 and "오버나잇" not in m4, "daily_sr 알림은 기존 문구 그대로", m4)
+    chk("🎯 2차 목표: 21,090 (+90pt)" in m4 and "+150pt" not in m4, "daily_sr 알림은 50/90 목표", m4)
 
 
 # ─────────────────────────────────────────────────────────────── (f)
@@ -281,12 +282,14 @@ def _bar_at_close(now, cur):
     return {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
 
 
-def _track(sig, now, cur):
+def _track(sig, now, cur, sl_move_alerts=True):
+    # 이 파일은 본절·추적 알림 문구를 확인하므로 기본 True로 켜서 본다(실전 기본값 False).
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": sig.get("session_date", ""), "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs, logs = [], []
     p = Patch()
     try:
+        p("ENABLE_1H_SL_MOVE_ALERTS", sl_move_alerts)
         p("_live_price_and_bars", lambda since: (cur, [_bar_at_close(now, cur)]))
         p("send_reliable", lambda m, s, reply_markup=None: (msgs.append(m), True)[1])
         p("save_bot_state", lambda s: None)
