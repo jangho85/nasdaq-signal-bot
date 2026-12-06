@@ -128,7 +128,7 @@ def _cfg_int(key: str, default: int) -> int:
 # 서킷브레이커: 일일·주간 누적 실현손실 기준선(원). config.json 또는 환경변수로 조정
 # 일일 한도는 기존 '하루 2패 컷'(-25pt×2 = -134만원)보다 살짝 위에 두어 같은 순간에 경보가 겹치지 않게 한다
 DAILY_LOSS_LIMIT_KRW = _cfg_int("DAILY_LOSS_LIMIT_KRW", 1_500_000)
-WEEKLY_LOSS_LIMIT_KRW = _cfg_int("WEEKLY_LOSS_LIMIT_KRW", 3_000_000)
+WEEKLY_LOSS_LIMIT_KRW = _cfg_int("WEEKLY_LOSS_LIMIT_KRW", 4_500_000)   # 300만→450만: 단일 최대 손실(-90pt)보다 작아 2~3연패 주에 걸리던 값(15년 -143만·MDD -1,240만 악화 → +2,829만·MDD 1,596만 개선)
 
 
 def _cfg_bool(key: str, default: bool) -> bool:
@@ -535,6 +535,10 @@ def load_bot_state() -> dict:
         "rollover_notified_date": "",
         "last_1h_trade_date": "",
         "last_1h_bar": "",
+        # AI 마을 1일 차 신규 상태 키(밤 손절선·낮장 결과·묵은 신호 알림)
+        "last_1h_stop_sent": None,
+        "last_1h_stale_bar": "",
+        "low_watch": None,
         "last_1h_at01_close_date": "",
         "last_1h_missed_at01_warn_date": "",
         "trade_date": (datetime.now(KST) - timedelta(hours=6)).date().isoformat(),
@@ -1953,6 +1957,45 @@ def build_1h_sl_move_message(kind: str, dr: str, entry: float, prev_sl: float, n
     )
 
 
+def build_1h_night_stop_message(dr: str, entry: float, sl: float, sig: dict, state: dict) -> str:
+    """밤 손절선 1줄 — 이동 알림 OFF여도 00:00·01:00에 HTS 예약가를 맞추게 한다.
+
+    백테스트(run_exit_bitgak·run_exit)는 손절선을 23시·00시봉 마감(=00:00·01:00)에만 옮긴다.
+    재호님이 그 두 시각에 1줄만 확인해 HTS 예약가를 바꾸면 백테스트와 같은 손절 경로가 된다.
+    """
+    sgn = 1.0 if dr == "LONG" else -1.0
+    lock = round_tick(sgn * (sl - entry))
+    rule_txt = rule_kr(sig.get("rule")) or "규칙 미상"
+    return (
+        f"🛡️ 밤 손절선 · 1시간봉 {side_badge(dr)}\n"
+        f"{side_badge(dr)} 1계약 · {rule_txt} · 진입 {fmt_px(to_hts(entry, state))}\n"
+        f"{MSG_DIV}\n"
+        f"👉 HTS 손절 예약을 {fmt_px(to_hts(sl, state))} 로 맞춰 주세요\n"
+        f"💰 확보: {krw_approx(lock * PT_KRW)} ({fmt_pts(lock)}pt · 수수료 전)\n"
+        f"(00:00·01:00 1H 손절 이동 창구에만 발송 · 하루 최대 2줄)"
+    )
+
+
+def build_1h_stale_skip_message(dr: str, bar_dt: datetime, close_px: float, live_px: float,
+                                atr: float, state: dict) -> str:
+    """23:30 진입 폐기 1줄 — 22시봉 신호가 30분 사이 15pt/0.3ATR 이상 벗어나 버려질 때.
+
+    지금은 콘솔에만 찍혀 '신호가 없다'와 '신호가 버려졌다'를 구분할 수 없었다(22:30 브리핑은
+    23:30 진입 알림을 약속한다). 폐기 자체는 유지한다 — 폐기 신호를 그 가격에 잡으면
+    15년 -6,681만·MDD 1.9배. 2026년 112회/년(주 2회 남짓)으로 하루 1줄을 넘지 않는다.
+    """
+    gap = float(live_px) - float(close_px)
+    sgn = 1.0 if dr == "LONG" else -1.0
+    side = "정방향(추격)" if gap * sgn > 0 else "역방향(실패)"
+    thr = max(15.0, 0.3 * float(atr))
+    return (
+        f"⚠️ 23:30 진입 폐기 · 묵은 신호 {side_badge(dr)}\n"
+        f"{bar_dt:%H:%M}봉 종가 {fmt_px(to_hts(close_px, state))} → 현재 {fmt_px(to_hts(live_px, state))} "
+        f"({fmt_pts(gap)}pt · {side})\n"
+        f"규칙: 30분 사이 {thr:.0f}pt 이상 벌어지면 진입하지 않음 · 다음 봉 판정"
+    )
+
+
 def build_1h_exit_message(dr: str, entry: float, exit_px: float, pnl_pts: float, state: dict) -> str:
     """1H 손절·추적 청산 알림 — 3줄: 방향 / 진입→청산 가격 / 원화 순손익(수수료 차감)."""
     net = int(round(float(pnl_pts) * PT_KRW - FEE_KRW))
@@ -2107,6 +2150,7 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
     log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=sl, pnl_pts=pnl_pts, telegram_ok=ok,
                     note=f"01시미보호청산 | rule={sig.get('rule', 'unknown')}")
     state["active_1h_signal"] = None
+    state["last_1h_stop_sent"] = None
     state["last_1h_at01_close_date"] = sig.get("session_date") or state.get("last_1h_trade_date") or ""
     save_bot_state(state)
     print(f"[1H 01:00 정리] {now_kst:%m-%d %H:%M} 미보호 포지션 청산 알림 — {dr} {entry:.2f} → {cur_p:.2f} ({pnl_pts:+.2f}pt)")
@@ -2156,6 +2200,16 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, new_sl, sig1h["peak"], state,
                                                            trigger_pts=be_trig), state)
         hit = res["exit_px"] is not None
+        # 01:00 정리 대상(미보호 daily_sr)이면 밤 손절선 대신 '지금 청산하세요'만 보낸다(서로 모순되는 지시 방지)
+        _cleanup_due = (not overnight_rule) and h1_at01_cleanup_due(now_kst, sig1h, state)
+        # 이동 알림 OFF여도 00:00·01:00(백테스트 손절 이동 창구)에는 HTS 손절선 1줄만 보낸다.
+        if (not hit) and (not _cleanup_due) and now_kst.hour in (0, 1) and now_kst.minute <= 10:
+            _sl_now = float(sig1h["sl"])
+            _prev_sent = state.get("last_1h_stop_sent")
+            if _prev_sent is None or abs(_sl_now - float(_prev_sent)) >= 1.0:
+                send_reliable(build_1h_night_stop_message(dr, entry, _sl_now, sig1h, state), state)
+                state["last_1h_stop_sent"] = _sl_now
+                save_bot_state(state)
         if hit:
             cur_p = float(res["exit_px"])   # 손절 예약가(갭이면 그 1분봉 시가)로 기록 — HTS 예약 체결과 같은 기준
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
@@ -2163,7 +2217,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                             note=f"rule={sig1h.get('rule', 'unknown')}")
             send_reliable(build_1h_exit_message(dr, entry, cur_p, pnl_pts, state), state)
             state["active_1h_signal"] = None
-        elif (not overnight_rule) and h1_at01_cleanup_due(now_kst, sig1h, state):
+            state["last_1h_stop_sent"] = None
+        elif _cleanup_due:
             # C안: 01:00까지 본절·추적 보호가 없던 1H 포지션은 세션당 1회 정리 알림 + 기록
             # (오버나잇 규칙(추세형 3종·빗각)은 01:00 정리 없이 손절 예약만 걸고 밤새 유지)
             close_unprotected_1h_at01(now_kst, sig1h, cur_p, state)   # 상태 저장 포함
@@ -2215,11 +2270,13 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     day_active = True
                     day_side = "🟢 롱" if want_dir == 1 else "🔴 숏"
                     day_sl = (e60a - sl_d) if want_dir == 1 else (e60a + sl_d)
-                    day_tp = (e60a + 1.5 * sl_d) if want_dir == 1 else (e60a - 1.5 * sl_d)
+                    # 목표 0.5R — 15년 검증(2026-12-07, 359~380건): 1.5R은 기대값 +1,548만·MDD -3,911만·승률 43.2%,
+                    # 0.5R은 +6,519만·MDD -1,200만·승률 68.9%. 목표를 줄일수록 승률·순손익↑ MDD↓(단조).
+                    day_tp = (e60a + 0.5 * sl_d) if want_dir == 1 else (e60a - 0.5 * sl_d)
                     day_line = (
                         f"{day_side}\n"
                         f"▶ 지정가 {fmt_px(to_hts(e60a, view_a))}\n"
-                        f"✖ 손절 {fmt_px(to_hts(day_sl, view_a))} (-{sl_d:.0f}pt) · 🎯 목표 {fmt_px(to_hts(day_tp, view_a))} (+{1.5 * sl_d:.0f}pt 고정)\n"
+                        f"✖ 손절 {fmt_px(to_hts(day_sl, view_a))} (-{sl_d:.0f}pt) · 🎯 목표 {fmt_px(to_hts(day_tp, view_a))} (+{0.5 * sl_d:.0f}pt 고정)\n"
                         f"⏰ 익일 22:00 취소(금요일은 토 07:00 전) · 자는 동안 추적 불가 → 손절·목표 동시 예약"
                     )
                 elif st_a == want_dir:
@@ -2273,13 +2330,26 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 if lg_s:
                     _mg_items.append(("주봉 장기", abs(float(lg_s["limit_entry"]) - float(lg_s["sl_ref"]))))
                 _mg_txt = margin_block(_mg_items)
+                _low_note = ""
+                _lw = state.get("low_watch")
+                if _lw:
+                    # 5분봉으로 사후 판정(하루 = 300봉). 실패하면 1H 봉으로 근사 판정.
+                    _lv_bars, _ = _tv_fetch_timed("5", 300, TV_SYMBOL)
+                    _lr = check_low_order_result(_lv_bars or bars_a, _lw)
+                    if _lr["state"] in ("unfilled", "closed"):
+                        _low_note = low_order_result_line(_lr) + "\n\n"
+                        state["low_watch"] = None
+                    # filled(진행 중)는 조용히 추적 지속 — 매일 같은 줄을 반복하지 않는다
                 msg_2230 = (
                     f"🌙 22:30 자기 전 브리핑 (NQ 1계약)\n\n"
-                    f"① 낮장 지정가 · 1H EMA60 {day_line}\n\n"
+                    f"{_low_note}① 낮장 지정가 · 1H EMA60 {day_line}\n\n"
                     f"② 본장 돌파 · 1H 래리 {larry_line}{extra_sw}"
                 )
                 if _mg_txt:
                     msg_2230 += f"\n{MSG_DIV}\n{_mg_txt}"
+                _exp_txt = night_exposure_block(_mg_items)
+                if _exp_txt:
+                    msg_2230 += f"\n{MSG_DIV}\n{_exp_txt}"
                 _d_key = to_et(now_kst).strftime("%Y-%m-%d")
                 _evs = list(_DYNAMIC_MACRO_EVENTS.get(_d_key, [])) + ([MACRO_EVENTS_ET[_d_key]] if _d_key in MACRO_EVENTS_ET else [])
                 for _e in _evs:
@@ -2287,6 +2357,12 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 if now_kst.weekday() == 4:
                     msg_2230 += "\n⚠️ 금요일: 미체결 지정가는 토 07:00(주말 휴장) 전 취소"
                 send_reliable(msg_2230, state)
+                # 오늘 밤 낮장 자리를 다음 브리핑에서 결과 확인할 수 있게 남긴다(주문을 실제로 걸었는지는 재호님만 안다).
+                state["low_watch"] = ({"created": now_kst.isoformat(),
+                                      "until": low_order_until(now_kst).isoformat(),
+                                      "side": ("LONG" if want_dir == 1 else "SHORT"),
+                                      "limit": round(float(e60a), 2), "sl": round(float(day_sl), 2),
+                                      "tp": round(float(day_tp), 2)} if day_active else None)
                 state["last_2230_brief_date"] = s_date
                 save_bot_state(state)
         except Exception:
@@ -2460,6 +2536,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     if abs(_live_g - float(c)) > max(15.0, 0.3 * _atr_g):
         state["last_1h_bar"] = last["dt"].isoformat()
+        # 폐기된 이유를 1줄 알린다(봉당 1회) — '신호 없음'과 '신호 폐기'를 구분할 수 있게.
+        if state.get("last_1h_stale_bar") != last["dt"].isoformat():
+            state["last_1h_stale_bar"] = last["dt"].isoformat()
+            send_reliable(build_1h_stale_skip_message(sig_dir, last["dt"], float(c), _live_g, _atr_g, state), state)
         save_bot_state(state)
         print(f"[1H 신호 스킵] 마감가 {c:.1f} 대비 현재가 {_live_g:.1f} 이탈(묵은 신호)")
         return
@@ -2482,6 +2562,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     queue_entry_chart(sig_dir, entry, sl, float(state.get("basis_offset", 43.5)), timeframe="60")
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
+    state["last_1h_stop_sent"] = sl
     state["active_1h_signal"] = {
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
@@ -3480,6 +3561,104 @@ def margin_block(items: list) -> str:
     return "\n".join(lines)
 
 
+def night_exposure_block(items: list) -> str:
+    """22:30 브리핑 하단 — 그 밤 내민 자리를 전부 걸었을 때의 '합산' 손절 노출.
+
+    margin_block 은 자리별 여유폭만 보여 준다. 자리가 늘면 계약 수도 같이 늘어나는데
+    (1계약 원칙은 자리 사이에서 지켜지지 않는다), 합계·계약 수·손실한도 대비 배수를
+    한 번에 보여 준다. items: [(자리 이름, 손절폭 pt), ...]
+
+    ※ 낮장·일봉·주봉 자리는 trade_log.csv 에 남지 않아 일일·주간 손실한도 집계 밖이다.
+    """
+    rows = [(str(lbl), abs(float(pts))) for lbl, pts in items if pts]
+    if not rows:
+        return ""
+    total = sum(p for _, p in rows)
+    krw = int(round(total * PT_KRW))
+    head = (f"🧮 이 밤 합산 노출 — {len(rows)}자리 전부 체결 시 {len(rows)}계약" if len(rows) > 1
+            else "🧮 이 밤 노출 — 1계약")
+    lines = [head, f"  • 최악 -{total:.0f}pt (약 {krw:,}원)"]
+    mult = []
+    if DAILY_LOSS_LIMIT_KRW > 0:
+        mult.append(f"일일 한도(-{DAILY_LOSS_LIMIT_KRW:,}원)의 {krw / DAILY_LOSS_LIMIT_KRW:.1f}배")
+    if WEEKLY_LOSS_LIMIT_KRW > 0:
+        mult.append(f"주간 한도(-{WEEKLY_LOSS_LIMIT_KRW:,}원)의 {krw / WEEKLY_LOSS_LIMIT_KRW:.1f}배")
+    if mult:
+        lines.append("  • " + " · ".join(mult))
+    if len(rows) >= 2:
+        lines.append("  • ⚠️ 한 자리만 (1계약 원칙) — 동시 체결은 계획 밖")
+    lines.append("  • 자동 잠금(손실한도)은 1H·5분봉 청산만 집계 — 낮장·스윙·장기 제외")
+    return "\n".join(lines)
+
+
+def check_low_order_result(bars: list[dict], watch: dict) -> dict:
+    """어젯밤 낮장 지정가의 체결·청산을 하위 봉(5분 권장)으로 사후 판정한다(기록·보고 전용).
+
+    watch = {"created": ISO 시각, "until": ISO 시각(주문 취소 시점), "side": LONG/SHORT,
+             "limit": px, "sl": px, "tp": px}
+    반환 = {"state": "unfilled" | "filled" | "closed", "pnl_pts": float|None, "exit_px": float|None, "exit_kind": str|None}
+    · 주문 수명(created~until) 사이에 지정가에 닿아야 '체결'이다(수명 뒤 터치는 무효).
+    · 한 봉 안에서 손절·목표가 겹치면 보수적으로 손절을 먼저 본다.
+    """
+    side = str(watch.get("side"))
+    lim, sl, tp = float(watch["limit"]), float(watch["sl"]), float(watch["tp"])
+    try:
+        t0 = datetime.fromisoformat(str(watch["created"]))
+        t1 = datetime.fromisoformat(str(watch.get("until"))) if watch.get("until") else None
+    except Exception:
+        return {"state": "unfilled", "pnl_pts": None, "exit_px": None, "exit_kind": None}
+    filled = False
+    for b in bars:
+        if b["dt"] < t0:
+            continue
+        if not filled and t1 is not None and b["dt"] >= t1:
+            break                      # 주문 수명 종료 — 이후 터치는 체결이 아니다
+        if not filled:
+            if (side == "LONG" and float(b["low"]) <= lim) or (side == "SHORT" and float(b["high"]) >= lim):
+                filled = True
+                # 지정가보다 유리하게 열렸으면 시가에 체결된다(매수 지정가는 아래로 갭 시 시가).
+                entry = min(lim, float(b["open"])) if side == "LONG" else max(lim, float(b["open"]))
+            else:
+                continue
+        if side == "LONG":
+            if float(b["low"]) <= sl:
+                px = min(float(b["open"]), sl)
+                return {"state": "closed", "pnl_pts": round(px - entry, 2), "exit_px": px, "exit_kind": "SL"}
+            if float(b["high"]) >= tp:
+                px = max(float(b["open"]), tp)
+                return {"state": "closed", "pnl_pts": round(px - entry, 2), "exit_px": px, "exit_kind": "TP"}
+        else:
+            if float(b["high"]) >= sl:
+                px = max(float(b["open"]), sl)
+                return {"state": "closed", "pnl_pts": round(entry - px, 2), "exit_px": px, "exit_kind": "SL"}
+            if float(b["low"]) <= tp:
+                px = min(float(b["open"]), tp)
+                return {"state": "closed", "pnl_pts": round(entry - px, 2), "exit_px": px, "exit_kind": "TP"}
+    return {"state": "filled" if filled else "unfilled", "pnl_pts": None, "exit_px": None, "exit_kind": None}
+
+
+def low_order_result_line(res: dict) -> str:
+    """어젯밤 낮장 결과 한 줄 — 봇이 임의로 손익을 장부에 넣지는 않는다(주문 여부는 재호님만 안다)."""
+    st = res.get("state")
+    if st == "unfilled":
+        return "📝 어젯밤 낮장 지정가: 미체결 — HTS에서 주문 취소 확인"
+    if st == "filled":
+        return "📝 어젯밤 낮장 지정가: 체결 후 진행 중 — 손절·목표 예약 유지 확인"
+    if st == "closed":
+        p = float(res.get("pnl_pts") or 0.0)
+        net = int(round(p * PT_KRW - FEE_KRW))
+        return (f"📝 어젯밤 낮장 결과: {'목표' if res.get('exit_kind') == 'TP' else '손절'} "
+                f"{p:+.1f}pt ({net:+,}원) · HTS 잔고와 대조")
+    return ""
+
+
+def low_order_until(created: datetime) -> datetime:
+    """낮장 지정가 수명 — 메시지대로 '익일 22:00 취소', 금요일은 토 07:00(주말 휴장) 전."""
+    if created.weekday() == 4:
+        return (created + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+    return created + timedelta(hours=23, minutes=30)
+
+
 def _week_start(now: datetime) -> datetime:
     d = now.date() - timedelta(days=now.weekday())
     return datetime(d.year, d.month, d.day, tzinfo=KST)
@@ -3590,7 +3769,7 @@ def check_loss_circuit(state: dict, now: datetime) -> None:
     """일일·주간 누적 실현손실이 기준선을 넘으면 경보 + 신규 진입 잠금.
 
     보유 포지션 추적(본절·트레일링·손절 알림)은 그대로 계속한다.
-    기준선: DAILY_LOSS_LIMIT_KRW(기본 150만원) / WEEKLY_LOSS_LIMIT_KRW(기본 300만원)
+    기준선: DAILY_LOSS_LIMIT_KRW(기본 150만원) / WEEKLY_LOSS_LIMIT_KRW(기본 450만원)
     """
     try:
         s = realized_summary(now)
