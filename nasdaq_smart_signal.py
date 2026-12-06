@@ -1562,10 +1562,9 @@ def h1_entry_move_key(now_kst: datetime, signal_bar_dt: datetime, rule: str | No
     """
     if not h1_is_overnight(rule):
         return signal_bar_dt.isoformat()
-    cur_bar = now_kst.replace(minute=0, second=0, microsecond=0)
-    if cur_bar > signal_bar_dt + timedelta(hours=1) - timedelta(seconds=1) and now_kst.minute >= 5:
-        return cur_bar.isoformat()
-    return signal_bar_dt.isoformat()
+    if now_kst.hour == 23:   # 23:30~23:59 진입 = 22시봉 신호 → 진행 중인 23시봉까지 처리한 것으로 기록
+        return now_kst.replace(minute=0, second=0, microsecond=0).isoformat()
+    return signal_bar_dt.isoformat()   # 00:00~00:59 진입(늦은 진입 포함) → 첫 이동은 00시봉 마감(01:00)
 
 
 def h1_track_update(sig: dict, now_kst: datetime, cur_p: float, bars_1m: list[dict]) -> dict:
@@ -1614,7 +1613,10 @@ def h1_track_update(sig: dict, now_kst: datetime, cur_p: float, bars_1m: list[di
         return {"exit_px": round_tick(px), "moves": []}
     moves = []
     if pending:
-        if ex["move_hours"] is None or closed.hour in ex["move_hours"]:
+        # 봇이 꺼져 있던 사이 마감된 봉도 본다: 기록 이후 마감 봉 중 하나라도 이동 창구 봉이면 이동(peak 는 누적값)
+        _hrs = [closed.hour] if _lm is None else [
+            (_lm + timedelta(hours=k)).hour for k in range(1, min(int((closed - _lm).total_seconds() // 3600), 48) + 1)]
+        if ex["move_hours"] is None or any(h in ex["move_hours"] for h in _hrs):
             old = float(sig["sl"])
             ns = bitgak_protect_sl(dr, entry, float(sig["peak"]), ex["start"], ex["gap"], ex["be"], ex["lock"])
             if ns is not None:

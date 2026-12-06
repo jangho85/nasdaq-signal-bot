@@ -121,6 +121,12 @@ def test_entry_key():
     chk(k == d23.isoformat(), "00:00 진입 → 신호 봉(23시봉) 기록 → 첫 이동 01:00", k)
     k = bot.h1_entry_move_key(datetime(2026, 12, 3, 23, 30, 5, tzinfo=KST), d22, "daily_sr")
     chk(k == d22.isoformat(), "daily_sr 23:30 진입 → 신호 봉 기록(00:00 첫 이동, 백테스트 run_exit 와 같은 쪽)", k)
+    k = bot.h1_entry_move_key(datetime(2026, 12, 4, 0, 10, 0, tzinfo=KST), d23, "larry")
+    chk(k == d23.isoformat(), "00:10 늦은 진입(23시봉 신호) → 신호 봉 기록 → 01:00 이동 유지", k)
+    g = sig(last_move_bar=d23.isoformat())
+    g["peak"] = 27560.0
+    r = bot.h1_track_update(g, datetime(2026, 12, 4, 2, 10, 0, tzinfo=KST), 27550.0, [])
+    chk(r["moves"] and g["sl"] == 27456.5, "봇 00:50~02:10 꺼짐 → 놓친 00시봉 마감 이동을 복귀 때 반영", str(r))
     s = sig(rule="bitgak", direction="SHORT", entry=30476.75, sl=30566.75, last_move_bar=d23.isoformat())
     s["peak"] = 30417.75
     r = bot.h1_track_update(s, datetime(2026, 12, 3, 23, 55, 20, tzinfo=KST), 30440.0, [])
