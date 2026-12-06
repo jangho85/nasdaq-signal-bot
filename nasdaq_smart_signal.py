@@ -535,6 +535,10 @@ def load_bot_state() -> dict:
         "rollover_notified_date": "",
         "last_1h_trade_date": "",
         "last_1h_bar": "",
+        # AI 마을 1일 차 신규 상태 키(밤 손절선·낮장 결과·묵은 신호 알림)
+        "last_1h_stop_sent": None,
+        "last_1h_stale_bar": "",
+        "low_watch": None,
         "last_1h_at01_close_date": "",
         "last_1h_missed_at01_warn_date": "",
         "trade_date": (datetime.now(KST) - timedelta(hours=6)).date().isoformat(),
@@ -1953,6 +1957,25 @@ def build_1h_sl_move_message(kind: str, dr: str, entry: float, prev_sl: float, n
     )
 
 
+def build_1h_night_stop_message(dr: str, entry: float, sl: float, sig: dict, state: dict) -> str:
+    """밤 손절선 1줄 — 이동 알림 OFF여도 00:00·01:00에 HTS 예약가를 맞추게 한다.
+
+    백테스트(run_exit_bitgak·run_exit)는 손절선을 23시·00시봉 마감(=00:00·01:00)에만 옮긴다.
+    재호님이 그 두 시각에 1줄만 확인해 HTS 예약가를 바꾸면 백테스트와 같은 손절 경로가 된다.
+    """
+    sgn = 1.0 if dr == "LONG" else -1.0
+    lock = round_tick(sgn * (sl - entry))
+    rule_txt = rule_kr(sig.get("rule")) or "규칙 미상"
+    return (
+        f"🛡️ 밤 손절선 · 1시간봉 {side_badge(dr)}\n"
+        f"{side_badge(dr)} 1계약 · {rule_txt} · 진입 {fmt_px(to_hts(entry, state))}\n"
+        f"{MSG_DIV}\n"
+        f"👉 HTS 손절 예약을 {fmt_px(to_hts(sl, state))} 로 맞춰 주세요\n"
+        f"💰 확보: {krw_approx(lock * PT_KRW)} ({fmt_pts(lock)}pt · 수수료 전)\n"
+        f"(00:00·01:00 1H 손절 이동 창구에만 발송 · 하루 최대 2줄)"
+    )
+
+
 def build_1h_exit_message(dr: str, entry: float, exit_px: float, pnl_pts: float, state: dict) -> str:
     """1H 손절·추적 청산 알림 — 3줄: 방향 / 진입→청산 가격 / 원화 순손익(수수료 차감)."""
     net = int(round(float(pnl_pts) * PT_KRW - FEE_KRW))
@@ -2107,6 +2130,7 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
     log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=sl, pnl_pts=pnl_pts, telegram_ok=ok,
                     note=f"01시미보호청산 | rule={sig.get('rule', 'unknown')}")
     state["active_1h_signal"] = None
+    state["last_1h_stop_sent"] = None
     state["last_1h_at01_close_date"] = sig.get("session_date") or state.get("last_1h_trade_date") or ""
     save_bot_state(state)
     print(f"[1H 01:00 정리] {now_kst:%m-%d %H:%M} 미보호 포지션 청산 알림 — {dr} {entry:.2f} → {cur_p:.2f} ({pnl_pts:+.2f}pt)")
@@ -2156,6 +2180,14 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, new_sl, sig1h["peak"], state,
                                                            trigger_pts=be_trig), state)
         hit = res["exit_px"] is not None
+        # 이동 알림 OFF여도 00:00·01:00(백테스트 손절 이동 창구)에는 HTS 손절선 1줄만 보낸다.
+        if (not hit) and now_kst.hour in (0, 1) and now_kst.minute <= 10:
+            _sl_now = float(sig1h["sl"])
+            _prev_sent = state.get("last_1h_stop_sent")
+            if _prev_sent is None or abs(_sl_now - float(_prev_sent)) >= 1.0:
+                send_reliable(build_1h_night_stop_message(dr, entry, _sl_now, sig1h, state), state)
+                state["last_1h_stop_sent"] = _sl_now
+                save_bot_state(state)
         if hit:
             cur_p = float(res["exit_px"])   # 손절 예약가(갭이면 그 1분봉 시가)로 기록 — HTS 예약 체결과 같은 기준
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
@@ -2163,6 +2195,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                             note=f"rule={sig1h.get('rule', 'unknown')}")
             send_reliable(build_1h_exit_message(dr, entry, cur_p, pnl_pts, state), state)
             state["active_1h_signal"] = None
+            state["last_1h_stop_sent"] = None
         elif (not overnight_rule) and h1_at01_cleanup_due(now_kst, sig1h, state):
             # C안: 01:00까지 본절·추적 보호가 없던 1H 포지션은 세션당 1회 정리 알림 + 기록
             # (오버나잇 규칙(추세형 3종·빗각)은 01:00 정리 없이 손절 예약만 걸고 밤새 유지)
@@ -2482,6 +2515,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     queue_entry_chart(sig_dir, entry, sl, float(state.get("basis_offset", 43.5)), timeframe="60")
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
+    state["last_1h_stop_sent"] = sl
     state["active_1h_signal"] = {
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
