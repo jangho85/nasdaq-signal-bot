@@ -92,7 +92,7 @@ def test_simulate_and_cli():
         import io
         from contextlib import redirect_stdout
         with redirect_stdout(io.StringIO()):
-            txt = bt.main([c1, "--lower", c5, "--freeze-after-01", "--split-at01"])
+            txt = bt.main([c1, "--lower", c5, "--freeze-after-01", "--split-at01", "--pre-g1"])  # TR90/40 전용 진단
             txt2 = bt.main([c1, "--lower", c5, "--exit-at-01"])
             txt3 = bt.main([c1, "--lower", c5, "--trail", "80,35"])
         chk("01:00 보호됨" in txt and "01:00 미보호" in txt and "00시봉 진입" in txt, "진단 3그룹 표 출력")

@@ -276,13 +276,18 @@ def _sig(rule="bitgak", direction="LONG", entry=21000.0, sl=20945.0, peak=None, 
             "is_switch": False, "last_chk": 0.0, "rule": rule, "session_date": session}
 
 
+def _bar_at_close(now, cur):
+    """직전 마감 1H 봉의 마지막 1분봉(고저=cur) — '그 봉에서 cur 까지 갔다'를 재현(봉 마감 때 손절선 이동)."""
+    return {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
+
+
 def _track(sig, now, cur):
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": sig.get("session_date", ""), "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs, logs = [], []
     p = Patch()
     try:
-        p("_live_price_and_range", lambda since: (cur, cur, cur))
+        p("_live_price_and_bars", lambda since: (cur, [_bar_at_close(now, cur)]))
         p("send_reliable", lambda m, s, reply_markup=None: (msgs.append(m), True)[1])
         p("save_bot_state", lambda s: None)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append({"ev": ev, "dir": d, "px": px, **k}))
@@ -295,30 +300,30 @@ def _track(sig, now, cur):
 def test_bitgak_exit():
     print("\n[(f) 빗각 전용 청산 — 창구 이동 · 01:00 정리 없음]")
     # 창구 밖(01:30) +60pt: 손절선 고정 (4종은 +35에서 본절로 옮겼을 자리)
-    st, msgs, _ = _track(_sig(), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21060.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 20945.0) < 1e-9, "01:30 창구 밖 +60pt → 손절선 그대로",
+    st, msgs, _ = _track(_sig(), datetime(2026, 3, 6, 2, 30, tzinfo=KST), 21060.0)
+    chk(abs(st["active_1h_signal"]["sl"] - 20945.0) < 1e-9, "02:30(01시봉 마감, 창구 밖) +60pt → 손절선 그대로",
         str(st.get("active_1h_signal")))
-    chk(not any("01:00 마감 정리" in m for m in msgs), "01:30에 01:00 정리 알림 없음", str(msgs))
+    chk(not any("01:00 마감 정리" in m for m in msgs), "02:30에 01:00 정리 알림 없음", str(msgs))
     chk(st["active_1h_signal"]["peak"] == 21060.0, "고점(peak)은 계속 추적", str(st["active_1h_signal"]["peak"]))
 
     # 23시 창구 +50pt: 본절(진입+5)
-    st, msgs, _ = _track(_sig(), datetime(2026, 3, 5, 23, 10, tzinfo=KST), 21050.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "23시 +50pt → 본절 21005(진입+5)",
+    st, msgs, _ = _track(_sig(), datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST), 21050.0)
+    chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "23시봉 마감(00:00) +50pt → 본절 21005(진입+5)",
         str(st.get("active_1h_signal")))
     chk(any("본절 이동" in m and "+50pt" in m for m in msgs), "본절 알림에 +50pt 표시", str(msgs))
 
     # +49pt 는 아직 본절 아님
-    st, _, _ = _track(_sig(), datetime(2026, 3, 5, 23, 10, tzinfo=KST), 21049.0)
+    st, _, _ = _track(_sig(), datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST), 21049.0)
     chk(abs(st["active_1h_signal"]["sl"] - 20945.0) < 1e-9, "+49pt → 본절 아직", str(st.get("active_1h_signal")))
 
     # 00시 창구 +150pt: peak-70 추적
-    st, msgs, _ = _track(_sig(), datetime(2026, 3, 5, 0, 10, tzinfo=KST), 21150.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21080.0) < 1e-9, "00시 +150pt → 추적 21080(고점-70)",
+    st, msgs, _ = _track(_sig(), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21150.0)
+    chk(abs(st["active_1h_signal"]["sl"] - 21080.0) < 1e-9, "00시봉 마감(01:00) +150pt → 추적 21080(고점-70)",
         str(st.get("active_1h_signal")))
     chk(any("추적 손절" in m for m in msgs), "추적 손절 알림", str(msgs))
 
     # +149pt 는 본절까지만
-    st, _, _ = _track(_sig(), datetime(2026, 3, 5, 0, 10, tzinfo=KST), 21149.0)
+    st, _, _ = _track(_sig(), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21149.0)
     chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "+149pt → 본절 유지(추적 아직)",
         str(st.get("active_1h_signal")))
 
@@ -334,7 +339,7 @@ def test_bitgak_exit():
     chk(any(l["ev"] == "1H_EXIT" for l in logs), "청산 기록", str(logs))
 
     # 숏 대칭: 00시 +160pt → 저점+70
-    st, _, _ = _track(_sig(direction="SHORT", sl=21055.0), datetime(2026, 3, 5, 0, 10, tzinfo=KST), 20840.0)
+    st, _, _ = _track(_sig(direction="SHORT", sl=21055.0), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 20840.0)
     chk(abs(st["active_1h_signal"]["sl"] - 20910.0) < 1e-9, "숏 +160pt → 20910(저점+70)",
         str(st.get("active_1h_signal")))
 

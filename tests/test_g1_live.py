@@ -222,13 +222,18 @@ def _sig(rule="larry", direction="LONG", entry=21000.0, sl=20950.0, peak=None, s
             "is_switch": False, "last_chk": 0.0, "rule": rule, "session_date": session}
 
 
+def _bar_at_close(now, cur):
+    """직전 마감 1H 봉의 마지막 1분봉(고저=cur) — '그 봉에서 cur 까지 갔다'를 재현(봉 마감 때 손절선 이동)."""
+    return {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
+
+
 def _track(sig, now, cur):
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": sig.get("session_date", ""), "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs, logs = [], []
     p = Patch()
     try:
-        p("_live_price_and_range", lambda since: (cur, cur, cur))
+        p("_live_price_and_bars", lambda since: (cur, [_bar_at_close(now, cur)]))
         p("send_reliable", lambda m, s, reply_markup=None: (msgs.append(m), True)[1])
         p("save_bot_state", lambda s: None)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append({"ev": ev, "dir": d, "px": px, **k}))
@@ -241,23 +246,23 @@ def _track(sig, now, cur):
 def test_trend_overnight_exit():
     print("\n[(e2) 추세 3종 200/100/50 오버나잇 — 실전 추적 경로]")
     for rule in ("larry", "prevday_break", "donchian_55"):
-        st, _, _ = _track(_sig(rule), datetime(2026, 3, 5, 23, 10, tzinfo=KST), 21049.0)
+        st, _, _ = _track(_sig(rule), datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST), 21049.0)
         chk(st["active_1h_signal"]["sl"] == 20950.0, f"{rule}: +49pt → 본절 아직(원 손절)", str(st["active_1h_signal"]["sl"]))
-        st, msgs, _ = _track(_sig(rule), datetime(2026, 3, 5, 23, 10, tzinfo=KST), 21050.0)
+        st, msgs, _ = _track(_sig(rule), datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST), 21050.0)
         chk(st["active_1h_signal"]["sl"] == 21005.0 and any("+50pt" in m for m in msgs),
-            f"{rule}: 23시 +50pt → 본절 21005 알림", str(msgs))
-        st, _, _ = _track(_sig(rule), datetime(2026, 3, 5, 0, 10, tzinfo=KST), 21199.0)
+            f"{rule}: 23시봉 마감(00:00) +50pt → 본절 21005 알림", str(msgs))
+        st, _, _ = _track(_sig(rule), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21199.0)
         chk(st["active_1h_signal"]["sl"] == 21005.0, f"{rule}: +199pt → 추적 아직(본절 유지)", str(st["active_1h_signal"]["sl"]))
-        st, msgs, _ = _track(_sig(rule), datetime(2026, 3, 5, 0, 10, tzinfo=KST), 21200.0)
-        chk(st["active_1h_signal"]["sl"] == 21100.0, f"{rule}: 00시 +200pt → peak-100", str(st["active_1h_signal"]["sl"]))
+        st, msgs, _ = _track(_sig(rule), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21200.0)
+        chk(st["active_1h_signal"]["sl"] == 21100.0, f"{rule}: 00시봉 마감(01:00) +200pt → peak-100", str(st["active_1h_signal"]["sl"]))
 
     # 창구(23·00시) 밖에서는 손절선을 옮기지 않는다(peak 는 계속 추적)
-    st, msgs, _ = _track(_sig("donchian_55"), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21500.0)
+    st, msgs, _ = _track(_sig("donchian_55"), datetime(2026, 3, 6, 2, 30, tzinfo=KST), 21500.0)
     chk(st["active_1h_signal"]["sl"] == 20950.0 and st["active_1h_signal"]["peak"] == 21500.0,
-        "01:30(+500pt): 손절선 고정 · peak만 갱신", str(st["active_1h_signal"]))
-    chk(not any("01:00 마감 정리" in m for m in msgs), "01:30에 01:00 정리 알림 없음", str(msgs))
-    st, _, _ = _track(_sig("donchian_55", peak=21500.0), datetime(2026, 3, 6, 23, 10, tzinfo=KST), 21500.0)
-    chk(st["active_1h_signal"]["sl"] == 21400.0, "다음 날 23시 창구에서 peak-100 로 이동", str(st["active_1h_signal"]["sl"]))
+        "02:30(+500pt, 01시봉 마감 뒤): 손절선 고정 · peak만 갱신", str(st["active_1h_signal"]))
+    chk(not any("01:00 마감 정리" in m for m in msgs), "02:30에 01:00 정리 알림 없음", str(msgs))
+    st, _, _ = _track(_sig("donchian_55", peak=21500.0), datetime(2026, 3, 7, 0, 0, 20, tzinfo=KST), 21500.0)
+    chk(st["active_1h_signal"]["sl"] == 21400.0, "다음 날 23시봉 마감(00:00)에 peak-100 로 이동", str(st["active_1h_signal"]["sl"]))
 
     # 01:00~07:59 미보호여도 정리하지 않는다(오버나잇)
     st, msgs, _ = _track(_sig("larry"), datetime(2026, 3, 6, 2, 0, tzinfo=KST), 21000.0)
@@ -268,11 +273,11 @@ def test_trend_overnight_exit():
     chk(not any("01:00 정리 누락" in m for m in msgs), "08:00 복귀: 미보호 경고 없음(오버나잇 정상)", str(msgs))
 
     # 숏 대칭
-    st, _, _ = _track(_sig("larry", direction="SHORT", sl=21050.0), datetime(2026, 3, 5, 0, 10, tzinfo=KST), 20800.0)
+    st, _, _ = _track(_sig("larry", direction="SHORT", sl=21050.0), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 20800.0)
     chk(st["active_1h_signal"]["sl"] == 20900.0, "숏 +200pt → 저점+100 = 20900", str(st["active_1h_signal"]["sl"]))
 
     # daily_sr 은 현행 그대로(TR90/40 + 01:00 정리)
-    st, _, _ = _track(_sig("daily_sr"), datetime(2026, 3, 5, 0, 10, tzinfo=KST), 21090.0)
+    st, _, _ = _track(_sig("daily_sr"), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21090.0)
     chk(st["active_1h_signal"]["sl"] == 21050.0, "daily_sr: +90pt → 고점-40", str(st["active_1h_signal"]["sl"]))
     st, msgs, _ = _track(_sig("daily_sr"), datetime(2026, 3, 6, 2, 0, tzinfo=KST), 21000.0)
     chk(any("01:00 마감 정리" in m for m in msgs), "daily_sr: 02:00 미보호 → 01:00 정리", str(msgs))

@@ -14,7 +14,7 @@
 """
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -46,13 +46,15 @@ def _track(sig, cur):
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": "2026-03-05", "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs = []
-    saved = {k: getattr(bot, k) for k in ("_live_price_and_range", "send_reliable", "save_bot_state", "log_trade_event")}
-    bot._live_price_and_range = lambda since: (cur, cur, cur)
+    saved = {k: getattr(bot, k) for k in ("_live_price_and_bars", "send_reliable", "save_bot_state", "log_trade_event")}
+    now = datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST)   # 23시봉 마감 직후 — 그 봉 고저(=cur)로 손절 먼저 → 이동
+    bar = {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
+    bot._live_price_and_bars = lambda since: (cur, [bar])
     bot.send_reliable = lambda m, s, reply_markup=None: (msgs.append(m), True)[1]
     bot.save_bot_state = lambda s: None
     bot.log_trade_event = lambda *a, **k: None
     try:
-        bot.process_1h_dayswing(datetime(2026, 3, 6, 0, 20, tzinfo=KST), state)
+        bot.process_1h_dayswing(now, state)
     finally:
         for k, v in saved.items():
             setattr(bot, k, v)
@@ -81,13 +83,13 @@ def test_entry():
     chk(lines[0] == "🟢 롱 진입 · 1시간봉 (NQ 1계약)", "첫 줄 = 방향 + 할 일", lines[0])
     chk("일봉 지지·저항" in m and "daily_sr" not in m, "규칙 한글명(코드명 노출 없음)")
     chk("▶ 진입 21,544" in m and "✖ 손절 21,482 (-62pt)" in m, "진입·손절 HTS 가격")
-    chk("본절(+35pt): 21,579 닿으면 손절 → 21,549" in m, "본절 실가격")
+    chk("본절(+35pt): 21,579 닿으면 봉 마감 때 손절 → 21,549" in m, "본절 실가격")
     chk("추적(+90pt): 21,634부터 고점 -40pt" in m, "추적 실가격")
     chk("🎯 목표: 21,594 (짧게) · 21,694 (길게)" in m, "목표 실가격")
     chk("⚠️ 필요 여유폭: 최소 -62pt (1계약 약 1,661,600원)" in m, "여유폭 줄 유지(규칙 4)")
     chk(m.endswith("❓ 진입하셨나요?"), "진입 확인 질문 유지")
     ms = bot.build_1h_entry_message("🔴 숏", "⚡ 역추세(짧게 추천)", 21500.0, 21562.0, 62.0, st)
-    chk("본절(+35pt): 21,509 닿으면 손절 → 21,539" in ms and "21,454부터 저점 +40pt" in ms and "21,494 (짧게)" in ms,
+    chk("본절(+35pt): 21,509 닿으면 봉 마감 때 손절 → 21,539" in ms and "21,454부터 저점 +40pt" in ms and "21,494 (짧게)" in ms,
         "숏 대칭(가격 아래로)", ms)
 
 

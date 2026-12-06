@@ -263,7 +263,7 @@ def test_1h_rule_logging():
         check("포지션에 rule 저장", (st.get("active_1h_signal") or {}).get("rule") == "prevday_break", str(st.get("active_1h_signal")))
         # 손절 터치 → 1H_EXIT note에도 rule
         pos = st["active_1h_signal"]
-        p("_live_price_and_range", lambda since: (float(pos["sl"]) - 1.0, None, None))
+        p("_live_price_and_bars", lambda since: (float(pos["sl"]) - 1.0, []))
         bot.process_1h_dayswing(now + timedelta(minutes=5), st)
         ex = [l for l in logs if l[0] == "1H_EXIT"]
         check("1H_EXIT note에 rule=prevday_break", bool(ex) and ex[0][2] == "rule=prevday_break", str(ex))

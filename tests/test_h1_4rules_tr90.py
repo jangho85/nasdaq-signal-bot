@@ -89,6 +89,11 @@ def _sig(direction="LONG", entry=21000.0, sl=20950.0, peak=None, be=False, sessi
             "is_switch": False, "last_chk": 0.0, "rule": "daily_sr", "session_date": session}
 
 
+def _bar_at_close(now, cur):
+    """직전 마감 1H 봉의 마지막 1분봉(고저=cur) — '그 봉에서 cur 까지 갔다'를 재현(봉 마감 때 손절선 이동)."""
+    return {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
+
+
 def _track(sig, now, cur):
     """보유 1H 포지션 추적 1회 — (state, 보낸 알림, 매매일지 기록)."""
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
@@ -96,7 +101,7 @@ def _track(sig, now, cur):
     msgs, logs = [], []
     p = Patch()
     try:
-        p("_live_price_and_range", lambda since: (cur, cur, cur))
+        p("_live_price_and_bars", lambda since: (cur, [_bar_at_close(now, cur)]))
         p("send_reliable", lambda m, s, reply_markup=None: (msgs.append(m), True)[1])
         p("save_bot_state", lambda s: None)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append({"ev": ev, "dir": d, "px": px, **k}))
@@ -144,7 +149,7 @@ def test_message_text():
     msg = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20950.0, 50.0,
                                      {"basis_offset": 0.0})
     chk("추적(+90pt): 21,090부터 고점 -40pt" in msg, "진입 알림 보호 문구 = +90pt / -40pt (실가격)", msg)
-    chk("본절(+35pt): 21,035 닿으면 손절 → 21,005" in msg, "진입 알림 본절 문구 = +35pt (실가격)", msg)
+    chk("본절(+35pt): 21,035 닿으면 봉 마감 때 손절 → 21,005" in msg, "진입 알림 본절 문구 = +35pt (실가격)", msg)
     chk("+80pt" not in msg and "-35pt 추적" not in msg, "옛 80/35 문구 없음", msg)
 
 

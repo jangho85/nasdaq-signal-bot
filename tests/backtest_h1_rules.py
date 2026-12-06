@@ -16,7 +16,11 @@ CSV 형식(헤더 필수, KST 봉 시작 시각): time,open,high,low,close[,volu
 판정 시각: 22시봉 마감 = 23:30(창구 오픈, 현재가는 --lower price_at 필요), 23시봉 = 00:00, 00시봉 = 01:00.
 --lower 가 없으면 22시봉 판정은 뺀다(낙관 편향 방지).
 
-[실전 기본 모드] 2026-12-04부터 실전 1H는 C안 = `--at01 protect_or_close`(01:00 신규 진입 없음 +
+[G1 기본 — 2026-12-06] 옵션 없이 돌리면 실전 G1과 같은 조건(빗각·donchian_55·바닥 숏 차단·손절 하한 30pt·
+추세형 3종 200/100/50 오버나잇·--at01 protect_or_close)이다. G1 이전 동작은 `--pre-g1`.
+research/hold_longer/run_lib.py 의 G1 엔진과 같은 거래를 낸다(nq_1h·nq_5m 2026-09~12, 33건·+1,949.8pt 일치).
+
+[실전 기본 모드(옛 설명)] 2026-12-04부터 실전 1H는 C안 = `--at01 protect_or_close`(01:00 신규 진입 없음 +
 01:00 미보호 포지션 청산)이다. 이 스크립트의 **기본 모드는 비교 기준선(구 동작: 00시봉 진입 포함)**이므로,
 실전과 같은 조건으로 비교하려면 `--at01 protect_or_close`를 붙인다.
 
@@ -52,6 +56,12 @@ TRENDLINE_FILTER = True
 #   exit: 빗각 거래 전용 청산 (시작pt, 간격pt, 본절트리거pt) 또는 None(= 4종과 같은 TR90/40·C안)
 BITGAK = None
 BITGAK_DEFAULT = {"k": 3, "w": 48, "r": 12, "exit": (150.0, 70.0, 50.0)}
+# [G1 실전 기본 — 2026-12-06] 기본으로 켠다(실전 nasdaq_smart_signal 과 같은 조건). `--pre-g1` 이면 G1 이전 하네스.
+#   진입: + donchian_55(마지막 순위) · 빗각(3,48,12) · 바닥 숏 차단(20세션 저가 위 3×ATR, 60세션 이상) · 손절 하한 30pt
+#   청산: 추세형 3종(larry·prevday_break·donchian_55) = 200/100/50 오버나잇(23·00시봉 마감에만 이동),
+#         빗각 = 150/70/50 오버나잇, daily_sr·ema20_pullback = TR90/40 + 01:00 정리(--at01 protect_or_close 기본)
+G1 = False
+G1_TREND_EXIT = (bot.H1_TREND_TRAIL_START_PTS, bot.H1_TREND_TRAIL_GAP_PTS, bot.H1_TREND_BE_TRIGGER_PTS)
 
 
 def load_csv(path):
@@ -92,11 +102,18 @@ def prepare(bars):
         else:
             day_hl[s][0] = max(day_hl[s][0], b["high"])
             day_hl[s][1] = min(day_hl[s][1], b["low"])
-    ctx = {"day_hl": day_hl, "sessions": order, "sr": {}}
+    # 바닥 숏 차단용: 세션 s 시작 시점의 직전 20세션 최저가(직전 세션이 60개 이상일 때만) — 실전 h1_session_lows 와 같은 조건
+    lo20 = {}
+    for k, s in enumerate(order):
+        if k >= bot.BOTTOM_SHORT_MIN_SESSIONS:
+            lo20[s] = min(day_hl[x][1] for x in order[k - bot.BOTTOM_SHORT_SESSIONS:k])
+    ctx = {"day_hl": day_hl, "sessions": order, "sr": {}, "lo20": lo20}
     return ctx
 
 
 def sl_pts_of(atr):
+    if G1:
+        return bot.h1_sl_pts(atr)   # min(90, max(30, round(ATR×1.1))) — 실전과 같은 함수
     return min(90.0, max(45.0, float(round(atr * 1.1))))
 
 
@@ -270,14 +287,14 @@ def bitgak_signal(bars, ctx, i):
                              pivots=_bitgak_pivots(bars, ctx, BITGAK["k"]))
 
 
-def run_exit_bitgak(bars, i0, side, entry, sl, pre=None):
+def run_exit_bitgak(bars, i0, side, entry, sl, pre=None, exit_=None):
     """빗각 거래 전용 청산: 손절선은 창구 봉(23시·00시봉)에서만 옮긴다(창구 밖 고정 = 실전 조건).
 
     수익(peak 기준)이 be 이상이면 본절(entry±5), act 이상이면 peak∓dist. 01:00 정리(at01)는 적용하지 않는다
     (손절 예약을 걸어 둔 채 오버나잇 보유). 같은 봉 안에서는 손절 먼저. 보호선 계산은 실전
     bot.bitgak_protect_sl 과 같은 함수를 쓴다(단일 소스).
     """
-    act, dist, be = BITGAK["exit"]
+    act, dist, be = exit_ or BITGAK["exit"]   # exit_: G1 추세형 3종(200,100,50)
     sgn = 1 if side == "LONG" else -1
     st = {"sl": sl, "peak": entry}
 
@@ -343,6 +360,16 @@ def judge(bars, ctx, i):
         sd = bitgak_signal(bars, ctx, i)
         if sd:
             out["bitgak"] = sd
+    if "donchian_55" in RULE_ORDER:
+        dc = bot.donchian55_signal(bars, i)
+        if dc:
+            out["donchian_55"] = dc
+    if G1:
+        # 바닥 숏 차단: 20세션 저가 위 3×ATR 이내 SHORT 는 버리고 다음 규칙으로(실전 h1_bottom_short_blocked)
+        lows = ctx["lo20"].get(sess_of(b["dt"] + timedelta(hours=1)))
+        for r in [r for r, sd in out.items() if sd == "SHORT"]:
+            if bot.h1_bottom_short_blocked("SHORT", c, b["low"], b["atr14"], [lows] if lows is not None else None):
+                out.pop(r)
     return out
 
 
@@ -383,7 +410,9 @@ def simulate(bars, i_from, i_to, rules, lower=None, ctx=None, freeze_after_01=Fa
                     entry = bot.round_tick(px)
                     sl = bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts)
                     pre = lower.between(close_at + timedelta(minutes=30), close_at + timedelta(hours=1))
-                    if rule == "bitgak" and BITGAK["exit"]:
+                    if G1 and rule in bot.H1_TREND_RULES:
+                        j, pnl = run_exit_bitgak(bars, i + 2, side, entry, sl, pre=pre, exit_=G1_TREND_EXIT)
+                    elif rule == "bitgak" and BITGAK["exit"]:
                         j, pnl = run_exit_bitgak(bars, i + 2, side, entry, sl, pre=pre)
                     else:
                         j, pnl = run_exit(bars, i + 2, side, entry, sl, False, pre=pre, freeze_after_01=freeze_after_01,
@@ -391,7 +420,9 @@ def simulate(bars, i_from, i_to, rules, lower=None, ctx=None, freeze_after_01=Fa
                 else:
                     entry = bot.round_tick(b["close"])
                     sl = bot.round_tick(entry - sl_pts) if side == "LONG" else bot.round_tick(entry + sl_pts)
-                    if rule == "bitgak" and BITGAK["exit"]:
+                    if G1 and rule in bot.H1_TREND_RULES:
+                        j, pnl = run_exit_bitgak(bars, i + 1, side, entry, sl, exit_=G1_TREND_EXIT)
+                    elif rule == "bitgak" and BITGAK["exit"]:
                         j, pnl = run_exit_bitgak(bars, i + 1, side, entry, sl)
                     else:
                         j, pnl = run_exit(bars, i + 1, side, entry, sl, False, freeze_after_01=freeze_after_01,
@@ -590,6 +621,19 @@ def configure_bitgak(spec, exit_spec="150,70,50"):
         RULE_ORDER = RULE_ORDER + ("bitgak",)
 
 
+def configure_g1(on=True):
+    """G1 실전 기본 조건 켜기/끄기. 켜면 빗각(3,48,12 · 150,70,50)과 donchian_55 를 RULE_ORDER 에 넣는다."""
+    global G1, RULE_ORDER
+    G1 = bool(on)
+    if G1:
+        if BITGAK is None:
+            configure_bitgak("3,48,12", "150,70,50")
+        if "donchian_55" not in RULE_ORDER:
+            RULE_ORDER = RULE_ORDER + ("donchian_55",)
+    else:
+        RULE_ORDER = tuple(r for r in RULE_ORDER if r != "donchian_55")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("csv")
@@ -607,18 +651,30 @@ def main(argv=None):
                     help="[백테스트 전용] 상태형 앵커 빗각 규칙을 마지막 순위로 추가한 조합을 표에 넣는다. 기본 3,48,12(실전 값)")
     ap.add_argument("--bitgak-exit", default="150,70,50", metavar="ACT,DIST,BE",
                     help="빗각 거래 전용 청산(창구 봉에서만 이동). 'base' 면 4종과 같은 TR90/40·C안. 기본 150,70,50")
+    ap.add_argument("--pre-g1", action="store_true",
+                    help="G1(2026-12-06) 이전 하네스 동작: donchian·바닥 숏 차단·SL 하한 30·추세 오버나잇 없이, 손절 하한 45pt")
     args = ap.parse_args(argv)
-    configure_bitgak(args.bitgak, args.bitgak_exit)
+    if args.pre_g1:
+        configure_g1(False)
+        configure_bitgak(args.bitgak, args.bitgak_exit)
+    else:
+        configure_bitgak(args.bitgak or "3,48,12", args.bitgak_exit)
+        configure_g1(True)
     bars = load_csv(args.csv)
     lower = Lower(load_csv(args.lower)) if args.lower else None
     lo = datetime.strptime(args.d_from, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_from else bars[0]["dt"]
     hi = datetime.strptime(args.d_to, "%Y-%m-%d").replace(tzinfo=bot.KST) if args.d_to else bars[-1]["dt"] + timedelta(hours=1)
     at01 = "exit" if args.exit_at_01 else args.at01
+    if G1 and at01 is None:
+        at01 = "protect_or_close"   # 실전 C안(daily_sr 01:00 정리 · 00시봉 신규 진입 없음)
     trail = tuple(float(x) for x in args.trail.split(",")) if args.trail else None
     text, _, _ = run(bars, lower, lo, hi, freeze_after_01=args.freeze_after_01, tp_pts=args.tp, weekly_limit=args.weekly_limit,
                      at01=at01, trail=trail)
     if args.split_at01:
-        text += "\n\n" + split_at01_report(bars, lower, lo, hi)
+        if G1:
+            text += "\n\n※ --split-at01 진단은 TR90/40 전용입니다. `--pre-g1` 과 함께 쓰세요."
+        else:
+            text += "\n\n" + split_at01_report(bars, lower, lo, hi)
     print(text)
     return text
 
