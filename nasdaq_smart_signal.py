@@ -2012,14 +2012,17 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     day_line = "⏸️ 관망 (추세·슈퍼트렌드 불일치)"
 
                 # ⚡ 본장용 1순위 (1년 수익률 1등: 1H 래리돌파)
+                # 실전 래리는 1H 봉 '종가' 판정 → 브리핑 가격은 22시봉 종가 기준선이다(장중 돌파 예약은 PR #4로 기각).
                 prev_rng_a = float(last_a["high"]) - float(last_a["low"])
                 cur_open_a = float(bars_a[-1]["close"])
                 if st_a == 1:
                     l_ep = cur_open_a + 0.5 * prev_rng_a
-                    larry_line = f"🟢 롱\n▶ 돌파 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep - sl_1h, view_a))} (-{sl_1h:.0f}pt)"
+                    larry_line = (f"🟢 롱 대기\n▶ 22시봉 종가가 {fmt_px(to_hts(l_ep, view_a))} 위에서 마감하면 23:30 진입 알림"
+                                  f" · ✖ 손절 약 -{sl_1h:.0f}pt\n(장중 돌파 예약 금지 · 봉 마감 판정)")
                 else:
                     l_ep = cur_open_a - 0.5 * prev_rng_a
-                    larry_line = f"🔴 숏\n▶ 이탈 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep + sl_1h, view_a))} (-{sl_1h:.0f}pt)"
+                    larry_line = (f"🔴 숏 대기\n▶ 22시봉 종가가 {fmt_px(to_hts(l_ep, view_a))} 아래에서 마감하면 23:30 진입 알림"
+                                  f" · ✖ 손절 약 -{sl_1h:.0f}pt\n(장중 이탈 예약 금지 · 봉 마감 판정)")
                 if "larry" not in H1_RULES:
                     larry_line = "⏸️ 래리 규칙 OFF (H1_RULES) — 오늘 밤 래리 신호 없음"
                 sw_line, lg_line = "없음", "없음"
