@@ -2313,6 +2313,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 )
                 if _mg_txt:
                     msg_2230 += f"\n{MSG_DIV}\n{_mg_txt}"
+                _exp_txt = night_exposure_block(_mg_items)
+                if _exp_txt:
+                    msg_2230 += f"\n{MSG_DIV}\n{_exp_txt}"
                 _d_key = to_et(now_kst).strftime("%Y-%m-%d")
                 _evs = list(_DYNAMIC_MACRO_EVENTS.get(_d_key, [])) + ([MACRO_EVENTS_ET[_d_key]] if _d_key in MACRO_EVENTS_ET else [])
                 for _e in _evs:
@@ -3511,6 +3514,36 @@ def margin_block(items: list) -> str:
     lines = ["⚠️ 필요 여유폭 (1계약 · 1pt = 26,800원)"]
     for lbl, pts in rows:
         lines.append(f"  • {lbl}: 최소 -{pts:.0f}pt (약 {int(round(pts * PT_KRW)):,}원)")
+    return "\n".join(lines)
+
+
+def night_exposure_block(items: list) -> str:
+    """22:30 브리핑 하단 — 그 밤 내민 자리를 전부 걸었을 때의 '합산' 손절 노출.
+
+    margin_block 은 자리별 여유폭만 보여 준다. 자리가 늘면 계약 수도 같이 늘어나는데
+    (1계약 원칙은 자리 사이에서 지켜지지 않는다), 합계·계약 수·손실한도 대비 배수를
+    한 번에 보여 준다. items: [(자리 이름, 손절폭 pt), ...]
+
+    ※ 낮장·일봉·주봉 자리는 trade_log.csv 에 남지 않아 일일·주간 손실한도 집계 밖이다.
+    """
+    rows = [(str(lbl), abs(float(pts))) for lbl, pts in items if pts]
+    if not rows:
+        return ""
+    total = sum(p for _, p in rows)
+    krw = int(round(total * PT_KRW))
+    head = (f"🧮 이 밤 합산 노출 — {len(rows)}자리 전부 체결 시 {len(rows)}계약" if len(rows) > 1
+            else "🧮 이 밤 노출 — 1계약")
+    lines = [head, f"  • 최악 -{total:.0f}pt (약 {krw:,}원)"]
+    mult = []
+    if DAILY_LOSS_LIMIT_KRW > 0:
+        mult.append(f"일일 한도(-{DAILY_LOSS_LIMIT_KRW:,}원)의 {krw / DAILY_LOSS_LIMIT_KRW:.1f}배")
+    if WEEKLY_LOSS_LIMIT_KRW > 0:
+        mult.append(f"주간 한도(-{WEEKLY_LOSS_LIMIT_KRW:,}원)의 {krw / WEEKLY_LOSS_LIMIT_KRW:.1f}배")
+    if mult:
+        lines.append("  • " + " · ".join(mult))
+    if len(rows) >= 2:
+        lines.append("  • ⚠️ 한 자리만 (1계약 원칙) — 동시 체결은 계획 밖")
+    lines.append("  • 자동 잠금(손실한도)은 1H·5분봉 청산만 집계 — 낮장·스윙·장기 제외")
     return "\n".join(lines)
 
 
