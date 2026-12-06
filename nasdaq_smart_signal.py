@@ -1546,6 +1546,73 @@ def h1_is_overnight(rule: str | None) -> bool:
     return rule in H1_OVERNIGHT_RULES
 
 
+def h1_closed_bar_start(now_kst: datetime) -> datetime:
+    """now_kst 시점에 가장 최근 마감된 1H 봉의 시작 시각(KST 정시)."""
+    return now_kst.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+
+
+def h1_track_update(sig: dict, now_kst: datetime, cur_p: float, bars_1m: list[dict]) -> dict:
+    """1H 보유 포지션 1회 추적 — 백테스트(run_exit · run_exit_bitgak)와 같은 순서로 판정한다.
+
+    ① 직전 확인 이후 1분봉을 시간순으로 보며 '현재' 손절선에 닿았는지 먼저 본다(봉 안에서는 손절 먼저).
+    ② 1H 봉이 새로 마감됐으면(sig["last_move_bar"] 와 다르면) 그 봉까지의 peak 로 본절·추적선을 옮긴다.
+       추세형 3종·빗각은 마감 봉이 23시봉·00시봉일 때만(= 00:00·01:00), daily_sr 등은 매 봉 마감마다.
+    ③ 마감 이후(현재 봉) 1분봉·현재가는 새 손절선으로 다시 본다.
+    봉 중간에는 손절선을 옮기지 않는다 — 예전처럼 장중 고점으로 본절을 올렸다가 같은 봉 안에서 되돌림에
+    걸려 청산되는 일(백테스트에는 없는 청산)을 없앤다.
+
+    청산가는 손절 예약가(그 1분봉이 손절선 너머에서 시작했으면 그 시가)로 돌려준다.
+    sig 의 sl·peak·last_move_bar 를 갱신한다. 반환: {"exit_px": float|None, "moves": [(kind, 이전sl, 새sl)]}.
+    """
+    ex = h1_exit_params(sig.get("rule"))
+    dr = sig["dir"]
+    sgn = 1.0 if dr == "LONG" else -1.0
+    entry = float(sig["entry"])
+    closed = h1_closed_bar_start(now_kst)
+    cur_start = closed + timedelta(hours=1)
+    closed_key = closed.isoformat()
+    pending = sig.get("last_move_bar") != closed_key
+    seq = sorted(bars_1m or [], key=lambda b: b["dt"])
+    pre = [b for b in seq if b["dt"] < cur_start] if pending else []
+    post = [b for b in seq if b["dt"] >= cur_start] if pending else seq
+
+    def _scan(bars_):
+        sl = float(sig["sl"])
+        for b in bars_:
+            lo, hi, op = float(b["low"]), float(b["high"]), float(b["open"])
+            if dr == "LONG" and lo <= sl:
+                return min(op, sl)
+            if dr == "SHORT" and hi >= sl:
+                return max(op, sl)
+            fav = hi if dr == "LONG" else lo
+            sig["peak"] = max(float(sig["peak"]), fav) if dr == "LONG" else min(float(sig["peak"]), fav)
+        return None
+
+    px = _scan(pre)
+    if px is not None:
+        return {"exit_px": round_tick(px), "moves": []}
+    moves = []
+    if pending:
+        if ex["move_hours"] is None or closed.hour in ex["move_hours"]:
+            old = float(sig["sl"])
+            ns = bitgak_protect_sl(dr, entry, float(sig["peak"]), ex["start"], ex["gap"], ex["be"], ex["lock"])
+            if ns is not None:
+                new = max(old, ns) if dr == "LONG" else min(old, ns)
+                if new != old:
+                    sig["sl"] = new
+                    gain = (float(sig["peak"]) - entry) * sgn
+                    moves.append(("trail" if gain >= ex["start"] else "be", old, new))
+        sig["last_move_bar"] = closed_key
+    px = _scan(post)
+    if px is None:
+        sl = float(sig["sl"])
+        if (dr == "LONG" and cur_p <= sl) or (dr == "SHORT" and cur_p >= sl):
+            px = cur_p   # 1분봉이 비어 꼬리를 못 본 경우: 현재가로 기록
+        else:
+            sig["peak"] = max(float(sig["peak"]), cur_p) if dr == "LONG" else min(float(sig["peak"]), cur_p)
+    return {"exit_px": None if px is None else round_tick(px), "moves": moves}
+
+
 def donchian55_signal(bars: list[dict], i: int | None = None, n: int = DONCHIAN_N) -> str | None:
     """돈치안 55봉 돌파 — i 봉 종가가 직전 n봉 최고가 위(신고가)·최저가 아래(신저가)를 이번 봉에서 새로 돌파.
 
@@ -1842,73 +1909,39 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         ex = h1_exit_params(sig1h.get("rule"))
         be_trig, be_lock, tr_start, tr_gap = ex["be"], ex["lock"], ex["start"], ex["gap"]
         overnight_rule = not ex["at01"]
-        can_move = ex["move_hours"] is None or now_kst.hour in ex["move_hours"]
         # 01:00~07:59 내내 봇이 꺼져 있었으면 미보호 포지션이 그대로 남는다 →
         # 소급 청산·기록은 하지 않되 HTS 확인 경고를 세션당 1회 보낸다(포지션 추적은 계속).
         # 오버나잇 규칙(추세형 3종·빗각)은 밤새 보유가 정상이므로 이 경고 대상이 아니다.
         if (not overnight_rule) and h1_missed_at01_warn_due(now_kst, sig1h, state):
             warn_missed_1h_at01(now_kst, sig1h, state)
-        # 현재가·직전 확인 이후 1분봉 고저를 1회 수집으로 함께 구한다(기존 2회 순차 호출 병합)
-        cur_p, ext_hi, ext_lo = _live_price_and_range(float(sig1h.get("last_chk", time.time() - 60.0)))
+        # 현재가와 직전 확인 이후 1분봉(꼬리 확인용)을 1회 수집으로 함께 구한다
+        cur_p, bars_1m = _live_price_and_bars(float(sig1h.get("last_chk", time.time() - 60.0)))
         if cur_p is None:
             return
         dr = sig1h["dir"]
         entry = float(sig1h["entry"])
-        old_sl = float(sig1h["sl"])
-        last_notified_sl = float(sig1h.get("last_notified_sl", old_sl))
+        last_notified_sl = float(sig1h.get("last_notified_sl", sig1h["sl"]))
         # 표시용: 사용자가 HTS에 마지막으로 걸어 둔 손절(본절 알림 후면 본절가) — 판정에는 쓰지 않음
-        _be_px = round_tick(entry + be_lock) if sig1h["dir"] == "LONG" else round_tick(entry - be_lock)
+        _be_px = round_tick(entry + be_lock) if dr == "LONG" else round_tick(entry - be_lock)
         _told_sl = last_notified_sl
         if sig1h.get("be_notified"):
-            _told_sl = max(_told_sl, _be_px) if sig1h["dir"] == "LONG" else min(_told_sl, _be_px)
-        old_peak = float(sig1h["peak"])
+            _told_sl = max(_told_sl, _be_px) if dr == "LONG" else min(_told_sl, _be_px)
         sig1h["last_chk"] = time.time()
-        if dr == "LONG":
-            sig1h["peak"] = max(old_peak, cur_p, ext_hi if ext_hi is not None else cur_p)
-            gain = sig1h["peak"] - entry
-            if can_move and gain >= tr_start:
-                new_sl = max(old_sl, round_tick(sig1h["peak"] - tr_gap))
-                if new_sl > old_sl:
-                    sig1h["sl"] = new_sl
-                    if new_sl - last_notified_sl >= 10.0:
-                        sig1h["last_notified_sl"] = new_sl
-                        send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
-            elif can_move and gain >= be_trig:
-                be_sl = round_tick(entry + be_lock)
-                if be_sl > old_sl:
-                    sig1h["sl"] = be_sl
-                    if not sig1h.get("be_notified", False):
-                        sig1h["be_notified"] = True
-                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state,
-                                                               trigger_pts=be_trig), state)
-            _w = ext_lo is not None and ext_lo <= old_sl
-            hit = cur_p <= float(sig1h["sl"]) or _w
-            if _w and cur_p > old_sl:
-                cur_p = old_sl  # 꼬리로 손절선 터치: 손절가 기준으로 기록
-        else:
-            sig1h["peak"] = min(old_peak, cur_p, ext_lo if ext_lo is not None else cur_p)
-            gain = entry - sig1h["peak"]
-            if can_move and gain >= tr_start:
-                new_sl = min(old_sl, round_tick(sig1h["peak"] + tr_gap))
-                if new_sl < old_sl:
-                    sig1h["sl"] = new_sl
-                    if last_notified_sl - new_sl >= 10.0:
-                        sig1h["last_notified_sl"] = new_sl
-                        send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
-            elif can_move and gain >= be_trig:
-                be_sl = round_tick(entry - be_lock)
-                if be_sl < old_sl:
-                    sig1h["sl"] = be_sl
-                    if not sig1h.get("be_notified", False):
-                        sig1h["be_notified"] = True
-                        send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, be_sl, sig1h["peak"], state,
-                                                               trigger_pts=be_trig), state)
-            _w = ext_hi is not None and ext_hi >= old_sl
-            hit = cur_p >= float(sig1h["sl"]) or _w
-            if _w and cur_p < old_sl:
-                cur_p = old_sl
-
+        # 손절선은 1H 봉이 마감될 때만 옮긴다(백테스트 run_exit·run_exit_bitgak 과 같은 순서:
+        # 그 봉 안에서는 손절 먼저 → 봉 마감 고점으로 본절·추적 이동). 2026-12-06 실전·백테스트 일치화.
+        res = h1_track_update(sig1h, now_kst, cur_p, bars_1m)
+        for kind, prev_sl, new_sl in res["moves"]:
+            if kind == "trail":
+                if abs(new_sl - last_notified_sl) >= 10.0:
+                    sig1h["last_notified_sl"] = new_sl
+                    send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
+            elif not sig1h.get("be_notified", False):
+                sig1h["be_notified"] = True
+                send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, new_sl, sig1h["peak"], state,
+                                                       trigger_pts=be_trig), state)
+        hit = res["exit_px"] is not None
         if hit:
+            cur_p = float(res["exit_px"])   # 손절 예약가(갭이면 그 1분봉 시가)로 기록 — HTS 예약 체결과 같은 기준
             pnl_pts = round_tick(cur_p - entry) if dr == "LONG" else round_tick(entry - cur_p)
             log_trade_event("1H_EXIT", dr, cur_p, state, sl_oanda=float(sig1h["sl"]), pnl_pts=pnl_pts, telegram_ok=True,
                             note=f"rule={sig1h.get('rule', 'unknown')}")
@@ -2234,7 +2267,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
         "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False, "last_chk": time.time(),
-        "rule": rule_1h, "session_date": s_date,
+        "rule": rule_1h, "session_date": s_date, "last_move_bar": last["dt"].isoformat(),
     }
     save_bot_state(state)
 
@@ -2264,6 +2297,15 @@ def _live_price_and_range(since_ts: float) -> tuple[float | None, float | None, 
     if not sel:
         return cur, None, None
     return cur, max(float(b["high"]) for b in sel), min(float(b["low"]) for b in sel)
+
+
+def _live_price_and_bars(since_ts: float) -> tuple[float | None, list[dict]]:
+    """현재가와 since_ts 가 속한 1분봉부터의 1분봉 목록(시간순)을 1회 수집으로 구한다."""
+    bars_tv, _src = _tv_fetch_timed("1", 12, TV_SYMBOL)
+    if not bars_tv:
+        return None, []
+    cut = since_ts - (since_ts % 60)
+    return float(bars_tv[-1]["close"]), [b for b in bars_tv if b["dt"].timestamp() >= cut]
 
 
 def fetch_1m_range_since(since_ts: float) -> tuple[float | None, float | None]:

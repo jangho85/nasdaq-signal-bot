@@ -14,7 +14,7 @@
 """
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -46,13 +46,15 @@ def _track(sig, cur):
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": "2026-03-05", "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs = []
-    saved = {k: getattr(bot, k) for k in ("_live_price_and_range", "send_reliable", "save_bot_state", "log_trade_event")}
-    bot._live_price_and_range = lambda since: (cur, cur, cur)
+    saved = {k: getattr(bot, k) for k in ("_live_price_and_bars", "send_reliable", "save_bot_state", "log_trade_event")}
+    now = datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST)   # 23시봉 마감 직후 — 그 봉 고저(=cur)로 손절 먼저 → 이동
+    bar = {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
+    bot._live_price_and_bars = lambda since: (cur, [bar])
     bot.send_reliable = lambda m, s, reply_markup=None: (msgs.append(m), True)[1]
     bot.save_bot_state = lambda s: None
     bot.log_trade_event = lambda *a, **k: None
     try:
-        bot.process_1h_dayswing(datetime(2026, 3, 6, 0, 20, tzinfo=KST), state)
+        bot.process_1h_dayswing(now, state)
     finally:
         for k, v in saved.items():
             setattr(bot, k, v)
