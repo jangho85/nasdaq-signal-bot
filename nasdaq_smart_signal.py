@@ -2306,9 +2306,19 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 if lg_s:
                     _mg_items.append(("주봉 장기", abs(float(lg_s["limit_entry"]) - float(lg_s["sl_ref"]))))
                 _mg_txt = margin_block(_mg_items)
+                _low_note = ""
+                _lw = state.get("low_watch")
+                if _lw:
+                    # 5분봉으로 사후 판정(하루 = 300봉). 실패하면 1H 봉으로 근사 판정.
+                    _lv_bars, _ = _tv_fetch_timed("5", 300, TV_SYMBOL)
+                    _lr = check_low_order_result(_lv_bars or bars_a, _lw)
+                    if _lr["state"] in ("unfilled", "closed"):
+                        _low_note = low_order_result_line(_lr) + "\n\n"
+                        state["low_watch"] = None
+                    # filled(진행 중)는 조용히 추적 지속 — 매일 같은 줄을 반복하지 않는다
                 msg_2230 = (
                     f"🌙 22:30 자기 전 브리핑 (NQ 1계약)\n\n"
-                    f"① 낮장 지정가 · 1H EMA60 {day_line}\n\n"
+                    f"{_low_note}① 낮장 지정가 · 1H EMA60 {day_line}\n\n"
                     f"② 본장 돌파 · 1H 래리 {larry_line}{extra_sw}"
                 )
                 if _mg_txt:
@@ -2323,6 +2333,12 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 if now_kst.weekday() == 4:
                     msg_2230 += "\n⚠️ 금요일: 미체결 지정가는 토 07:00(주말 휴장) 전 취소"
                 send_reliable(msg_2230, state)
+                # 오늘 밤 낮장 자리를 다음 브리핑에서 결과 확인할 수 있게 남긴다(주문을 실제로 걸었는지는 재호님만 안다).
+                state["low_watch"] = ({"created": now_kst.isoformat(),
+                                      "until": low_order_until(now_kst).isoformat(),
+                                      "side": ("LONG" if want_dir == 1 else "SHORT"),
+                                      "limit": round(float(e60a), 2), "sl": round(float(day_sl), 2),
+                                      "tp": round(float(day_tp), 2)} if day_active else None)
                 state["last_2230_brief_date"] = s_date
                 save_bot_state(state)
         except Exception:
@@ -3545,6 +3561,74 @@ def night_exposure_block(items: list) -> str:
         lines.append("  • ⚠️ 한 자리만 (1계약 원칙) — 동시 체결은 계획 밖")
     lines.append("  • 자동 잠금(손실한도)은 1H·5분봉 청산만 집계 — 낮장·스윙·장기 제외")
     return "\n".join(lines)
+
+
+def check_low_order_result(bars: list[dict], watch: dict) -> dict:
+    """어젯밤 낮장 지정가의 체결·청산을 하위 봉(5분 권장)으로 사후 판정한다(기록·보고 전용).
+
+    watch = {"created": ISO 시각, "until": ISO 시각(주문 취소 시점), "side": LONG/SHORT,
+             "limit": px, "sl": px, "tp": px}
+    반환 = {"state": "unfilled" | "filled" | "closed", "pnl_pts": float|None, "exit_px": float|None, "exit_kind": str|None}
+    · 주문 수명(created~until) 사이에 지정가에 닿아야 '체결'이다(수명 뒤 터치는 무효).
+    · 한 봉 안에서 손절·목표가 겹치면 보수적으로 손절을 먼저 본다.
+    """
+    side = str(watch.get("side"))
+    lim, sl, tp = float(watch["limit"]), float(watch["sl"]), float(watch["tp"])
+    try:
+        t0 = datetime.fromisoformat(str(watch["created"]))
+        t1 = datetime.fromisoformat(str(watch.get("until"))) if watch.get("until") else None
+    except Exception:
+        return {"state": "unfilled", "pnl_pts": None, "exit_px": None, "exit_kind": None}
+    filled = False
+    for b in bars:
+        if b["dt"] < t0:
+            continue
+        if not filled and t1 is not None and b["dt"] >= t1:
+            break                      # 주문 수명 종료 — 이후 터치는 체결이 아니다
+        if not filled:
+            if (side == "LONG" and float(b["low"]) <= lim) or (side == "SHORT" and float(b["high"]) >= lim):
+                filled = True
+                # 지정가보다 유리하게 열렸으면 시가에 체결된다(매수 지정가는 아래로 갭 시 시가).
+                entry = min(lim, float(b["open"])) if side == "LONG" else max(lim, float(b["open"]))
+            else:
+                continue
+        if side == "LONG":
+            if float(b["low"]) <= sl:
+                px = min(float(b["open"]), sl)
+                return {"state": "closed", "pnl_pts": round(px - entry, 2), "exit_px": px, "exit_kind": "SL"}
+            if float(b["high"]) >= tp:
+                px = max(float(b["open"]), tp)
+                return {"state": "closed", "pnl_pts": round(px - entry, 2), "exit_px": px, "exit_kind": "TP"}
+        else:
+            if float(b["high"]) >= sl:
+                px = max(float(b["open"]), sl)
+                return {"state": "closed", "pnl_pts": round(entry - px, 2), "exit_px": px, "exit_kind": "SL"}
+            if float(b["low"]) <= tp:
+                px = min(float(b["open"]), tp)
+                return {"state": "closed", "pnl_pts": round(entry - px, 2), "exit_px": px, "exit_kind": "TP"}
+    return {"state": "filled" if filled else "unfilled", "pnl_pts": None, "exit_px": None, "exit_kind": None}
+
+
+def low_order_result_line(res: dict) -> str:
+    """어젯밤 낮장 결과 한 줄 — 봇이 임의로 손익을 장부에 넣지는 않는다(주문 여부는 재호님만 안다)."""
+    st = res.get("state")
+    if st == "unfilled":
+        return "📝 어젯밤 낮장 지정가: 미체결 — HTS에서 주문 취소 확인"
+    if st == "filled":
+        return "📝 어젯밤 낮장 지정가: 체결 후 진행 중 — 손절·목표 예약 유지 확인"
+    if st == "closed":
+        p = float(res.get("pnl_pts") or 0.0)
+        net = int(round(p * PT_KRW - FEE_KRW))
+        return (f"📝 어젯밤 낮장 결과: {'목표' if res.get('exit_kind') == 'TP' else '손절'} "
+                f"{p:+.1f}pt ({net:+,}원) · HTS 잔고와 대조")
+    return ""
+
+
+def low_order_until(created: datetime) -> datetime:
+    """낮장 지정가 수명 — 메시지대로 '익일 22:00 취소', 금요일은 토 07:00(주말 휴장) 전."""
+    if created.weekday() == 4:
+        return (created + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
+    return created + timedelta(hours=23, minutes=30)
 
 
 def _week_start(now: datetime) -> datetime:
