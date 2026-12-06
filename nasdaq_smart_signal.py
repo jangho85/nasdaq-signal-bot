@@ -1976,6 +1976,26 @@ def build_1h_night_stop_message(dr: str, entry: float, sl: float, sig: dict, sta
     )
 
 
+def build_1h_stale_skip_message(dr: str, bar_dt: datetime, close_px: float, live_px: float,
+                                atr: float, state: dict) -> str:
+    """23:30 진입 폐기 1줄 — 22시봉 신호가 30분 사이 15pt/0.3ATR 이상 벗어나 버려질 때.
+
+    지금은 콘솔에만 찍혀 '신호가 없다'와 '신호가 버려졌다'를 구분할 수 없었다(22:30 브리핑은
+    23:30 진입 알림을 약속한다). 폐기 자체는 유지한다 — 폐기 신호를 그 가격에 잡으면
+    15년 -6,681만·MDD 1.9배. 2026년 112회/년(주 2회 남짓)으로 하루 1줄을 넘지 않는다.
+    """
+    gap = float(live_px) - float(close_px)
+    sgn = 1.0 if dr == "LONG" else -1.0
+    side = "정방향(추격)" if gap * sgn > 0 else "역방향(실패)"
+    thr = max(15.0, 0.3 * float(atr))
+    return (
+        f"⚠️ 23:30 진입 폐기 · 묵은 신호 {side_badge(dr)}\n"
+        f"{bar_dt:%H:%M}봉 종가 {fmt_px(to_hts(close_px, state))} → 현재 {fmt_px(to_hts(live_px, state))} "
+        f"({fmt_pts(gap)}pt · {side})\n"
+        f"규칙: 30분 사이 {thr:.0f}pt 이상 벌어지면 진입하지 않음 · 다음 봉 판정"
+    )
+
+
 def build_1h_exit_message(dr: str, entry: float, exit_px: float, pnl_pts: float, state: dict) -> str:
     """1H 손절·추적 청산 알림 — 3줄: 방향 / 진입→청산 가격 / 원화 순손익(수수료 차감)."""
     net = int(round(float(pnl_pts) * PT_KRW - FEE_KRW))
@@ -2514,6 +2534,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     if abs(_live_g - float(c)) > max(15.0, 0.3 * _atr_g):
         state["last_1h_bar"] = last["dt"].isoformat()
+        # 폐기된 이유를 1줄 알린다(봉당 1회) — '신호 없음'과 '신호 폐기'를 구분할 수 있게.
+        if state.get("last_1h_stale_bar") != last["dt"].isoformat():
+            state["last_1h_stale_bar"] = last["dt"].isoformat()
+            send_reliable(build_1h_stale_skip_message(sig_dir, last["dt"], float(c), _live_g, _atr_g, state), state)
         save_bot_state(state)
         print(f"[1H 신호 스킵] 마감가 {c:.1f} 대비 현재가 {_live_g:.1f} 이탈(묵은 신호)")
         return
