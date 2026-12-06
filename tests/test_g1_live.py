@@ -227,12 +227,14 @@ def _bar_at_close(now, cur):
     return {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
 
 
-def _track(sig, now, cur):
+def _track(sig, now, cur, sl_move_alerts=True):
+    # 이 파일은 본절·추적 알림 문구를 확인하므로 기본 True로 켜서 본다(실전 기본값 False).
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": sig.get("session_date", ""), "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs, logs = [], []
     p = Patch()
     try:
+        p("ENABLE_1H_SL_MOVE_ALERTS", sl_move_alerts)
         p("_live_price_and_bars", lambda since: (cur, [_bar_at_close(now, cur)]))
         p("send_reliable", lambda m, s, reply_markup=None: (msgs.append(m), True)[1])
         p("save_bot_state", lambda s: None)
@@ -336,10 +338,9 @@ def test_entry_path():
     chk(abs(float(sig.get("entry", 0.0)) - float(sig.get("sl", 0.0))) == 30.0,
         "손절폭 30pt(손절 하한 · ATR 10~20)", f"{sig.get('entry')} / {sig.get('sl')}")
     m = msgs[0] if msgs else ""
-    chk("돈치안 55 돌파" in m and "본절(+50pt)" in m and "추적(+200pt)" in m and "고점 -100pt" in m,
-        "진입 알림 = G1 수치(50/200/100)", m)
-    chk("오버나잇" in m and "01:00 정리 없음" in m, "오버나잇 안내", m)
-    chk("+35pt" not in m and "+90pt" not in m, "daily_sr 수치(35/90)가 섞이지 않음", m)
+    chk("돈치안 55 돌파" in m and "🎯 1차 목표: " in m and "(+50pt)" in m and "🎯 2차 목표: " in m and "(+200pt)" in m,
+        "진입 알림 = 진입가 + 1·2차 목표(50/200)", m)
+    chk("손절" not in m and "본절" not in m and "추적" not in m, "손절·본절·추적 문구 없음", m)
 
     # 순서: 앞 규칙(빗각)이 서면 donchian 은 보지 않는다
     saved = bot.bitgak_signal

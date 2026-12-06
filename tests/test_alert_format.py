@@ -3,9 +3,9 @@
 
 검증 항목
   (a) 표시 도우미: 가격 쉼표·0.25틱, pt 부호, 원화 축약, 수수료 차감 순손익
-  (b) 1H 진입: 첫 줄 방향+할 일, 본절·추적·목표가 HTS 실가격(롱·숏 대칭), 규칙 한글명, 여유폭 줄 유지
-  (c) 1H 본절·추적 알림: 'HTS 손절 예약: 이전 → 새' + 확보 원화, 본절 알림 후 추적은 본절가에서 출발
-  (d) 1H 청산: 진입→청산 가격 + 원화 순손익(수수료 차감)
+  (b) 1H 진입: 첫 줄 방향+할 일, '진입가 + 1·2차 목표가'만(손절·본절·추적 문구 없음), 규칙 한글명, 여유폭 줄 유지
+  (c) 1H 본절·추적 알림: 기본 OFF(보내지 않음) · 켜면 'HTS 손절 예약: 이전 → 새' + 확보 원화
+  (d) 1H 청산: 진입→청산 가격 + 원화 순손익 3줄
   (e) 1D 스윙·1W 장기 진입/이동 문구
   (f) /상태 맨 위 보유 포지션 블록 (없음 / 1H 보유 + 현재 손익)
   (g) 매매 판정 불변: 같은 가격 경로에서 손절선·청산 여부가 문구 변경과 무관
@@ -42,11 +42,14 @@ def _sig(direction="LONG", entry=21000.0, sl=20950.0, peak=None, be=False, last_
             "is_switch": False, "last_chk": 0.0, "rule": "daily_sr", "session_date": "2026-03-05"}
 
 
-def _track(sig, cur):
+def _track(sig, cur, sl_move_alerts=None):
     state = {"active_signal": None, "active_1h_signal": dict(sig), "basis_offset": 0.0, "manual_offset": True,
              "last_1h_trade_date": "2026-03-05", "weekly_pnl": 0.0, "weekly_pnl_week": ""}
     msgs = []
     saved = {k: getattr(bot, k) for k in ("_live_price_and_bars", "send_reliable", "save_bot_state", "log_trade_event")}
+    saved_flag = bot.ENABLE_1H_SL_MOVE_ALERTS
+    if sl_move_alerts is not None:
+        bot.ENABLE_1H_SL_MOVE_ALERTS = sl_move_alerts
     now = datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST)   # 23시봉 마감 직후 — 그 봉 고저(=cur)로 손절 먼저 → 이동
     bar = {"dt": bot.h1_closed_bar_start(now) + timedelta(minutes=59), "open": cur, "high": cur, "low": cur, "close": cur}
     bot._live_price_and_bars = lambda since: (cur, [bar])
@@ -56,6 +59,7 @@ def _track(sig, cur):
     try:
         bot.process_1h_dayswing(now, state)
     finally:
+        bot.ENABLE_1H_SL_MOVE_ALERTS = saved_flag
         for k, v in saved.items():
             setattr(bot, k, v)
     return state, msgs
@@ -82,36 +86,54 @@ def test_entry():
     lines = m.split("\n")
     chk(lines[0] == "🟢 롱 진입 · 1시간봉 (NQ 1계약)", "첫 줄 = 방향 + 할 일", lines[0])
     chk("일봉 지지·저항" in m and "daily_sr" not in m, "규칙 한글명(코드명 노출 없음)")
-    chk("▶ 진입 21,544" in m and "✖ 손절 21,482 (-62pt)" in m, "진입·손절 HTS 가격")
-    chk("본절(+35pt): 21,579 닿으면 봉 마감 때 손절 → 21,549" in m, "본절 실가격")
-    chk("추적(+90pt): 21,634부터 고점 -40pt" in m, "추적 실가격")
-    chk("🎯 목표: 21,594 (짧게) · 21,694 (길게)" in m, "목표 실가격")
+    chk("▶ 진입: 21,544" in m, "진입 HTS 가격", m)
+    chk("🎯 1차 목표: 21,594 (+50pt)" in m, "1차 목표(+50pt) HTS 가격", m)
+    chk("🎯 2차 목표: 21,634 (+90pt)" in m, "daily_sr 2차 목표(+90pt)", m)
+    chk("손절" not in m and "본절" not in m and "추적" not in m, "손절·본절·추적 문구 없음(진입가+목표만)", m)
     chk("⚠️ 필요 여유폭: 최소 -62pt (1계약 약 1,661,600원)" in m, "여유폭 줄 유지(규칙 4)")
     chk(m.endswith("❓ 진입하셨나요?"), "진입 확인 질문 유지")
     ms = bot.build_1h_entry_message("🔴 숏", "⚡ 역추세(짧게 추천)", 21500.0, 21562.0, 62.0, st)
-    chk("본절(+35pt): 21,509 닿으면 봉 마감 때 손절 → 21,539" in ms and "21,454부터 저점 +40pt" in ms and "21,494 (짧게)" in ms,
-        "숏 대칭(가격 아래로)", ms)
+    chk("▶ 진입: 21,544" in ms and "🎯 1차 목표: 21,494 (+50pt)" in ms and "🎯 2차 목표: 21,454 (+90pt)" in ms,
+        "숏 대칭(목표가 진입 아래)", ms)
+
+    # 기법별 2차 목표 — 추세형 3종 +200 / 빗각 +150 / 그 밖 +90
+    for rule, second in (("larry", 200), ("prevday_break", 200), ("donchian_55", 200),
+                         ("bitgak", 150), ("daily_sr", 90), ("ema20_pullback", 90), ("", 90)):
+        mm = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20950.0, 50.0,
+                                        {"basis_offset": 0.0}, rule=rule)
+        chk(f"🎯 1차 목표: 21,050 (+50pt)" in mm and f"🎯 2차 목표: {21_000 + second:,} (+{second}pt)" in mm,
+            f"{rule or '기본'} 2차 목표 +{second}pt", mm)
 
 
 def test_sl_move_and_exit():
     print("\n[(c) 본절·추적 / (d) 청산]")
-    _, msgs = _track(_sig(), 21035.0)
-    be = [m for m in msgs if "본절 이동" in m]
-    chk(len(be) == 1 and "HTS 손절 예약: 20,950 → 21,005" in be[0] and "+5pt" in be[0], "본절: 원 손절 → 본절가", str(msgs))
-    if be:
-        print("    " + be[0].replace("\n", "\n    "))
-    _, msgs = _track(_sig(sl=21005.0, be=True, last_notified=20950.0, peak=21040.0), 21100.0)
-    tr = [m for m in msgs if "추적 손절 올림" in m]
-    chk(len(tr) == 1 and "HTS 손절 예약: 21,005 → 21,060" in tr[0], "본절 알림 뒤 추적은 본절가에서 출발", str(msgs))
-    chk(tr and "고점 21,100 (+100pt)" in tr[0] and "약 +161만 원 (+60pt" in tr[0], "고점·확보 원화", str(tr))
-    _, msgs = _track(_sig("SHORT", 21000.0, 20995.0, peak=20960.0, be=True, last_notified=21050.0), 20900.0)
-    trs = [m for m in msgs if "추적 손절 내림" in m]
-    chk(len(trs) == 1 and "HTS 손절 예약: 20,995 → 20,940" in trs[0] and "🔴 숏" in trs[0], "숏 추적 내림", str(msgs))
+    # 기본 OFF — 발송은 없지만 손절선 이동·내부 추적은 그대로
+    chk(bot.ENABLE_1H_SL_MOVE_ALERTS is False, "ENABLE_1H_SL_MOVE_ALERTS 기본 False")
+    st, msgs = _track(_sig(), 21035.0)
+    chk(not any("본절 이동" in m or "추적 손절" in m for m in msgs), "OFF: 손절 올림 알림 없음", str(msgs))
+    chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9 and st["active_1h_signal"]["be_notified"] is True,
+        "OFF여도 본절선 이동·be_notified 기록 유지", str(st.get("active_1h_signal")))
     st, msgs = _track(_sig(), 20940.0)
     ex = [m for m in msgs if m.startswith("🔔 청산 · 1시간봉")]
-    chk(len(ex) == 1 and "진입 21,000 → 청산 20,940" in ex[0] and "-1,614,700원" in ex[0], "청산: 가격 + 원화 순손익", str(msgs))
+    chk(len(ex) == 1 and "진입 21,000 → 청산 20,940" in ex[0] and "💰 약 -161만 원 (-60pt)" in ex[0],
+        "OFF여도 청산 알림 3줄(가격 + 원화)", str(msgs))
     if ex:
         print("    " + ex[0].replace("\n", "\n    "))
+
+    # 스위치 ON — 본절·추적 알림 문구(기존 동작)
+    _, msgs = _track(_sig(), 21035.0, sl_move_alerts=True)
+    be = [m for m in msgs if "본절 이동" in m]
+    chk(len(be) == 1 and "HTS 손절 예약: 20,950 → 21,005" in be[0] and "+5pt" in be[0], "ON: 본절 원 손절 → 본절가", str(msgs))
+    if be:
+        print("    " + be[0].replace("\n", "\n    "))
+    _, msgs = _track(_sig(sl=21005.0, be=True, last_notified=20950.0, peak=21040.0), 21100.0, sl_move_alerts=True)
+    tr = [m for m in msgs if "추적 손절 올림" in m]
+    chk(len(tr) == 1 and "HTS 손절 예약: 21,005 → 21,060" in tr[0], "ON: 본절 알림 뒤 추적은 본절가에서 출발", str(msgs))
+    chk(tr and "고점 21,100 (+100pt)" in tr[0] and "약 +161만 원 (+60pt" in tr[0], "고점·확보 원화", str(tr))
+    _, msgs = _track(_sig("SHORT", 21000.0, 20995.0, peak=20960.0, be=True, last_notified=21050.0), 20900.0,
+                    sl_move_alerts=True)
+    trs = [m for m in msgs if "추적 손절 내림" in m]
+    chk(len(trs) == 1 and "HTS 손절 예약: 20,995 → 20,940" in trs[0] and "🔴 숏" in trs[0], "숏 추적 내림", str(msgs))
 
 
 def test_swing_long():

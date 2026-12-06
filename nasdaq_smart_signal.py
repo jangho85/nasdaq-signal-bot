@@ -145,6 +145,11 @@ def _cfg_bool(key: str, default: bool) -> bool:
 # 보유 중인 기존 5분봉 포지션은 청산까지 계속 추적한다. 켜려면 config.json에 "ENABLE_5M_ALERTS": true
 ENABLE_5M_ALERTS = _cfg_bool("ENABLE_5M_ALERTS", False)
 
+# 1H 중간 손절선 이동(본절·추적) 알림 스위치 (2026-12-06 재호님 요청)
+# 기본 OFF = 본절·추적 알림을 보내지 않는다. 손절선 이동 자체는 봇 내부에서 그대로 추적하고
+# 청산 알림은 이 스위치와 무관하게 항상 나간다. 켜려면 config.json에 "ENABLE_1H_SL_MOVE_ALERTS": true
+ENABLE_1H_SL_MOVE_ALERTS = _cfg_bool("ENABLE_1H_SL_MOVE_ALERTS", False)
+
 # 나스닥100 단일 종목 집중: 오일(CL) 자동 감시·알림 기본 OFF. 켜려면 config.json에 "ENABLE_CL_BOT": true
 ENABLE_CL_BOT = _cfg_bool("ENABLE_CL_BOT", False)
 
@@ -1886,37 +1891,37 @@ def warm_1h_signal_caches(now_kst: datetime, state: dict) -> list[str]:
     return warmed
 
 
+def h1_target_pts(rule: str | None) -> tuple[float, float]:
+    """1H 진입 알림 목표 표시값 (1차, 2차) pt — 표시 전용.
+
+    추세형 3종(larry·prevday_break·donchian_55) 50/200 · 빗각 50/150 · 그 밖(daily_sr·ema20_pullback) 50/90.
+    """
+    if rule in H1_TREND_RULES:
+        return 50.0, 200.0
+    if rule == "bitgak":
+        return 50.0, 150.0
+    return 50.0, 90.0
+
+
 def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, sl_pts_1h: float, state: dict,
                            rule: str = "") -> str:
-    """1시간봉 진입 알림 문구 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용).
+    """1시간봉 진입 알림 문구 — 진입가 + 목표가만 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용).
 
-    첫 줄 = 방향 + 할 일, 구분선으로 가격 / 관리(본절·추적·목표) / 주의를 나누고
-    본절·추적·목표는 pt가 아니라 HTS 실제 가격으로 보여 준다.
+    2026-12-06 재호님 요청: 손절은 직접 걸고, 진입 때는 '진입가 + 1·2차 목표가'만 본다.
+    본절·추적 손절선 문구는 진입 알림에서 뺀다(추적은 봇 내부에서 그대로, 손절 이동 알림은 별도 스위치).
     """
     sgn = 1.0 if sl < entry else -1.0          # 롱: 손절이 진입가 아래
-    px = lambda p: fmt_px(to_hts(p, state))
-    base = to_hts(entry, state)                # 관리 가격은 화면에 보인 진입가 기준(반올림 어긋남 방지)
+    base = to_hts(entry, state)                # 목표가는 화면에 보인 진입가 기준(반올림 어긋남 방지)
     rel = lambda pts: fmt_px(base + sgn * pts)
-    grade = grade_1h.replace("(길게 추천)", " → 길게 추천").replace("(짧게 추천)", " → 짧게 추천")
+    grade = grade_1h.replace("(길게 추천)", "").replace("(짧게 추천)", "").strip()
     sub = grade + (f" · {rule_kr(rule)}" if rule else "")
-    ext = "고점" if sgn > 0 else "저점"
-    # 규칙별 보호 수치 — 추세형 3종·빗각은 오버나잇(01:00 정리 없음), daily_sr 은 현행 TR90/40 + 01:00 정리.
-    ex = h1_exit_params(rule)
-    be_trig, be_lock, tr_start, tr_gap = ex["be"], ex["lock"], ex["start"], ex["gap"]
-    overnight = ("🌙 오버나잇: 01:00 정리 없음 — 손절 예약만 걸고 유지 (손절선은 23시·00시 봉 마감 때만 이동)\n"
-                 if not ex["at01"] else "")
-    gap = f"-{tr_gap:.0f}pt" if sgn > 0 else f"+{tr_gap:.0f}pt"
+    t1, t2 = h1_target_pts(rule)
     return (
         f"{badge} 진입 · 1시간봉 (NQ 1계약)\n"
         f"{sub}\n"
-        f"{MSG_DIV}\n"
-        f"▶ 진입 {px(entry)}\n"
-        f"✖ 손절 {px(sl)} (-{int(sl_pts_1h)}pt)\n"
-        f"{MSG_DIV}\n"
-        f"🔒 본절(+{be_trig:.0f}pt): {rel(be_trig)} 닿으면 봉 마감 때 손절 → {rel(be_lock)}\n"
-        f"📈 추적(+{tr_start:.0f}pt): {rel(tr_start)}부터 {ext} {gap}\n"
-        f"{overnight}"
-        f"🎯 목표: {rel(50.0)} (짧게) · {rel(150.0)} (길게)\n"
+        f"▶ 진입: {fmt_px(base)}\n"
+        f"🎯 1차 목표: {rel(t1)} (+{t1:.0f}pt)\n"
+        f"🎯 2차 목표: {rel(t2)} (+{t2:.0f}pt)\n"
         f"{MSG_DIV}\n"
         f"{need_margin_line(sl_pts_1h)}\n"
         f"❓ 진입하셨나요?"
@@ -1949,12 +1954,12 @@ def build_1h_sl_move_message(kind: str, dr: str, entry: float, prev_sl: float, n
 
 
 def build_1h_exit_message(dr: str, entry: float, exit_px: float, pnl_pts: float, state: dict) -> str:
-    """1H 손절·추적 청산 알림 — 진입→청산 가격과 원화 순손익(수수료 차감)을 함께 보인다."""
+    """1H 손절·추적 청산 알림 — 3줄: 방향 / 진입→청산 가격 / 원화 순손익(수수료 차감)."""
+    net = int(round(float(pnl_pts) * PT_KRW - FEE_KRW))
     return (
         f"🔔 청산 · 1시간봉 {side_badge(dr)}\n"
         f"진입 {fmt_px(to_hts(entry, state))} → 청산 {fmt_px(to_hts(exit_px, state))}\n"
-        f"{MSG_DIV}\n"
-        f"{pnl_net_line(pnl_pts)}"
+        f"💰 {krw_approx(net)} ({fmt_pts(pnl_pts)}pt)"
     )
 
 
@@ -2138,14 +2143,18 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         # 그 봉 안에서는 손절 먼저 → 봉 마감 고점으로 본절·추적 이동). 2026-12-06 실전·백테스트 일치화.
         res = h1_track_update(sig1h, now_kst, cur_p, bars_1m)
         for kind, prev_sl, new_sl in res["moves"]:
+            # 손절선 이동 자체는 스위치와 무관하게 위 h1_track_update 가 이미 sig1h["sl"] 에 반영했다.
+            # 여기서는 텔레그램 발송만 스위치로 막는다(기본 OFF = 청산 알림만 받기).
             if kind == "trail":
                 if abs(new_sl - last_notified_sl) >= 10.0:
                     sig1h["last_notified_sl"] = new_sl
-                    send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
+                    if ENABLE_1H_SL_MOVE_ALERTS:
+                        send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
             elif not sig1h.get("be_notified", False):
                 sig1h["be_notified"] = True
-                send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, new_sl, sig1h["peak"], state,
-                                                       trigger_pts=be_trig), state)
+                if ENABLE_1H_SL_MOVE_ALERTS:
+                    send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, new_sl, sig1h["peak"], state,
+                                                           trigger_pts=be_trig), state)
         hit = res["exit_px"] is not None
         if hit:
             cur_p = float(res["exit_px"])   # 손절 예약가(갭이면 그 1분봉 시가)로 기록 — HTS 예약 체결과 같은 기준
@@ -3814,6 +3823,7 @@ def build_status_message(state: dict, cached_bias: tuple, cur_p: float | None = 
         f"• 적용 기법 모드: {plan['mode_name']}",
         f"• 적용 상품/수량: {plan['product']} {plan['qty']}계약",
         f"• 5분봉 단타 알림: {'ON (5분봉 포함)' if ENABLE_5M_ALERTS else 'OFF (고승률 1H·스윙·장기 집중)'}",
+        f"• 1H 손절 이동 알림: {'ON (본절·추적)' if ENABLE_1H_SL_MOVE_ALERTS else 'OFF (청산 알림만)'}",
         f"• 1H 진입 규칙: {' · '.join(r for r in H1_RULE_ORDER if r in H1_RULES)}"
         + ("" if len(H1_RULES) == len(H1_RULE_ORDER) else " (일부 OFF)"),
         f"• 1H 창구: {h1_window_text()} (01:00 진입 없음 · 01:00 정리는 daily·EMA20 규칙만)",
