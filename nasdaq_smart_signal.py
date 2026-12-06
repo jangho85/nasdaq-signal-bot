@@ -2248,11 +2248,13 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     day_active = True
                     day_side = "🟢 롱" if want_dir == 1 else "🔴 숏"
                     day_sl = (e60a - sl_d) if want_dir == 1 else (e60a + sl_d)
-                    day_tp = (e60a + 1.5 * sl_d) if want_dir == 1 else (e60a - 1.5 * sl_d)
+                    # 목표 0.5R — 15년 검증(2026-12-07, 359~380건): 1.5R은 기대값 +1,548만·MDD -3,911만·승률 43.2%,
+                    # 0.5R은 +6,519만·MDD -1,200만·승률 68.9%. 목표를 줄일수록 승률·순손익↑ MDD↓(단조).
+                    day_tp = (e60a + 0.5 * sl_d) if want_dir == 1 else (e60a - 0.5 * sl_d)
                     day_line = (
                         f"{day_side}\n"
                         f"▶ 지정가 {fmt_px(to_hts(e60a, view_a))}\n"
-                        f"✖ 손절 {fmt_px(to_hts(day_sl, view_a))} (-{sl_d:.0f}pt) · 🎯 목표 {fmt_px(to_hts(day_tp, view_a))} (+{1.5 * sl_d:.0f}pt 고정)\n"
+                        f"✖ 손절 {fmt_px(to_hts(day_sl, view_a))} (-{sl_d:.0f}pt) · 🎯 목표 {fmt_px(to_hts(day_tp, view_a))} (+{0.5 * sl_d:.0f}pt 고정)\n"
                         f"⏰ 익일 22:00 취소(금요일은 토 07:00 전) · 자는 동안 추적 불가 → 손절·목표 동시 예약"
                     )
                 elif st_a == want_dir:
