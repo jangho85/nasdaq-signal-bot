@@ -52,10 +52,10 @@ class Patch:
 # ─────────────────────────────────────────────────────────────── (a)
 def test_defaults():
     print("\n[(a) 기본값 · 4종 정예]")
-    chk(set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"},
-        "기본 H1_RULES = 정예 4종 + 빗각(daily_sr 포함)", str(bot.H1_RULES))
-    chk(tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"),
-        "H1_DEFAULT_RULES 순서", str(bot.H1_DEFAULT_RULES))
+    chk(set(bot.H1_RULES) == {"prevday_break", "daily_sr", "larry", "bitgak", "donchian_55"},
+        "기본 H1_RULES = G1 5종(ema20_pullback OFF)", str(bot.H1_RULES))
+    chk(tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "daily_sr", "larry", "bitgak", "donchian_55"),
+        "H1_DEFAULT_RULES 순서(G1)", str(bot.H1_DEFAULT_RULES))
     chk((bot.H1_BE_TRIGGER_PTS, bot.H1_BE_LOCK_PTS, bot.H1_TRAIL_START_PTS, bot.H1_TRAIL_GAP_PTS) ==
         (35.0, 5.0, 90.0, 40.0), "TR90/40 상수", f"{bot.H1_BE_TRIGGER_PTS}/{bot.H1_TRAIL_START_PTS}/{bot.H1_TRAIL_GAP_PTS}")
     chk(bot.H1_ENTRY_WINDOW == (2330, 59), "1H 창구 23:30~00:59 유지", str(bot.H1_ENTRY_WINDOW))
@@ -71,10 +71,10 @@ def test_defaults():
         chk(bot._cfg_rules("H1_RULES_4T", bot.H1_DEFAULT_RULES, allowed=bot.H1_RULE_ORDER) ==
             frozenset({"prevday_break", "ema20_pullback", "daily_sr", "larry"}),
             "config 문자열로 4종만 지정(빗각 끔)", str(bot._CFG["H1_RULES_4T"]))
-        bot._CFG["H1_RULES_4T"] = "prevday_break,ema20_pullback,daily_sr,larry,bitgak"
+        bot._CFG["H1_RULES_4T"] = "prevday_break,ema20_pullback,daily_sr,larry,bitgak,donchian_55"
         chk(bot._cfg_rules("H1_RULES_4T", bot.H1_DEFAULT_RULES, allowed=bot.H1_RULE_ORDER) ==
-            frozenset(bot.H1_DEFAULT_RULES),
-            "config 문자열로 5종(빗각 포함) 지정", str(bot._CFG["H1_RULES_4T"]))
+            frozenset(bot.H1_RULE_ORDER),
+            "config 문자열로 6종(빗각·돈치안 포함) 지정", str(bot._CFG["H1_RULES_4T"]))
     finally:
         bot._CFG.clear()
         bot._CFG.update(saved)
@@ -83,9 +83,10 @@ def test_defaults():
 
 # ─────────────────────────────────────────────────────────────── (b)·(c)
 def _sig(direction="LONG", entry=21000.0, sl=20950.0, peak=None, be=False, session="2026-03-05"):
+    # TR90/40 은 daily_sr 규칙에만 남아 있다(추세형 3종·빗각은 G1 200/100/50 오버나잇).
     return {"signal_id": "1", "dir": direction, "entry": entry, "sl": sl, "last_notified_sl": sl,
             "peak": entry if peak is None else peak, "be_notified": be, "source": "oanda",
-            "is_switch": False, "last_chk": 0.0, "rule": "prevday_break", "session_date": session}
+            "is_switch": False, "last_chk": 0.0, "rule": "daily_sr", "session_date": session}
 
 
 def _track(sig, now, cur):
@@ -179,6 +180,7 @@ def _entry_scenario(levels, last, offset=0.0, rules=None):
         p("queue_entry_chart", lambda *a, **k: None)
         p("fetch_nq_basis_offset", lambda fallback=38.5, price_source=None: offset)
         p("get_past_daily_sr_levels", lambda d: levels)
+        p("h1_bottom_short_levels", lambda *a, **k: None)   # 바닥 숏 차단 문맥은 네트워크 없이 None
         p("_cl_active", lambda: False)
         p("_risk_locked", lambda s, n: False)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append({"ev": ev, **k}))
@@ -256,8 +258,8 @@ def test_others_untouched():
     import nasdaq_swing_long as swl  # noqa: E402
     chk(callable(getattr(swl, "evaluate_swing_signal", None)), "1D 스윙 모듈 유지")
     chk(callable(getattr(swl, "evaluate_long_signal", None)), "1W 장기 모듈 유지")
-    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak"),
-        "판정 순서 고정(prevday → ema20 → daily_sr → larry → 빗각)", str(bot.H1_RULE_ORDER))
+    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak", "donchian_55"),
+        "판정 순서 고정(prevday → ema20 → daily_sr → larry → 빗각 → 돈치안)", str(bot.H1_RULE_ORDER))
 
 
 if __name__ == "__main__":

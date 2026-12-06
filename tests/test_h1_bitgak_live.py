@@ -97,10 +97,10 @@ def _bars(rows=None, n=41, start=datetime(2026, 3, 2, 10, tzinfo=KST), mirror=Fa
 # ─────────────────────────────────────────────────────────────── (a)
 def test_defaults():
     print("\n[(a) 기본값 — 5번째 규칙]")
-    chk("bitgak" in bot.H1_RULE_ORDER and bot.H1_RULE_ORDER[-1] == "bitgak",
-        "판정 순서 마지막(5번째) = bitgak", str(bot.H1_RULE_ORDER))
-    chk(bot.H1_RULE_ORDER[:-1] == ("prevday_break", "ema20_pullback", "daily_sr", "larry"),
-        "앞 4종 순서 불변", str(bot.H1_RULE_ORDER))
+    chk("bitgak" in bot.H1_RULE_ORDER and bot.H1_RULE_ORDER[-2] == "bitgak" and bot.H1_RULE_ORDER[-1] == "donchian_55",
+        "판정 순서 5번째 = bitgak (G1에서 6번째 donchian_55 추가)", str(bot.H1_RULE_ORDER))
+    chk(bot.H1_RULE_ORDER[:5] == ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak"),
+        "앞 5종 순서 불변", str(bot.H1_RULE_ORDER))
     chk("bitgak" in bot.H1_RULES and len(bot.H1_RULES) == 5, "기본 H1_RULES에 빗각 포함(5종)",
         str(bot.H1_RULES))
     chk((bot.BITGAK_K, bot.BITGAK_W, bot.BITGAK_R) == (3, 48, 12), "파라미터 K=3·W=48·R=12",
@@ -191,6 +191,7 @@ def _entry(bars, now, rules, levels=None, state_extra=None):
         p("queue_entry_chart", lambda *a, **k: None)
         p("fetch_nq_basis_offset", lambda fallback=38.5, price_source=None: 0.0)
         p("get_past_daily_sr_levels", lambda d: (levels or ([], [])))
+        p("h1_bottom_short_levels", lambda *a, **k: None)
         p("_cl_active", lambda: False)
         p("_risk_locked", lambda s, n: False)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append({"ev": ev, **k}))
@@ -264,8 +265,8 @@ def test_alert_text():
 
     st4 = {"active_signal": None, "active_1h_signal": None, "last_1h_trade_date": "", "last_1h_bar": "",
            "basis_offset": 0.0, "manual_offset": True}
-    m4 = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20945.0, 55.0, st4, rule="prevday_break")
-    chk("본절(+35pt)" in m4 and "추적(+90pt)" in m4 and "오버나잇" not in m4, "4종 알림은 기존 문구 그대로", m4)
+    m4 = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20945.0, 55.0, st4, rule="daily_sr")
+    chk("본절(+35pt)" in m4 and "추적(+90pt)" in m4 and "오버나잇" not in m4, "daily_sr 알림은 기존 문구 그대로", m4)
 
 
 # ─────────────────────────────────────────────────────────────── (f)
@@ -347,15 +348,15 @@ def test_bitgak_exit():
 
 # ─────────────────────────────────────────────────────────────── (g)
 def test_four_rules_unchanged():
-    print("\n[(g) 기존 4종 불변]")
-    st, msgs, _ = _track(_sig(rule="prevday_break"), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21040.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "4종: +40pt → 본절 21005(TR90/40 그대로)",
+    print("\n[(g) daily_sr 불변 — TR90/40 · 01:00 정리]")
+    st, msgs, _ = _track(_sig(rule="daily_sr"), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21040.0)
+    chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "daily_sr: +40pt → 본절 21005(TR90/40 그대로)",
         str(st.get("active_1h_signal")))
-    st, _, _ = _track(_sig(rule="larry"), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21095.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21055.0) < 1e-9, "4종: +95pt → 고점-40 추적", str(st.get("active_1h_signal")))
-    st, msgs, logs = _track(_sig(rule="ema20_pullback"), datetime(2026, 3, 6, 2, 0, tzinfo=KST), 21000.0)
-    chk(st.get("active_1h_signal") is None, "4종: 02:00 미보호 → 01:00 정리로 종료", str(st.get("active_1h_signal")))
-    chk(any("01:00 마감 정리" in m for m in msgs), "4종 정리 알림 유지", str(msgs))
+    st, _, _ = _track(_sig(rule="daily_sr"), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21095.0)
+    chk(abs(st["active_1h_signal"]["sl"] - 21055.0) < 1e-9, "daily_sr: +95pt → 고점-40 추적", str(st.get("active_1h_signal")))
+    st, msgs, logs = _track(_sig(rule="daily_sr"), datetime(2026, 3, 6, 2, 0, tzinfo=KST), 21000.0)
+    chk(st.get("active_1h_signal") is None, "daily_sr: 02:00 미보호 → 01:00 정리로 종료", str(st.get("active_1h_signal")))
+    chk(any("01:00 마감 정리" in m for m in msgs), "daily_sr 정리 알림 유지", str(msgs))
     src = open(os.path.join(ROOT, "nasdaq_smart_signal.py"), encoding="utf-8").read()
     chk("h1_at01_cleanup_due" in src and "close_unprotected_1h_at01" in src, "1H C안(01:00 정리) 코드 유지", "")
 

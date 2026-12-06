@@ -148,12 +148,15 @@ ENABLE_5M_ALERTS = _cfg_bool("ENABLE_5M_ALERTS", False)
 # 나스닥100 단일 종목 집중: 오일(CL) 자동 감시·알림 기본 OFF. 켜려면 config.json에 "ENABLE_CL_BOT": true
 ENABLE_CL_BOT = _cfg_bool("ENABLE_CL_BOT", False)
 
-# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정. 기본 = 4종 정예 + 빗각(5번째)
+# [가설 H2] 1H 진입 규칙 개별 ON/OFF. 판정 순서는 아래 순서 고정.
 # 2026-12-04: daily_sr(과거 일봉 지지·저항 반등/반락)을 기본 4번째 규칙으로 승격.
-# 2026-12-05: 상태형 앵커 빗각(K=3,W=48,R=12)을 5번째(마지막) 규칙으로 반영 — 1년 Holdout 188회
-#   PF 2.05 · +1억 6,929만 원 · MDD -490.5pt. 앞의 4종이 먼저 판정되고, 빗각은 그 뒤에만 본다.
-# config.json의 "H1_RULES"("prevday_break,ema20_pullback,daily_sr,larry" 등)로 언제든 4종으로 되돌릴 수 있다.
-H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak")
+# 2026-12-05: 상태형 앵커 빗각(K=3,W=48,R=12)을 5번째 규칙으로 반영.
+# 2026-12-06 (G1 · 재호님 승인): 6번째로 donchian_55(55봉 신고가/신저가 돌파)를 추가하고
+#   ema20_pullback 은 기본 OFF(코드는 config로 되살릴 수 있게 유지).
+#   근거: holdout_g1/REPORT.md — 야후 1년 G1 +1억 8,442만 vs 현행 +1억 6,159만(MDD 1.26배),
+#   15년 2010~19 +8,372만 · 2020~26 +2억 8,795만, 미래참조 0건.
+# config.json의 "H1_RULES"("prevday_break,daily_sr,larry" 등)로 언제든 바꿀 수 있다.
+H1_RULE_ORDER = ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak", "donchian_55")
 
 
 def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | None = None) -> frozenset[str]:
@@ -179,10 +182,11 @@ def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | No
     return picked or frozenset(default)
 
 
-H1_DEFAULT_RULES = ("prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak")
+# G1 기본 규칙(2026-12-06) = prevday_break · daily_sr · larry · bitgak · donchian_55 (ema20_pullback OFF)
+H1_DEFAULT_RULES = ("prevday_break", "daily_sr", "larry", "bitgak", "donchian_55")
 H1_RULES = _cfg_rules("H1_RULES", H1_DEFAULT_RULES, allowed=H1_RULE_ORDER)
 
-# 1H 보호 수치 (TR90/40): +35pt 본절(진입±5pt) · +90pt부터 고점∓40pt 추적.
+# 1H 보호 수치 — daily_sr (현행 TR90/40 유지): +35pt 본절(진입±5pt) · +90pt부터 고점∓40pt 추적.
 # 2026-12-04 이전 = +80pt부터 고점∓35pt. 모의·실전 알림 문구도 이 값을 그대로 쓴다.
 H1_BE_TRIGGER_PTS = 35.0   # 본절 이동 발동 수익폭
 H1_BE_LOCK_PTS = 5.0       # 본절 손절선 = 진입가 ±5pt
@@ -195,6 +199,26 @@ BITGAK_BE_LOCK_PTS = 5.0
 BITGAK_TRAIL_START_PTS = 150.0
 BITGAK_TRAIL_GAP_PTS = 70.0
 BITGAK_MOVE_HOURS = (23, 0)   # 손절선을 옮길 수 있는 창구 봉(23시봉·00시봉)의 KST 시각
+# 1H 추세형 3종(larry·prevday_break·donchian_55) 전용 청산 — G1 (2026-12-06 · 백테스트 200,100,50)
+#   +50pt 본절(진입±5) · +200pt부터 peak∓100 추적 · 손절선은 23·00시 봉에서만 이동 · 01:00 정리 없음(오버나잇)
+H1_TREND_RULES = frozenset({"larry", "prevday_break", "donchian_55"})
+# 01:00 정리 없이 손절 예약만 걸고 밤새 보유하는 규칙(추세형 3종 + 빗각)
+H1_OVERNIGHT_RULES = frozenset(H1_TREND_RULES | {"bitgak"})
+H1_TREND_BE_TRIGGER_PTS = 50.0
+H1_TREND_BE_LOCK_PTS = 5.0
+H1_TREND_TRAIL_START_PTS = 200.0
+H1_TREND_TRAIL_GAP_PTS = 100.0
+H1_TREND_MOVE_HOURS = (23, 0)
+# 1H 손절 하한/상한 — G1 진입 패키지: min(90, max(30, round(ATR14×1.1)))
+H1_SL_MIN_PTS = 30.0
+H1_SL_MAX_PTS = 90.0
+H1_SL_ATR_MULT = 1.1
+# donchian_55 = 55봉 신고가/신저가 돌파 (돈치안 채널)
+DONCHIAN_N = 55
+# 바닥 숏 차단(G1 진입 패키지): 20세션 저가 위 3×ATR14 이내에서 SHORT 금지
+BOTTOM_SHORT_SESSIONS = 20
+BOTTOM_SHORT_MIN_SESSIONS = 60   # 세션 특징을 쓰려면 직전 60세션 이상 필요(백테스트 run_lib 와 같은 조건)
+BOTTOM_SHORT_ATR_MULT = 3.0
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================
@@ -1490,6 +1514,114 @@ def h1_bitgak_can_move(now_kst: datetime) -> bool:
     return now_kst.hour in BITGAK_MOVE_HOURS
 
 
+# ── G1 (2026-12-06) 진입·청산 규칙 ──────────────────────────────────────────────
+# G1 = 진입(E) + 추세형 3종 오버나잇 청산. 검증: holdout_g1/REPORT.md · research/hold_longer/run_lib.py
+def h1_sl_pts(atr: float) -> float:
+    """1H 손절폭 = min(90pt, max(30pt, round(ATR14×1.1))) — G1 손절 하한 30pt."""
+    return min(H1_SL_MAX_PTS, max(H1_SL_MIN_PTS, float(round(float(atr) * H1_SL_ATR_MULT))))
+
+
+def h1_exit_params(rule: str | None) -> dict:
+    """규칙별 1H 보호 수치 — (본절 발동, 본절 잠금, 추적 발동, 추적 간격, 이동 창구, 01:00 정리 여부).
+
+    추세형 3종(larry·prevday_break·donchian_55) = 200/100/50 오버나잇,
+    빗각 = 150/70/50 오버나잇, 그 밖(daily_sr·ema20_pullback) = 현행 TR90/40 + 01:00 정리.
+    move_hours=None 이면 창구 제한 없음(아무 때나 손절선을 옮긴다).
+    """
+    if rule in H1_TREND_RULES:
+        return {"be": H1_TREND_BE_TRIGGER_PTS, "lock": H1_TREND_BE_LOCK_PTS,
+                "start": H1_TREND_TRAIL_START_PTS, "gap": H1_TREND_TRAIL_GAP_PTS,
+                "move_hours": H1_TREND_MOVE_HOURS, "at01": False}
+    if rule == "bitgak":
+        return {"be": BITGAK_BE_TRIGGER_PTS, "lock": BITGAK_BE_LOCK_PTS,
+                "start": BITGAK_TRAIL_START_PTS, "gap": BITGAK_TRAIL_GAP_PTS,
+                "move_hours": BITGAK_MOVE_HOURS, "at01": False}
+    return {"be": H1_BE_TRIGGER_PTS, "lock": H1_BE_LOCK_PTS,
+            "start": H1_TRAIL_START_PTS, "gap": H1_TRAIL_GAP_PTS,
+            "move_hours": None, "at01": True}
+
+
+def h1_is_overnight(rule: str | None) -> bool:
+    """01:00 정리 없이 밤새 보유하는 규칙인지(추세형 3종·빗각)."""
+    return rule in H1_OVERNIGHT_RULES
+
+
+def donchian55_signal(bars: list[dict], i: int | None = None, n: int = DONCHIAN_N) -> str | None:
+    """돈치안 55봉 돌파 — i 봉 종가가 직전 n봉 최고가 위(신고가)·최저가 아래(신저가)를 이번 봉에서 새로 돌파.
+
+    비교 기준은 i-n ~ i-1 봉(현재 봉 제외)이고 이전 봉 종가가 아직 채널 안이어야 한다(신선도).
+    미래 봉을 보지 않는다(마감 봉만 사용). 백테스트 run_lib·regime_lib 의 donchian 과 같은 수식.
+    """
+    if i is None:
+        i = len(bars) - 1
+    if i < n + 1:
+        return None
+    c = float(bars[i]["close"])
+    hh = max(float(b["high"]) for b in bars[i - n:i])
+    ll = min(float(b["low"]) for b in bars[i - n:i])
+    if c > hh and float(bars[i - 1]["close"]) <= hh:
+        return "LONG"
+    if c < ll and float(bars[i - 1]["close"]) >= ll:
+        return "SHORT"
+    return None
+
+
+def h1_session_lows(bars: list[dict], n: int = BOTTOM_SHORT_SESSIONS,
+                    min_sessions: int = BOTTOM_SHORT_MIN_SESSIONS) -> list[float] | None:
+    """현재 세션 이전 n세션의 세션 저가 목록(오래된→최근) — 바닥 숏 차단용.
+
+    세션 = KST 08:00 경계(백테스트 sess_of(dt)=dt-8h 와 같다). 직전 세션이 min_sessions개
+    미만이면 None(백테스트처럼 차단 판단을 하지 않는다). 현재(진행 중) 세션은 제외한다.
+    """
+    if not bars:
+        return None
+    s_cur = (bars[-1]["dt"] + timedelta(hours=1) - timedelta(hours=8)).date()
+    lows: dict = {}
+    for b in bars:
+        s = (b["dt"] - timedelta(hours=8)).date()
+        lo = float(b["low"])
+        lows[s] = lo if s not in lows else min(lows[s], lo)
+    prior = [lows[s] for s in sorted(lows) if s < s_cur]
+    if len(prior) < min_sessions:
+        return None
+    return prior[-n:]
+
+
+def h1_bottom_short_blocked(side: str, close: float, low: float, atr: float,
+                            session_lows: list[float] | None) -> bool:
+    """바닥 숏 차단 — 20세션 저가 위 3×ATR14 이내면 SHORT 금지(롱·데이터 없음은 통과).
+
+    수식: close - min(20세션 저가, 판정 봉 저가) <= 3 × ATR14.
+    """
+    if side != "SHORT" or not session_lows or not atr or float(atr) <= 0:
+        return False
+    return float(close) - min(min(float(x) for x in session_lows), float(low)) <= BOTTOM_SHORT_ATR_MULT * float(atr)
+
+
+H1_CTX_BARS = 1600   # 60세션(≈22봉/일) 확보용 1H 봉 수 — 바닥 숏 차단 문맥
+_H1_CTX_CACHE: dict[str, list[float] | None] = {}
+
+
+def h1_bottom_short_levels(now_kst: datetime, session: str) -> list[float] | None:
+    """현재 세션의 바닥 숏 차단용 20세션 저가 — 세션당 1회만 넓게 받아 캐시한다.
+
+    실패하거나 세션이 부족하면 None(차단하지 않음 — 백테스트와 같게 판단 불가로 본다).
+    """
+    if session in _H1_CTX_CACHE:
+        return _H1_CTX_CACHE[session]
+    try:
+        raw, _ = _tv_fetch_timed("60", H1_CTX_BARS, TV_SYMBOL)
+    except Exception as exc:
+        print(f"[바닥 숏 차단] 1H 문맥 조회 실패 — 이번 판정은 차단 생략({type(exc).__name__}: {exc})")
+        return None
+    bars = [b for b in (raw or []) if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
+    got = h1_session_lows(bars) if len(bars) >= 100 else None
+    if len(_H1_CTX_CACHE) > 8:
+        _H1_CTX_CACHE.clear()
+    _H1_CTX_CACHE[session] = got
+    return got
+
+
 def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, sl_pts_1h: float, state: dict,
                            rule: str = "") -> str:
     """1시간봉 진입 알림 문구 (여유폭 자동 포함 · 매매 로직과 분리된 표시 전용).
@@ -1504,13 +1636,11 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
     grade = grade_1h.replace("(길게 추천)", " → 길게 추천").replace("(짧게 추천)", " → 짧게 추천")
     sub = grade + (f" · {rule_kr(rule)}" if rule else "")
     ext = "고점" if sgn > 0 else "저점"
-    # 빗각(bitgak) 거래는 전용 보호 수치(50/150/70)를 쓰고, 01:00 정리 없이 오버나잇 유지한다.
-    if rule == "bitgak":
-        be_trig, be_lock, tr_start, tr_gap = BITGAK_BE_TRIGGER_PTS, BITGAK_BE_LOCK_PTS, BITGAK_TRAIL_START_PTS, BITGAK_TRAIL_GAP_PTS
-        overnight = "🌙 오버나잇: 01:00 정리 없음 — 손절 예약만 걸고 유지 (손절선은 23시·00시 봉에서만 이동)\n"
-    else:
-        be_trig, be_lock, tr_start, tr_gap = H1_BE_TRIGGER_PTS, H1_BE_LOCK_PTS, H1_TRAIL_START_PTS, H1_TRAIL_GAP_PTS
-        overnight = ""
+    # 규칙별 보호 수치 — 추세형 3종·빗각은 오버나잇(01:00 정리 없음), daily_sr 은 현행 TR90/40 + 01:00 정리.
+    ex = h1_exit_params(rule)
+    be_trig, be_lock, tr_start, tr_gap = ex["be"], ex["lock"], ex["start"], ex["gap"]
+    overnight = ("🌙 오버나잇: 01:00 정리 없음 — 손절 예약만 걸고 유지 (손절선은 23시·00시 봉에서만 이동)\n"
+                 if not ex["at01"] else "")
     gap = f"-{tr_gap:.0f}pt" if sgn > 0 else f"+{tr_gap:.0f}pt"
     return (
         f"{badge} 진입 · 1시간봉 (NQ 1계약)\n"
@@ -1706,18 +1836,17 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
-        # 빗각(bitgak) 거래는 전용 보호 수치(50/150/70)와 창구(23시·00시) 제한·오버나잇 유지를 쓴다.
-        # 기존 4종 거래는 아래 수치·조건이 그대로(TR90/40 · 본절 +35 · 01:00 정리).
-        is_bitgak = sig1h.get("rule") == "bitgak"
-        be_trig = BITGAK_BE_TRIGGER_PTS if is_bitgak else H1_BE_TRIGGER_PTS
-        be_lock = BITGAK_BE_LOCK_PTS if is_bitgak else H1_BE_LOCK_PTS
-        tr_start = BITGAK_TRAIL_START_PTS if is_bitgak else H1_TRAIL_START_PTS
-        tr_gap = BITGAK_TRAIL_GAP_PTS if is_bitgak else H1_TRAIL_GAP_PTS
-        can_move = (not is_bitgak) or h1_bitgak_can_move(now_kst)
+        # 규칙별 보호 수치와 이동 창구를 쓴다(G1 · 2026-12-06).
+        #   추세형 3종(larry·prevday_break·donchian_55) = 200/100/50 오버나잇
+        #   빗각 = 150/70/50 오버나잇, 그 밖(daily_sr·ema20_pullback) = TR90/40 + 01:00 정리
+        ex = h1_exit_params(sig1h.get("rule"))
+        be_trig, be_lock, tr_start, tr_gap = ex["be"], ex["lock"], ex["start"], ex["gap"]
+        overnight_rule = not ex["at01"]
+        can_move = ex["move_hours"] is None or now_kst.hour in ex["move_hours"]
         # 01:00~07:59 내내 봇이 꺼져 있었으면 미보호 포지션이 그대로 남는다 →
         # 소급 청산·기록은 하지 않되 HTS 확인 경고를 세션당 1회 보낸다(포지션 추적은 계속).
-        # 빗각 거래는 오버나잇 보유가 정상이므로 이 경고 대상이 아니다.
-        if (not is_bitgak) and h1_missed_at01_warn_due(now_kst, sig1h, state):
+        # 오버나잇 규칙(추세형 3종·빗각)은 밤새 보유가 정상이므로 이 경고 대상이 아니다.
+        if (not overnight_rule) and h1_missed_at01_warn_due(now_kst, sig1h, state):
             warn_missed_1h_at01(now_kst, sig1h, state)
         # 현재가·직전 확인 이후 1분봉 고저를 1회 수집으로 함께 구한다(기존 2회 순차 호출 병합)
         cur_p, ext_hi, ext_lo = _live_price_and_range(float(sig1h.get("last_chk", time.time() - 60.0)))
@@ -1785,9 +1914,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                             note=f"rule={sig1h.get('rule', 'unknown')}")
             send_reliable(build_1h_exit_message(dr, entry, cur_p, pnl_pts, state), state)
             state["active_1h_signal"] = None
-        elif (not is_bitgak) and h1_at01_cleanup_due(now_kst, sig1h, state):
+        elif (not overnight_rule) and h1_at01_cleanup_due(now_kst, sig1h, state):
             # C안: 01:00까지 본절·추적 보호가 없던 1H 포지션은 세션당 1회 정리 알림 + 기록
-            # (빗각 거래는 01:00 정리 없이 손절 예약만 걸고 오버나잇 유지)
+            # (오버나잇 규칙(추세형 3종·빗각)은 01:00 정리 없이 손절 예약만 걸고 밤새 유지)
             close_unprotected_1h_at01(now_kst, sig1h, cur_p, state)   # 상태 저장 포함
             return
         else:
@@ -1825,7 +1954,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     for idx_a, ba in enumerate(bars_a) if idx_a > 0
                 ]
                 atr_a = sum(trs_a[-14:]) / min(len(trs_a), 14)
-                sl_d = min(90.0, max(45.0, round(atr_a * 1.1)))
+                sl_d = min(90.0, max(45.0, round(atr_a * 1.1)))   # 낮장(1H EMA60) 기존 손절폭 유지
+                sl_1h = h1_sl_pts(atr_a)                            # G1 1H 규칙(래리·추세) 손절 하한 30pt
                 view_a = state if _is_cfd(src_a) else {**state, "basis_offset": 0.0}
                 want_dir = 1 if e20a > e60a else -1
                 # 🌙 낮장 포지션 (하루 1회, 11개월 낮장 승률 60.0% · +3,674만 원 1등: 1H EMA60 + ST)
@@ -1853,10 +1983,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 cur_open_a = float(bars_a[-1]["close"])
                 if st_a == 1:
                     l_ep = cur_open_a + 0.5 * prev_rng_a
-                    larry_line = f"🟢 롱\n▶ 돌파 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep - sl_d, view_a))} (-{sl_d:.0f}pt)"
+                    larry_line = f"🟢 롱\n▶ 돌파 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep - sl_1h, view_a))} (-{sl_1h:.0f}pt)"
                 else:
                     l_ep = cur_open_a - 0.5 * prev_rng_a
-                    larry_line = f"🔴 숏\n▶ 이탈 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep + sl_d, view_a))} (-{sl_d:.0f}pt)"
+                    larry_line = f"🔴 숏\n▶ 이탈 {fmt_px(to_hts(l_ep, view_a))} · ✖ 손절 {fmt_px(to_hts(l_ep + sl_1h, view_a))} (-{sl_1h:.0f}pt)"
                 if "larry" not in H1_RULES:
                     larry_line = "⏸️ 래리 규칙 OFF (H1_RULES) — 오늘 밤 래리 신호 없음"
                 sw_line, lg_line = "없음", "없음"
@@ -1885,7 +2015,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                 if day_active:
                     _mg_items.append(("낮장(1H EMA60)", sl_d))
                 if "larry" in H1_RULES:
-                    _mg_items.append(("본장 돌파(래리)", sl_d))
+                    _mg_items.append(("본장 돌파(래리)", sl_1h))
                 if sw_s:
                     _mg_items.append(("일봉 스윙", float(sw_s["sl_dist"])))
                 if lg_s:
@@ -1956,7 +2086,7 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if live_1h is not None:
             e20_1h, e60_1h = float(last["ema20"]), float(last["ema60"])
             atr_1h = float(last.get("atr14", 55.0))
-            dyn_sl_p = min(90.0, max(45.0, round(atr_1h * 1.1)))
+            dyn_sl_p = h1_sl_pts(atr_1h)
             view_1h = state if _is_cfd(feed_src) else {**state, "basis_offset": 0.0}
             if e20_1h > e60_1h and 0.0 < (live_1h - e20_1h) <= 25.0:
                 state["last_1h_prealert_date"] = s_date
@@ -1990,63 +2120,82 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     sig_dir = None
     reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
     rule_1h = "prevday_break"   # 진입 규칙 식별자(매매일지 note) — 규칙별 성적 분리 판정용
-    if "prevday_break" not in H1_RULES:
-        pass
-    elif pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
-        sig_dir = "LONG"
-    elif pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
-        sig_dir = "SHORT"
-    if sig_dir is None and "ema20_pullback" in H1_RULES:
-        if last["ema20"] > last["ema60"] and float(last["low"]) <= last["ema20"] + 15.0 and c > last["ema20"] and c > float(last["open"]):
-            sig_dir = "LONG"
-            reason_1h = "🧬 EMA20 지지 반등 (EMA20>60 추세 눌림)"
-            rule_1h = "ema20_pullback"
-        elif last["ema20"] < last["ema60"] and float(last["high"]) >= last["ema20"] - 15.0 and c < last["ema20"] and c < float(last["open"]):
-            sig_dir = "SHORT"
-            reason_1h = "🧬 EMA20 저항 반락 (EMA20<60 추세 반락)"
-            rule_1h = "ema20_pullback"
-    if sig_dir is None and "daily_sr" in H1_RULES:
-        hh_d, hl_d = get_past_daily_sr_levels(ds[-1])
-        _off_sr = float(state.get("basis_offset", 0.0))  # Yahoo(CME) 레벨 -> OANDA 가격 공간
-        hh_d = [x - _off_sr for x in hh_d]
-        hl_d = [x - _off_sr for x in hl_d]
-        if hl_d and any(last["low"] <= lv + 20 and c > lv and c > last["open"] and (c - last["open"]) >= 15 for lv in hl_d):
-            sig_dir = "LONG"
-            reason_1h = "과거 일봉 주요 지지선 반등 + 1시간봉 양봉"
-            rule_1h = "daily_sr"
-        elif hh_d and any(last["high"] >= lv - 20 and c < lv and c < last["open"] and (last["open"] - c) >= 15 for lv in hh_d):
-            sig_dir = "SHORT"
-            reason_1h = "과거 일봉 주요 저항선 반락 + 1시간봉 음봉"
-            rule_1h = "daily_sr"
-        if sig_dir is not None:
-            # 빗각 역추세 차단: 상승 빗각 아래 롱 / 하락 빗각 위 숏은 daily_sr 만 버리고 다음 규칙으로 넘긴다
-            _tl_1h = h1_trendline_state(bars)
-            if h1_trendline_blocks(sig_dir, _tl_1h):
-                _edge = "상승 빗각 아래" if sig_dir == "LONG" else "하락 빗각 위"
-                print(f"[daily_sr 차단] {sig_dir} 신호 — 1H {_edge} 종가 {c:.1f} (역추세 빗각)")
-                sig_dir = None
-                reason_1h = "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
-                rule_1h = "prevday_break"
-    if sig_dir is None and "larry" in H1_RULES:
-        compute_indicators(bars)
-        st_1h = int(bars[-1].get("supertrend_dir", 1))
-        prev_rng_1h = float(prev["high"]) - float(prev["low"])
-        if c > float(last["open"]) + 0.5 * prev_rng_1h and st_1h == 1:
-            sig_dir = "LONG"
-            reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 롱"
-            rule_1h = "larry"
-        elif c < float(last["open"]) - 0.5 * prev_rng_1h and st_1h == -1:
-            sig_dir = "SHORT"
-            reason_1h = "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 숏"
-            rule_1h = "larry"
-    # 5번째(마지막) 규칙 — 상태형 앵커 빗각(K=3, W=48, R=12). 앞의 4종이 먼저다.
-    if sig_dir is None and "bitgak" in H1_RULES:
-        _bg_dir = bitgak_signal(bars)
-        if _bg_dir:
-            sig_dir = _bg_dir
-            reason_1h = ("📐 상태형 앵커 빗각 — 하락 빗각 돌파 후 선 위 유지" if _bg_dir == "LONG"
-                         else "📐 상태형 앵커 빗각 — 상승 빗각 이탈 후 선 아래 유지")
-            rule_1h = "bitgak"
+    _atr_1h = float(last.get("atr14", 55.0))
+    _bs_ctx: dict = {}
+
+    def _bottom_short_blocked(side_: str) -> bool:
+        """바닥 숏 차단 — 20세션 저가 위 3×ATR 이내 SHORT 는 버리고 다음 규칙으로 넘어간다."""
+        if side_ != "SHORT":
+            return False
+        if "lows" not in _bs_ctx:
+            _bs_ctx["lows"] = h1_bottom_short_levels(now_kst, s_date)
+        return h1_bottom_short_blocked(side_, float(c), float(last["low"]), _atr_1h, _bs_ctx["lows"])
+
+    def _rule_signal(name: str):
+        """name 규칙의 i 봉 마감 판정 — (방향, 사유) 또는 None. 과거·현재 마감 봉만 쓴다."""
+        if name == "prevday_break":
+            if pc <= prev_hi and c > prev_hi and last["ema20"] > last["ema60"]:
+                return "LONG", "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
+            if pc >= prev_lo and c < prev_lo and last["ema20"] < last["ema60"]:
+                return "SHORT", "전일 고·저점 돌파 + 1시간봉 20/60EMA 추세"
+            return None
+        if name == "ema20_pullback":
+            if last["ema20"] > last["ema60"] and float(last["low"]) <= last["ema20"] + 15.0 and c > last["ema20"] and c > float(last["open"]):
+                return "LONG", "🧬 EMA20 지지 반등 (EMA20>60 추세 눌림)"
+            if last["ema20"] < last["ema60"] and float(last["high"]) >= last["ema20"] - 15.0 and c < last["ema20"] and c < float(last["open"]):
+                return "SHORT", "🧬 EMA20 저항 반락 (EMA20<60 추세 반락)"
+            return None
+        if name == "daily_sr":
+            hh_d, hl_d = get_past_daily_sr_levels(ds[-1])
+            _off_sr = float(state.get("basis_offset", 0.0))  # Yahoo(CME) 레벨 -> OANDA 가격 공간
+            hh_d = [x - _off_sr for x in hh_d]
+            hl_d = [x - _off_sr for x in hl_d]
+            got = None
+            if hl_d and any(last["low"] <= lv + 20 and c > lv and c > last["open"] and (c - last["open"]) >= 15 for lv in hl_d):
+                got = ("LONG", "과거 일봉 주요 지지선 반등 + 1시간봉 양봉")
+            elif hh_d and any(last["high"] >= lv - 20 and c < lv and c < last["open"] and (last["open"] - c) >= 15 for lv in hh_d):
+                got = ("SHORT", "과거 일봉 주요 저항선 반락 + 1시간봉 음봉")
+            if got is not None and h1_trendline_blocks(got[0], h1_trendline_state(bars)):
+                # 빗각 역추세 차단: 상승 빗각 아래 롱 / 하락 빗각 위 숏은 daily_sr 만 버리고 다음 규칙으로
+                _edge = "상승 빗각 아래" if got[0] == "LONG" else "하락 빗각 위"
+                print(f"[daily_sr 차단] {got[0]} 신호 — 1H {_edge} 종가 {c:.1f} (역추세 빗각)")
+                return None
+            return got
+        if name == "larry":
+            compute_indicators(bars)
+            st_1h = int(bars[-1].get("supertrend_dir", 1))
+            prev_rng_1h = float(prev["high"]) - float(prev["low"])
+            if c > float(last["open"]) + 0.5 * prev_rng_1h and st_1h == 1:
+                return "LONG", "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 롱"
+            if c < float(last["open"]) - 0.5 * prev_rng_1h and st_1h == -1:
+                return "SHORT", "⚡ 래리 윌리엄스 1H 변동성 돌파 + 슈퍼트렌드 숏"
+            return None
+        if name == "bitgak":
+            _bg_dir = bitgak_signal(bars)
+            if _bg_dir:
+                return _bg_dir, ("📐 상태형 앵커 빗각 — 하락 빗각 돌파 후 선 위 유지" if _bg_dir == "LONG"
+                                 else "📐 상태형 앵커 빗각 — 상승 빗각 이탈 후 선 아래 유지")
+            return None
+        if name == "donchian_55":
+            _dc_dir = donchian55_signal(bars)
+            if _dc_dir:
+                return _dc_dir, ("📈 돈치안 55봉 신고가 돌파" if _dc_dir == "LONG" else "📉 돈치안 55봉 신저가 이탈")
+            return None
+        return None
+
+    # 판정 순서는 H1_RULE_ORDER 고정 — 앞 규칙이 서면 뒤 규칙은 보지 않는다.
+    # 바닥 숏 차단에 걸린 SHORT 만 버리고 다음 규칙으로 넘어간다(백테스트 run_lib 와 같은 동작).
+    for _rule in H1_RULE_ORDER:
+        if _rule not in H1_RULES:
+            continue
+        _sig = _rule_signal(_rule)
+        if not _sig:
+            continue
+        if _bottom_short_blocked(_sig[0]):
+            print(f"[바닥 숏 차단] {_sig[0]} 신호({_rule}) — 20세션 저가 위 3×ATR {_atr_1h:.1f} 이내, 다음 규칙으로")
+            continue
+        sig_dir, rule_1h, reason_1h = _sig[0], _rule, _sig[1]
+        break
     if not sig_dir:
         return
 
@@ -2069,12 +2218,8 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         if not state.get("manual_offset", False):
             state["basis_offset"] = fetch_nq_basis_offset(float(state.get("basis_offset", 43.5)), price_source="oanda")
     entry = round_tick(_live_g)
-    sl_pts_1h = min(90.0, max(45.0, float(round(float(last.get("atr14", 55.0)) * 1.1))))
+    sl_pts_1h = h1_sl_pts(float(last.get("atr14", 55.0)))
     sl = round_tick(entry - sl_pts_1h) if sig_dir == "LONG" else round_tick(entry + sl_pts_1h)
-    be_t = round_tick(entry + H1_BE_TRIGGER_PTS) if sig_dir == "LONG" else round_tick(entry - H1_BE_TRIGGER_PTS)
-    tr_t = round_tick(entry + H1_TRAIL_START_PTS) if sig_dir == "LONG" else round_tick(entry - H1_TRAIL_START_PTS)
-    tp_short_1h = round_tick(entry + 50.0) if sig_dir == "LONG" else round_tick(entry - 50.0)
-    tp_long_1h = round_tick(entry + 150.0) if sig_dir == "LONG" else round_tick(entry - 150.0)
     badge = "🟢 롱" if sig_dir == "LONG" else "🔴 숏"
     is_aligned_1h = (sig_dir == "LONG" and e20 > e60) or (sig_dir == "SHORT" and e20 < e60)
     grade_1h = "💎 추세일치(길게 추천)" if is_aligned_1h else "⚡ 역추세(짧게 추천)"
@@ -3019,6 +3164,7 @@ H1_RULE_KR = {
     "daily_sr": "일봉 지지·저항",
     "larry": "래리 돌파",
     "bitgak": "빗각 돌파",
+    "donchian_55": "돈치안 55 돌파",
 }
 
 
@@ -3418,7 +3564,7 @@ def build_status_message(state: dict, cached_bias: tuple, cur_p: float | None = 
         f"• 5분봉 단타 알림: {'ON (5분봉 포함)' if ENABLE_5M_ALERTS else 'OFF (고승률 1H·스윙·장기 집중)'}",
         f"• 1H 진입 규칙: {' · '.join(r for r in H1_RULE_ORDER if r in H1_RULES)}"
         + ("" if len(H1_RULES) == len(H1_RULE_ORDER) else " (일부 OFF)"),
-        f"• 1H 창구: {h1_window_text()} (01:00 진입 없음 · 미보호 1H는 01:00 정리)",
+        f"• 1H 창구: {h1_window_text()} (01:00 진입 없음 · 01:00 정리는 daily·EMA20 규칙만)",
         f"• 1회 손절(-25pt): 약 {plan['risk_krw']:,}원 ({plan['risk_pct']:.1f}%)",
         f"• 선물 가격 보정: {float(state.get('basis_offset', 0.0)):+.2f}pt (HTS 기준)",
         f"• 연패 방어: {'⚠️ 3연패 절반 축소 중' if plan['reduced'] else '정상 가동'}",

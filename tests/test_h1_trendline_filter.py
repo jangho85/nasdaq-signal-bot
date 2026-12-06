@@ -148,6 +148,7 @@ def _scenario(levels, last, rules, bars):
         p("queue_entry_chart", lambda *a, **k: None)
         p("fetch_nq_basis_offset", lambda fallback=38.5, price_source=None: 0.0)
         p("get_past_daily_sr_levels", lambda d: levels)
+        p("h1_bottom_short_levels", lambda *a, **k: None)
         p("_cl_active", lambda: False)
         p("_risk_locked", lambda s, n: False)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append({"ev": ev, "dir": d, "note": k.get("note")}))
@@ -278,8 +279,8 @@ def test_backtest_harness():
     chk(diff == [], "다른 규칙(prevday_break·ema20_pullback·larry) 판정 불변", f"바뀐 봉 {diff}")
     chk((bot.H1_BE_TRIGGER_PTS, bot.H1_TRAIL_START_PTS, bot.H1_TRAIL_GAP_PTS) == (35.0, 90.0, 40.0),
         "TR90/40 보호 수치 불변", "")
-    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak"),
-        "1H 판정 순서 불변(빗각은 5번째)", str(bot.H1_RULE_ORDER))
+    chk(bot.H1_RULE_ORDER == ("prevday_break", "ema20_pullback", "daily_sr", "larry", "bitgak", "donchian_55"),
+        "1H 판정 순서 불변(빗각 5번째 · G1 돈치안 6번째)", str(bot.H1_RULE_ORDER))
 
 
 # ─────────────────────────────────────────────────────────── 실행

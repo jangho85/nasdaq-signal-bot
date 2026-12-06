@@ -25,11 +25,11 @@ KST = bot.KST
 
 def test_cfg_rules():
     print("\n[1] H1_RULES 기본값 · _cfg_rules 파싱")
-    check("기본 H1_RULES = 정예 4종 + 빗각(5번째, daily_sr 포함)",
-          set(bot.H1_RULES) == {"prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"} and len(bot.H1_RULES) == 5,
+    check("기본 H1_RULES = G1 5종(prevday_break·daily_sr·larry·bitgak·donchian_55, ema20_pullback OFF)",
+          set(bot.H1_RULES) == {"prevday_break", "daily_sr", "larry", "bitgak", "donchian_55"} and len(bot.H1_RULES) == 5,
           str(bot.H1_RULES))
-    check("H1_DEFAULT_RULES 순서 = prevday → ema20 → larry → daily_sr → bitgak(마지막)",
-          tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "ema20_pullback", "larry", "daily_sr", "bitgak"),
+    check("H1_DEFAULT_RULES 순서 = prevday → daily_sr → larry → bitgak → donchian_55",
+          tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "daily_sr", "larry", "bitgak", "donchian_55"),
           str(bot.H1_DEFAULT_RULES))
     saved = dict(bot._CFG)
     env_saved = os.environ.pop("H1_RULES_T", None)
@@ -72,6 +72,7 @@ def _run_scenario(rules):
         p("queue_entry_chart", lambda *a, **k: None)
         p("fetch_nq_basis_offset", lambda fallback=38.5, price_source=None: 38.5)
         p("get_past_daily_sr_levels", lambda d: ([], []))
+        p("h1_bottom_short_levels", lambda *a, **k: None)
         p("_cl_active", lambda: False)
         p("_risk_locked", lambda s, n: False)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append((ev, d, k.get("note", ""))))
