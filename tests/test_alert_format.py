@@ -39,7 +39,7 @@ def _sig(direction="LONG", entry=21000.0, sl=20950.0, peak=None, be=False, last_
     return {"signal_id": "1", "dir": direction, "entry": entry, "sl": sl,
             "last_notified_sl": sl if last_notified is None else last_notified,
             "peak": entry if peak is None else peak, "be_notified": be, "source": "oanda",
-            "is_switch": False, "last_chk": 0.0, "rule": "prevday_break", "session_date": "2026-03-05"}
+            "is_switch": False, "last_chk": 0.0, "rule": "daily_sr", "session_date": "2026-03-05"}
 
 
 def _track(sig, cur):
@@ -75,11 +75,11 @@ def test_helpers():
 def test_entry():
     print("\n[(b) 1H 진입]")
     st = {"basis_offset": 43.5}
-    m = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21500.0, 21438.0, 62.0, st, rule="prevday_break")
+    m = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21500.0, 21438.0, 62.0, st, rule="daily_sr")
     print("    " + m.replace("\n", "\n    "))
     lines = m.split("\n")
     chk(lines[0] == "🟢 롱 진입 · 1시간봉 (NQ 1계약)", "첫 줄 = 방향 + 할 일", lines[0])
-    chk("전일 고저 돌파" in m and "prevday_break" not in m, "규칙 한글명(코드명 노출 없음)")
+    chk("일봉 지지·저항" in m and "daily_sr" not in m, "규칙 한글명(코드명 노출 없음)")
     chk("▶ 진입 21,544" in m and "✖ 손절 21,482 (-62pt)" in m, "진입·손절 HTS 가격")
     chk("본절(+35pt): 21,579 닿으면 손절 → 21,549" in m, "본절 실가격")
     chk("추적(+90pt): 21,634부터 고점 -40pt" in m, "추적 실가격")
@@ -136,7 +136,7 @@ def test_status_block():
         st = {"basis_offset": 0.0, "active_1h_signal": _sig(sl=21005.0, be=True)}
         blk = bot.build_position_block(st, cur_p=21022.0)
         print("    " + "\n    ".join(blk))
-        chk("🟢 롱 · 1시간봉 · 전일 고저 돌파 · 진입 21,000" in blk[1], "1H 보유 줄", str(blk))
+        chk("🟢 롱 · 1시간봉 · 일봉 지지·저항 · 진입 21,000" in blk[1], "1H 보유 줄", str(blk))
         chk("✖ 손절 21,005 (본절 완료) · 현재 +22pt 약 +59만 원" in blk[2], "보호 상태 + 현재 손익", str(blk))
     finally:
         swl.SWING_STATE_FILE = orig

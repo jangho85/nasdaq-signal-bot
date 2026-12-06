@@ -66,11 +66,11 @@ def _bars(last_dt, n=80):
 
 
 def _signal_bar(last_dt):
-    """1H 규칙이 걸리는 봉 모양(test_at01_modes 실전 진입 테스트와 동일)."""
+    """daily_sr 롱이 걸리는 봉 모양 — 01:00 정리(C안)는 daily_sr 에만 남아 있다(G1)."""
     bars = _bars(last_dt)
     last = bars[-1]
     last["low"] = last["open"] - 25.0
-    last["close"] = last["open"] + 10.0
+    last["close"] = last["open"] + 20.0      # 양봉 15pt 이상
     last["high"] = last["close"] + 2.0
     return bars
 
@@ -83,13 +83,15 @@ def _try_entry(now, last_dt):
     logs, msgs = [], []
     p = Patch()
     try:
+        p("H1_RULES", frozenset({"daily_sr"}))   # G1: 01:00 정리 대상은 daily_sr 만
+        p("get_past_daily_sr_levels", lambda d: ([], [bars[-1]["open"]]))
         p("fetch_1h_bars", lambda prefer_source=None: ([dict(b) for b in bars], "OANDA:NAS100USD"))
         p("fetch_latest_price", lambda prefer_source=None: bars[-1]["close"] + 3.0)
         p("send_reliable", lambda m, s, reply_markup=None: (msgs.append(m), True)[1])
         p("save_bot_state", lambda s: None)
         p("queue_entry_chart", lambda *a, **k: None)
         p("fetch_nq_basis_offset", lambda fallback=38.5, price_source=None: 40.0)
-        p("get_past_daily_sr_levels", lambda d: ([], []))
+        p("h1_bottom_short_levels", lambda *a, **k: None)
         p("_cl_active", lambda: False)
         p("_risk_locked", lambda s, n: False)
         p("log_trade_event", lambda ev, d, px, st, **k: logs.append({"ev": ev, "dir": d, "px": px, **k}))
@@ -137,7 +139,7 @@ def test_a_no_entry_at_01():
 def _sig(direction="LONG", entry=21000.0, sl=20950.0, peak=None, be=False, session="2026-03-05"):
     return {"signal_id": "1", "dir": direction, "entry": entry, "sl": sl, "last_notified_sl": sl,
             "peak": entry if peak is None else peak, "be_notified": be, "source": "oanda",
-            "is_switch": False, "last_chk": 0.0, "rule": "prevday_break", "session_date": session}
+            "is_switch": False, "last_chk": 0.0, "rule": "daily_sr", "session_date": session}
 
 
 def _track(sig, now, cur, state=None):

@@ -12,7 +12,9 @@
 - 목표: **매매는 적게, 확실한 자리에서 크게.** 나스닥100 단일 종목 집중, 시드 증가 시 복리.
 - 현재 운영: **고승률 정예 4종** — `1H 래리 돌파` · `22:30 낮장(1H EMA60+ST)` · `1D 스윙` · `1W 장기`
 - **5분봉 단타 메인 알림 OFF** (`ENABLE_5M_ALERTS=False`, 보유 포지션은 청산까지 추적)
-- 1H 진입 = **4종 정예**(`prevday_break`·`ema20_pullback`·`daily_sr`·`larry`) + **빗각 `bitgak`(5번째, 2026-12-05)** · 보호는 **TR90/40**(+35pt 본절, +90pt부터 고점∓40pt). 빗각 거래만 전용 청산(`+50pt` 본절 · `+150pt`부터 peak∓70pt · `01:00` 정리 없이 오버나잇). 모의(`paper_trader.py`)는 FHB·Noise Area 2트랙을 추가 수집(2026-12-04 · PR #16)
+- 1H 진입 = **G1**(2026-12-06) — `prevday_break`·`daily_sr`·`larry`·`bitgak`(3,48,12)·`donchian_55`(55봉 신고가/신저가), **`ema20_pullback` OFF**, **바닥 숏 차단**(20세션 저가 위 3×ATR), **손절 하한 30pt**
+- 1H 청산 = 추세형 3종(`larry`·`prevday_break`·`donchian_55`) **200/100/50 오버나잇**(+50pt 본절 · +200pt부터 peak∓100 · 23·00시 봉에서만 이동 · 01:00 정리 없음) · `bitgak` **150/70/50** 오버나잇 · `daily_sr` **TR90/40 + 01:00 정리**
+- 모의(`paper_trader.py`)는 FHB·Noise Area 2트랙을 추가 수집(2026-12-04 · PR #16) — 실전 G1 중 `prevday_break`·`daily_sr`·`larry`만 판정(돈치안·새 청산은 미반영)
 - 오일: `cl_signal_bot.py`, 창구 `22:00~01:30 KST`, `EXCLUSIVE_NQ_CL=False`
 
 ## 1. 불변 규칙 (양쪽 공통 · 예외 없음)

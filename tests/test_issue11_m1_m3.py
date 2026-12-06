@@ -63,7 +63,8 @@ def test_m1_live_entry_price():
          patch.object(bot, "send_reliable", return_value=True), \
          patch.object(bot, "save_bot_state"), \
          patch.object(bot, "log_trade_event"), \
-         patch.object(bot, "queue_entry_chart"):
+         patch.object(bot, "queue_entry_chart"), \
+         patch.object(bot, "h1_bottom_short_levels", return_value=None):
         bot.process_1h_dayswing(now_2330, state)
 
     sig = state.get("active_1h_signal")

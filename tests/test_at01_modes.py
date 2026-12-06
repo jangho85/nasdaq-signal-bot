@@ -116,7 +116,8 @@ def test_live_none_skips():
     with patch.object(bot, "fetch_1h_bars", return_value=(bars, "OANDA:NAS100USD")), \
          patch.object(bot, "send_reliable", return_value=True), \
          patch.object(bot, "save_bot_state"), patch.object(bot, "log_trade_event"), \
-         patch.object(bot, "queue_entry_chart"):
+         patch.object(bot, "queue_entry_chart"), \
+         patch.object(bot, "h1_bottom_short_levels", return_value=None):
         with patch.object(bot, "fetch_latest_price", return_value=None):
             bot.process_1h_dayswing(now, state)
         chk(state.get("active_1h_signal") is None, "None이면 진입 신호 없음")
