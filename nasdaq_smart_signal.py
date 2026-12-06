@@ -1706,7 +1706,7 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
     # 규칙별 보호 수치 — 추세형 3종·빗각은 오버나잇(01:00 정리 없음), daily_sr 은 현행 TR90/40 + 01:00 정리.
     ex = h1_exit_params(rule)
     be_trig, be_lock, tr_start, tr_gap = ex["be"], ex["lock"], ex["start"], ex["gap"]
-    overnight = ("🌙 오버나잇: 01:00 정리 없음 — 손절 예약만 걸고 유지 (손절선은 23시·00시 봉에서만 이동)\n"
+    overnight = ("🌙 오버나잇: 01:00 정리 없음 — 손절 예약만 걸고 유지 (손절선은 23시·00시 봉 마감 때만 이동)\n"
                  if not ex["at01"] else "")
     gap = f"-{tr_gap:.0f}pt" if sgn > 0 else f"+{tr_gap:.0f}pt"
     return (
@@ -1716,7 +1716,7 @@ def build_1h_entry_message(badge: str, grade_1h: str, entry: float, sl: float, s
         f"▶ 진입 {px(entry)}\n"
         f"✖ 손절 {px(sl)} (-{int(sl_pts_1h)}pt)\n"
         f"{MSG_DIV}\n"
-        f"🔒 본절(+{be_trig:.0f}pt): {rel(be_trig)} 닿으면 손절 → {rel(be_lock)}\n"
+        f"🔒 본절(+{be_trig:.0f}pt): {rel(be_trig)} 닿으면 봉 마감 때 손절 → {rel(be_lock)}\n"
         f"📈 추적(+{tr_start:.0f}pt): {rel(tr_start)}부터 {ext} {gap}\n"
         f"{overnight}"
         f"🎯 목표: {rel(50.0)} (짧게) · {rel(150.0)} (길게)\n"

@@ -149,7 +149,7 @@ def test_message_text():
     msg = bot.build_1h_entry_message("🟢 롱", "💎 추세일치(길게 추천)", 21000.0, 20950.0, 50.0,
                                      {"basis_offset": 0.0})
     chk("추적(+90pt): 21,090부터 고점 -40pt" in msg, "진입 알림 보호 문구 = +90pt / -40pt (실가격)", msg)
-    chk("본절(+35pt): 21,035 닿으면 손절 → 21,005" in msg, "진입 알림 본절 문구 = +35pt (실가격)", msg)
+    chk("본절(+35pt): 21,035 닿으면 봉 마감 때 손절 → 21,005" in msg, "진입 알림 본절 문구 = +35pt (실가격)", msg)
     chk("+80pt" not in msg and "-35pt 추적" not in msg, "옛 80/35 문구 없음", msg)
 
 
