@@ -4208,6 +4208,27 @@ def _first_compile_error(base_dir: str) -> str | None:
     return None
 
 
+def _remote_head_rev(base_dir: str) -> str | None:
+    """`git fetch origin main` 직후 원격 main의 실제 커밋 해시를 읽는다.
+
+    `git fetch origin main`은 FETCH_HEAD만 갱신하고 refs/remotes/origin/main은
+    갱신하지 않는 환경(shallow/single-branch, fetch refspec 없는 클론)이 있다.
+    그런 곳에서 origin/main을 읽으면 옛 커밋에 멈춰 "이미 최신"으로 헛돈다.
+    → FETCH_HEAD를 우선 읽고, 없을 때만 origin/main으로 물러난다.
+    """
+    for ref in ("FETCH_HEAD", "refs/remotes/origin/main", "origin/main"):
+        try:
+            rev = subprocess.check_output(
+                ["git", "-C", base_dir, "rev-parse", "--verify", ref + "^{commit}"],
+                text=True, stderr=subprocess.DEVNULL, timeout=5
+            ).strip()
+        except Exception:
+            continue
+        if rev:
+            return rev
+    return None
+
+
 def check_and_auto_update(force: bool = False, active_signal=None) -> None:
     global LAST_UPDATE_CHECK
     now_ts = time.time()
@@ -4221,13 +4242,23 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
     try:
         subprocess.run(["git", "-C", BASE_DIR, "fetch", "origin", "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
         local_rev = subprocess.check_output(["git", "-C", BASE_DIR, "rev-parse", "HEAD"], text=True, timeout=5).strip()
-        remote_rev = subprocess.check_output(["git", "-C", BASE_DIR, "rev-parse", "origin/main"], text=True, timeout=5).strip()
+        remote_rev = _remote_head_rev(BASE_DIR)
+        if not remote_rev:
+            raise RuntimeError("원격 main 커밋을 읽지 못했습니다(FETCH_HEAD/origin/main 없음)")
+        # 방금 받은 원격 커밋으로 origin/main 참조도 맞춰 둔다 (다음 실행부터 어긋나지 않게)
+        try:
+            subprocess.run(
+                ["git", "-C", BASE_DIR, "update-ref", "refs/remotes/origin/main", remote_rev],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+            )
+        except Exception:
+            pass
         if local_rev == remote_rev:
             if force:
                 send_telegram("✅ 현재 이미 최신 버전입니다.")
             return
         diff_files = subprocess.check_output(
-            ["git", "-C", BASE_DIR, "diff", "--name-only", "HEAD", "origin/main"],
+            ["git", "-C", BASE_DIR, "diff", "--name-only", "HEAD", remote_rev],
             text=True, timeout=5
         ).splitlines()
         code_changed = any(f.endswith((".py", ".sh")) for f in diff_files)
@@ -4240,7 +4271,7 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
                 send_telegram(f"⛔ 최신 커밋 {remote_rev[:7]}은 문법 오류로 이미 거부된 버전입니다. 수정 커밋을 기다립니다.")
             return
         bname = backup_current_script()
-        subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", "origin/main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        subprocess.run(["git", "-C", BASE_DIR, "reset", "--hard", remote_rev], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
         bad = _first_compile_error(BASE_DIR)
         if bad:
             # 새 코드가 깨졌으면 디스크를 즉시 직전 정상 커밋으로 되돌린다.
