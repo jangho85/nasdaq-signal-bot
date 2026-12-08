@@ -1,6 +1,20 @@
 {
   "active_5m": null,
-  "active_1h": null,
-  "basis_offset": 37.0,
-  "updated_at": "2026-12-08T00:03:57.554038+09:00"
+  "active_1h": {
+    "signal_id": "1796740205",
+    "dir": "SHORT",
+    "entry": 26561.5,
+    "sl": 26651.5,
+    "last_notified_sl": 26651.5,
+    "peak": 26561.5,
+    "be_notified": false,
+    "source": "oanda",
+    "is_switch": false,
+    "last_chk": 1796740206.3271277,
+    "rule": "larry",
+    "session_date": "2026-12-08",
+    "last_move_bar": "2026-12-08T23:00:00+09:00"
+  },
+  "basis_offset": 27.25,
+  "updated_at": "2026-12-08T23:30:06.714968+09:00"
 }
