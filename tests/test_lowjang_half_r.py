@@ -75,9 +75,10 @@ def main() -> int:
         print(f"\n결과: {len(PASS)} PASS / {len(FAIL)} FAIL")
         return 1
 
-    m_lim = re.search(r"▶ 지정가 ([\d,]+)", brief)
-    m_sl = re.search(r"손절 ([\d,]+) \(-(?P<sl>\d+)pt\)", brief)
-    m_tp = re.search(r"목표 ([\d,]+) \(\+(?P<tp>\d+)pt 고정\)", brief)
+    # 2026-12-08 문구 개편: '▶ X 오면 매수/매도 체결', '🎯 익절 X (+Npt) · ✖ 손절 Y (-Npt, 약 …원)'
+    m_lim = re.search(r"▶ ([\d,]+) 오면 (?:매수|매도) 체결", brief)
+    m_sl = re.search(r"손절 ([\d,]+) \(-(?P<sl>\d+)pt", brief)
+    m_tp = re.search(r"익절 ([\d,]+) \(\+(?P<tp>\d+)pt\)", brief)
     chk(bool(m_lim and m_sl and m_tp), "낮장 지정가·손절·목표 줄 파싱", brief)
     if m_lim and m_sl and m_tp:
         sl_pt, tp_pt = int(m_sl.group("sl")), int(m_tp.group("tp"))
@@ -104,7 +105,7 @@ def main() -> int:
     chk("day_tp = (e60a + 0.5 * sl_d) if want_dir == 1 else (e60a - 0.5 * sl_d)" in src,
         "day_tp = 0.5 * sl_d (LONG/SHORT)")
     chk("1.5 * sl_d" not in src, "낮장 목표 1.5 * sl_d 제거")
-    chk("(+{0.5 * sl_d:.0f}pt 고정)" in src, "알림 문구도 0.5배로 일치")
+    chk("(+{0.5 * sl_d:.0f}pt)" in src, "알림 문구도 0.5배로 일치")
 
     print(f"\n결과: {len(PASS)} PASS / {len(FAIL)} FAIL")
     return 1 if FAIL else 0

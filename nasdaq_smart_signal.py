@@ -2273,31 +2273,34 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     # 목표 0.5R — 15년 검증(2026-12-07, 359~380건): 1.5R은 기대값 +1,548만·MDD -3,911만·승률 43.2%,
                     # 0.5R은 +6,519만·MDD -1,200만·승률 68.9%. 목표를 줄일수록 승률·순손익↑ MDD↓(단조).
                     day_tp = (e60a + 0.5 * sl_d) if want_dir == 1 else (e60a - 0.5 * sl_d)
-                    day_line = (
-                        f"{day_side}\n"
-                        f"▶ 지정가 {fmt_px(to_hts(e60a, view_a))}\n"
-                        f"✖ 손절 {fmt_px(to_hts(day_sl, view_a))} (-{sl_d:.0f}pt) · 🎯 목표 {fmt_px(to_hts(day_tp, view_a))} (+{0.5 * sl_d:.0f}pt 고정)\n"
-                        f"⏰ 익일 22:00 취소(금요일은 토 07:00 전) · 자는 동안 추적 불가 → 손절·목표 동시 예약"
+                    # 2026-12-08 문구 개편: '무엇을·얼마에·언제까지'를 한 줄씩, 원화 손실까지 붙인다(로직 불변)
+                    day_head = f"① 잘 때 걸어둘 예약 (1H EMA60 {day_side})"
+                    day_body = (
+                        f"▶ {fmt_px(to_hts(e60a, view_a))} 오면 {'매수' if want_dir == 1 else '매도'} 체결\n"
+                        f"🎯 익절 {fmt_px(to_hts(day_tp, view_a))} (+{0.5 * sl_d:.0f}pt) · "
+                        f"✖ 손절 {fmt_px(to_hts(day_sl, view_a))} (-{sl_d:.0f}pt, 약 {int(round(sl_d * PT_KRW)):,}원)\n"
+                        f"⏰ {'금요일이라 토 07:00 전 취소' if now_kst.weekday() == 4 else '내일 밤 22:00까지 안 오면 취소'}"
                     )
                 elif st_a == want_dir:
-                    day_line = "⏸️ 관망 (EMA60 지정가가 현재가와 너무 멀거나 방향 불일치)"
+                    day_head = "① 잘 때 걸어둘 예약 (1H EMA60): 없음"
+                    day_body = "⏸️ 관망 (EMA60 지정가가 현재가와 너무 멀거나 방향 불일치)"
                 else:
-                    day_line = "⏸️ 관망 (추세·슈퍼트렌드 불일치)"
+                    day_head = "① 잘 때 걸어둘 예약 (1H EMA60): 없음"
+                    day_body = "⏸️ 관망 (추세·슈퍼트렌드 불일치)"
 
                 # ⚡ 본장용 1순위 (1년 수익률 1등: 1H 래리돌파)
                 # 실전 래리는 1H 봉 '종가' 판정 → 브리핑 가격은 22시봉 종가 기준선이다(장중 돌파 예약은 PR #4로 기각).
                 prev_rng_a = float(last_a["high"]) - float(last_a["low"])
                 cur_open_a = float(bars_a[-1]["close"])
-                if st_a == 1:
-                    l_ep = cur_open_a + 0.5 * prev_rng_a
-                    larry_line = (f"🟢 롱 대기\n▶ 22시봉 종가가 {fmt_px(to_hts(l_ep, view_a))} 위에서 마감하면 23:30 진입 알림"
-                                  f" · ✖ 손절 약 -{sl_1h:.0f}pt\n(장중 돌파 예약 금지 · 봉 마감 판정)")
-                else:
-                    l_ep = cur_open_a - 0.5 * prev_rng_a
-                    larry_line = (f"🔴 숏 대기\n▶ 22시봉 종가가 {fmt_px(to_hts(l_ep, view_a))} 아래에서 마감하면 23:30 진입 알림"
-                                  f" · ✖ 손절 약 -{sl_1h:.0f}pt\n(장중 이탈 예약 금지 · 봉 마감 판정)")
+                l_side = "🟢 롱" if st_a == 1 else "🔴 숏"
+                l_rel = "위로" if st_a == 1 else "아래로"
+                l_ep = cur_open_a + 0.5 * prev_rng_a if st_a == 1 else cur_open_a - 0.5 * prev_rng_a
+                l_head = f"② 23:30 본장 보고 들어갈 자리 (래리 {l_side} 대기)"
+                l_body = (f"▶ 22시봉이 {fmt_px(to_hts(l_ep, view_a))} {l_rel} 끝나면 23:30 알림\n"
+                          f"✖ 손절 약 -{sl_1h:.0f}pt (약 {int(round(sl_1h * PT_KRW)):,}원)")
                 if "larry" not in H1_RULES:
-                    larry_line = "⏸️ 래리 규칙 OFF (H1_RULES) — 오늘 밤 래리 신호 없음"
+                    l_head = "② 23:30 본장 보고 들어갈 자리 (래리): 없음"
+                    l_body = "⏸️ 래리 규칙 OFF (H1_RULES) — 오늘 밤 래리 신호 없음"
                 sw_line, lg_line = "없음", "없음"
                 sw_s = lg_s = None
                 try:
@@ -2308,10 +2311,14 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     lg_s = swl.evaluate_long_signal(wb_a) if wb_a else None
                     if sw_s:
                         ic = "🟢 롱" if sw_s["side"] == "LONG" else "🔴 숏"
-                        sw_line = f"{ic}\n▶ 지정가 {fmt_px(sw_s['limit_entry'])} · ✖ 손절 {fmt_px(sw_s['sl'])} (-{float(sw_s['sl_dist']):.0f}pt)"
+                        _sw_krw = int(round(float(sw_s["sl_dist"]) * PT_KRW))
+                        sw_line = (f"{ic}\n▶ 지정가 {fmt_px(sw_s['limit_entry'])} · ✖ 손절 {fmt_px(sw_s['sl'])}"
+                                   f" (-{float(sw_s['sl_dist']):.0f}pt, 약 {_sw_krw:,}원)")
                     if lg_s:
                         ic = "🟢 롱" if lg_s["side"] == "LONG" else "🔴 숏"
-                        lg_line = f"{ic}\n▶ 진입 {fmt_px(lg_s['limit_entry'])} · ✖ 방어선 {fmt_px(lg_s['sl_ref'])}"
+                        _lg_pts = abs(float(lg_s["limit_entry"]) - float(lg_s["sl_ref"]))
+                        lg_line = (f"{ic}\n▶ 진입 {fmt_px(lg_s['limit_entry'])} · ✖ 방어선 {fmt_px(lg_s['sl_ref'])}"
+                                   f" (-{_lg_pts:.0f}pt, 약 {int(round(_lg_pts * PT_KRW)):,}원)")
                 except Exception:
                     pass
                 extra_sw = ""
@@ -2319,17 +2326,32 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     extra_sw += f"\n\n③ 일봉 스윙 {sw_line}"
                 if lg_line != "없음":
                     extra_sw += f"\n\n{'④' if sw_line != '없음' else '③'} 주봉 장기 {lg_line}"
-                # 이 밤에 걸어둘 자리별 '필요 로스컷 여유폭' 자동 계산 (1계약 · 1pt = 26,800원)
-                _mg_items = []
+                # 이 밤에 실제로 열려 있는 자리 (번호, 손절폭 pt) — 하단 '선택 가이드'용
+                # ※ margin_block·night_exposure_block 함수는 다른 곳에서 쓰므로 그대로 남긴다(22:30은 새 가이드 사용).
+                _seats = []
                 if day_active:
-                    _mg_items.append(("낮장(1H EMA60)", sl_d))
+                    _seats.append(("①", "낮장(1H EMA60)", float(sl_d)))
                 if "larry" in H1_RULES:
-                    _mg_items.append(("본장 돌파(래리)", sl_1h))
+                    _seats.append(("②", "본장 돌파(래리)", float(sl_1h)))
                 if sw_s:
-                    _mg_items.append(("일봉 스윙", float(sw_s["sl_dist"])))
+                    _seats.append(("③", "일봉 스윙", float(sw_s["sl_dist"])))
                 if lg_s:
-                    _mg_items.append(("주봉 장기", abs(float(lg_s["limit_entry"]) - float(lg_s["sl_ref"]))))
-                _mg_txt = margin_block(_mg_items)
+                    _seats.append(("④" if sw_s else "③", "주봉 장기",
+                                   abs(float(lg_s["limit_entry"]) - float(lg_s["sl_ref"]))))
+                _guide = ["💡 오늘 밤 선택 가이드",
+                          "· 23:30 본장 볼 거면 → ①번 걸지 말고 ②번 알림만 대기",
+                          "· 바로 잘 거면 → ①번만 예약 걸고 취침 (②번 무시)"]
+                if len(_seats) >= 2:
+                    _tot_pt = sum(p for _, _, p in _seats)
+                    _nums = "·".join(n for n, _, _ in _seats)
+                    _word = "둘 다" if len(_seats) == 2 else "전부"
+                    _guide.append(f"⚠️ 1계약 원칙: {_nums} 동시 진입 금지 ({_word} 손절 시 -{_tot_pt:.0f}pt, "
+                                  f"약 {int(round(_tot_pt * PT_KRW)):,}원)")
+                elif len(_seats) == 1:
+                    _guide.append("⚠️ 1계약 원칙 유지")
+                else:
+                    _guide.append("⚠️ 오늘 밤 걸 자리 없음 — 그냥 주무세요")
+                _guide_txt = "\n".join(_guide)
                 _low_note = ""
                 _lw = state.get("low_watch")
                 if _lw:
@@ -2341,21 +2363,15 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                         state["low_watch"] = None
                     # filled(진행 중)는 조용히 추적 지속 — 매일 같은 줄을 반복하지 않는다
                 msg_2230 = (
-                    f"🌙 22:30 자기 전 브리핑 (NQ 1계약)\n\n"
-                    f"{_low_note}① 낮장 지정가 · 1H EMA60 {day_line}\n\n"
-                    f"② 본장 돌파 · 1H 래리 {larry_line}{extra_sw}"
+                    f"🌙 22:30 자기 전 브리핑 (딱 1개만 선택!)\n\n"
+                    f"{_low_note}{day_head}\n{day_body}\n\n"
+                    f"{l_head}\n{l_body}{extra_sw}\n"
+                    f"{MSG_DIV}\n{_guide_txt}"
                 )
-                if _mg_txt:
-                    msg_2230 += f"\n{MSG_DIV}\n{_mg_txt}"
-                _exp_txt = night_exposure_block(_mg_items)
-                if _exp_txt:
-                    msg_2230 += f"\n{MSG_DIV}\n{_exp_txt}"
                 _d_key = to_et(now_kst).strftime("%Y-%m-%d")
                 _evs = list(_DYNAMIC_MACRO_EVENTS.get(_d_key, [])) + ([MACRO_EVENTS_ET[_d_key]] if _d_key in MACRO_EVENTS_ET else [])
                 for _e in _evs:
                     msg_2230 += f"\n⚠️ 오늘 {_e.get('name', '주요 지표')} — 낮장 지정가 보유 시 주의"
-                if now_kst.weekday() == 4:
-                    msg_2230 += "\n⚠️ 금요일: 미체결 지정가는 토 07:00(주말 휴장) 전 취소"
                 send_reliable(msg_2230, state)
                 # 오늘 밤 낮장 자리를 다음 브리핑에서 결과 확인할 수 있게 남긴다(주문을 실제로 걸었는지는 재호님만 안다).
                 state["low_watch"] = ({"created": now_kst.isoformat(),
