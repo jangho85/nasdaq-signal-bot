@@ -53,11 +53,11 @@ def main() -> int:
     chk("손실한도" in b3 and "낮장·스윙·장기 제외" in b3, "세 자리 → 한도 사각지대 문구")
     chk(f"{total * PT / bot.WEEKLY_LOSS_LIMIT_KRW:.1f}배" in b3, "세 자리 → 주간 한도 배수")
 
-    # 4) 실제 브리핑 조립부에 호출이 붙어 있는지(소스 확인)
+    # 4) 2026-12-08 문구 개편: 두 함수는 남기고, 22:30 브리핑은 '선택 가이드' 블록을 쓴다
     src = open(os.path.join(ROOT, "nasdaq_smart_signal.py"), encoding="utf-8").read()
-    i_mg = src.find("_mg_txt = margin_block(_mg_items)")
-    i_exp = src.find("night_exposure_block(_mg_items)")
-    chk(0 <= i_mg < i_exp, "22:30 메시지 조립부에서 margin_block 뒤에 호출")
+    chk("def margin_block" in src and "def night_exposure_block" in src, "margin_block·night_exposure_block 함수 유지")
+    chk("💡 오늘 밤 선택 가이드" in src and "_guide_txt" in src, "22:30 브리핑은 새 선택 가이드 블록 사용")
+    chk("night_exposure_block(_mg_items)" not in src, "22:30 브리핑에서 옛 합산 노출 블록 제거")
 
     print()
     if fails:

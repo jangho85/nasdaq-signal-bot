@@ -87,7 +87,7 @@ def main() -> int:
     src = open(os.path.join(ROOT, "nasdaq_smart_signal.py"), encoding="utf-8").read()
     chk("check_low_order_result(_lv_bars or bars_a, _lw)" in src, "22:30 브리핑이 전날 낮장을 판정(5분봉→1H 폴백)")
     chk(re.search(r"state\[.low_watch.\] = \(\{", src) is not None, "브리핑 뒤 오늘 낮장을 watch 에 저장")
-    chk('{_low_note}① 낮장' in src, "결과 줄이 브리핑 본문에 들어감")
+    chk("{_low_note}{day_head}" in src, "결과 줄이 브리핑 본문에 들어감")
 
     print()
     if fails:

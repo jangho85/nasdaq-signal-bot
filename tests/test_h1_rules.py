@@ -240,8 +240,10 @@ def test_notice_gating():
 
     on = brief_with(frozenset(bot.H1_RULE_ORDER))
     off = brief_with(frozenset(bot.H1_RULE_ORDER) - {"larry"})
-    check("래리 ON: 브리핑에 래리 돌파가·여유폭", "본장 돌파(래리)" in on and "래리 규칙 OFF" not in on, on)
-    check("래리 OFF: 브리핑에 래리 진입가·여유폭 없음", "래리 규칙 OFF" in off and "본장 돌파(래리)" not in off, off)
+    check("래리 ON: 브리핑에 래리 대기 자리·기준선", "② 23:30 본장 보고 들어갈 자리 (래리 🟢" in on
+          and "22시봉이" in on and "래리 규칙 OFF" not in on, on)
+    check("래리 OFF: 브리핑에 래리 진입가 없고 OFF 안내", "래리 규칙 OFF" in off
+          and "본장 보고 들어갈 자리 (래리 🟢" not in off and "본장 보고 들어갈 자리 (래리 🔴" not in off, off)
 
     # 갭 손절: 롱 손절 100, 다음 봉 시가 90 → 손익은 -10 이 아니라 시가 기준
     st = {"sl": 100.0, "peak": 110.0, "be": False}
