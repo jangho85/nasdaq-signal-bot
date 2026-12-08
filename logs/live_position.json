@@ -10,11 +10,11 @@
     "be_notified": false,
     "source": "oanda",
     "is_switch": false,
-    "last_chk": 1796740330.7781355,
+    "last_chk": 1796740361.5776386,
     "rule": "larry",
     "session_date": "2026-12-08",
     "last_move_bar": "2026-12-08T23:00:00+09:00"
   },
   "basis_offset": 27.25,
-  "updated_at": "2026-12-08T23:32:11.100803+09:00"
+  "updated_at": "2026-12-08T23:32:41.972353+09:00"
 }
