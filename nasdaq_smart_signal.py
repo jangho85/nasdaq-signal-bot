@@ -207,13 +207,22 @@ BITGAK_MOVE_HOURS = (23, 0)   # 손절선을 옮길 수 있는 창구 봉(23시�
 # 1H 추세형 3종(larry·prevday_break·donchian_55) 전용 청산 — G1 (2026-12-06 · 백테스트 200,100,50)
 #   +50pt 본절(진입±5) · +200pt부터 peak∓100 추적 · 손절선은 23·00시 봉에서만 이동 · 01:00 정리 없음(오버나잇)
 H1_TREND_RULES = frozenset({"larry", "prevday_break", "donchian_55"})
-# 01:00 정리 없이 손절 예약만 걸고 밤새 보유하는 규칙(추세형 3종 + 빗각)
-H1_OVERNIGHT_RULES = frozenset(H1_TREND_RULES | {"bitgak"})
+# 01:00 정리 없이 손절 예약만 걸고 밤새 보유하는 규칙(추세형 3종 + 빗각 + MIT22)
+H1_OVERNIGHT_RULES = frozenset(H1_TREND_RULES | {"bitgak", "mit22"})
 H1_TREND_BE_TRIGGER_PTS = 50.0
 H1_TREND_BE_LOCK_PTS = 5.0
 H1_TREND_TRAIL_START_PTS = 200.0
 H1_TREND_TRAIL_GAP_PTS = 100.0
 H1_TREND_MOVE_HOURS = (23, 0)
+# MIT22 (2026-12-10 · 하이브리드 A) — 22시봉 고점 MIT 롱(1D 상승추세) 진입
+#   청산: +30pt 본절(진입+10pt) · +150pt부터 peak-70pt 추적 · 손절선은 '매 1H 봉 마감'마다(낮 포함) 이동 · 01:00 정리 없음
+#   15년 백테스트(엄격 1계약 · -3pt): 하이브리드 A(mit22+G1) +4억 5,035만 · 승률 49.7% · PF 1.47 · MDD -2,707만
+MIT22_BE_TRIGGER_PTS = 30.0
+MIT22_BE_LOCK_PTS = 10.0
+MIT22_TRAIL_START_PTS = 150.0
+MIT22_TRAIL_GAP_PTS = 70.0
+MIT22_MOVE_HOURS = None          # None = 1H 봉이 마감될 때마다 이동(밤·낮 전부)
+MIT22_PREALERT_HHMM = (2300, 2319)   # 23:00 정각 (22시봉 마감 직후) 예약 알림 · 늦게 떠도 23:19까지는 보낸다
 # 1H 손절 하한/상한 — G1 진입 패키지: min(90, max(30, round(ATR14×1.1)))
 H1_SL_MIN_PTS = 30.0
 H1_SL_MAX_PTS = 90.0
@@ -541,6 +550,9 @@ def load_bot_state() -> dict:
         "low_watch": None,
         "last_1h_at01_close_date": "",
         "last_1h_missed_at01_warn_date": "",
+        # MIT22 (하이브리드 A) — 23:00 예약 알림 · 23:30~00:59 돌파 체결
+        "mit22_target": None,
+        "last_mit22_date": "",
         "trade_date": (datetime.now(KST) - timedelta(hours=6)).date().isoformat(),
         "last_signal_bar": "",
     }
@@ -1666,6 +1678,10 @@ def h1_exit_params(rule: str | None) -> dict:
         return {"be": BITGAK_BE_TRIGGER_PTS, "lock": BITGAK_BE_LOCK_PTS,
                 "start": BITGAK_TRAIL_START_PTS, "gap": BITGAK_TRAIL_GAP_PTS,
                 "move_hours": BITGAK_MOVE_HOURS, "at01": False}
+    if rule == "mit22":
+        return {"be": MIT22_BE_TRIGGER_PTS, "lock": MIT22_BE_LOCK_PTS,
+                "start": MIT22_TRAIL_START_PTS, "gap": MIT22_TRAIL_GAP_PTS,
+                "move_hours": MIT22_MOVE_HOURS, "at01": False}
     return {"be": H1_BE_TRIGGER_PTS, "lock": H1_BE_LOCK_PTS,
             "start": H1_TRAIL_START_PTS, "gap": H1_TRAIL_GAP_PTS,
             "move_hours": None, "at01": True}
@@ -1904,6 +1920,8 @@ def h1_target_pts(rule: str | None) -> tuple[float, float]:
         return 50.0, 200.0
     if rule == "bitgak":
         return 50.0, 150.0
+    if rule == "mit22":
+        return MIT22_TRAIL_START_PTS, 200.0   # +150pt = 추적 시작 / +200pt = 큰 목표
     return 50.0, 90.0
 
 
@@ -2156,7 +2174,272 @@ def close_unprotected_1h_at01(now_kst: datetime, sig: dict, cur_p: float, state:
     print(f"[1H 01:00 정리] {now_kst:%m-%d %H:%M} 미보호 포지션 청산 알림 — {dr} {entry:.2f} → {cur_p:.2f} ({pnl_pts:+.2f}pt)")
 
 
+# ── MIT22 (2026-12-10 · 하이브리드 A) ─────────────────────────────────────────
+# 1D 상승추세(EMA20 > EMA60)인 날, 23:00에 22시봉 고점을 MIT 롱 예약가로 미리 알린다.
+# 23:30~00:59에 그 가격을 뚫으면 초입 진입(진입가 = 예약가, 손절 = 예약가 - 손절폭),
+# 뚫리기 전에 G1 5종 신호가 먼저 나오면 G1 으로 들어가고 예약은 해제한다.
+# 보유 중에는 매 1H 봉 마감마다 +30pt→진입+10pt 본절 · +150pt→peak-70pt 추적(01:00 정리 없음).
+_MIT22_DAILY_CACHE: dict[str, bool] = {}
+_MIT22_DAILY_FAIL_TS: dict[str, float] = {}
+
+
+def _ema_last(closes: list[float], span: int) -> float | None:
+    """EMA(span) 마지막 값 — 봇의 1H EMA20/60 과 같은 점화식(첫 값에서 시작)."""
+    if not closes:
+        return None
+    k = 2.0 / (span + 1.0)
+    e = None
+    for c in closes:
+        e = float(c) if e is None else float(c) * k + e * (1.0 - k)
+    return e
+
+
+def mit22_daily_trend_up(daily_bars: list[dict], session_date: str) -> bool | None:
+    """1D 상승추세(EMA20 > EMA60) — '세션 당일 이전에 마감된 일봉'만 쓴다(미래참조·진행 봉 없음).
+
+    백테스트(daily_trend_series)와 같다: 세션 s 의 방향은 s 이전 세션들의 종가로 만든 EMA20/60 으로 판정.
+    표본이 60봉 미만이면 None(판단 불가 → 예약하지 않음).
+    """
+    closes: list[float] = []
+    for b in sorted(daily_bars or [], key=lambda x: x["dt"]):
+        try:
+            if b["dt"].date().isoformat() >= session_date:   # 진행 중(또는 미래) 일봉 제외
+                continue
+            closes.append(float(b["close"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if len(closes) < 60:
+        return None
+    e20, e60 = _ema_last(closes, 20), _ema_last(closes, 60)
+    if e20 is None or e60 is None:
+        return None
+    return e20 > e60
+
+
+def mit22_daily_up(session_date: str, state: dict | None = None) -> bool:
+    """세션의 1D 상승추세 여부(세션당 1회 조회 후 캐시) — 실패·표본 부족은 False(예약 안 함)."""
+    if session_date in _MIT22_DAILY_CACHE:
+        return bool(_MIT22_DAILY_CACHE[session_date])
+    if time.time() - _MIT22_DAILY_FAIL_TS.get(session_date, 0.0) < DAILY_SR_RETRY_SEC:
+        return False
+    try:
+        daily = fetch_yahoo_bars("1d", 180)
+    except Exception as exc:
+        _MIT22_DAILY_FAIL_TS[session_date] = time.time()
+        print(f"[MIT22] 일봉 조회 실패 — 이번 세션은 예약 없음({type(exc).__name__}: {exc})")
+        return False
+    up = mit22_daily_trend_up(daily, session_date)
+    if up is None:
+        _MIT22_DAILY_FAIL_TS[session_date] = time.time()
+        print(f"[MIT22] 일봉 표본 부족({len(daily or [])}봉) — 이번 세션은 예약 없음")
+        return False
+    if len(_MIT22_DAILY_CACHE) > 8:
+        _MIT22_DAILY_CACHE.clear()
+    _MIT22_DAILY_CACHE[session_date] = bool(up)
+    return bool(up)
+
+
+def h1_atr14_from_bars(bars: list[dict]) -> float:
+    """마감 1H 봉 목록의 마지막 봉 ATR14 — 진입 경로와 같은 식(TR 평균 14)."""
+    trs: list[float] = []
+    for i, b in enumerate(bars):
+        c = float(b["close"])
+        pc = float(bars[i - 1]["close"]) if i > 0 else c
+        trs.append(max(float(b["high"]) - float(b["low"]), abs(float(b["high"]) - pc), abs(float(b["low"]) - pc)))
+    return sum(trs[-14:]) / min(len(trs), 14) if trs else 0.0
+
+
+def build_mit22_prealert_message(t: dict, state: dict) -> str:
+    """23:00 예약 알림 — HTS에 그대로 걸 수 있는 '예약가·손절가·목표'만."""
+    target, sl, sl_pts = float(t["target"]), float(t["sl"]), float(t["sl_pts"])
+    px = lambda p: fmt_px(to_hts(p, state))
+    tp1, tp2 = h1_target_pts("mit22")
+    return (
+        "🎯 MIT22 예약 · 1D 상승추세 (NQ 1계약)\n"
+        f"{t.get('session_date', '')} 세션 · 22시봉 고점 {px(target)}\n"
+        f"{MSG_DIV}\n"
+        f"👉 MIT 매수 예약가: {px(target)}\n"
+        f"✖ 손절 예약가: {px(sl)} (-{sl_pts:.0f}pt · 약 {int(round(sl_pts * PT_KRW)):,}원)\n"
+        f"🎯 목표: +{tp1:.0f}pt(추적 시작) · +{tp2:.0f}pt\n"
+        "⏰ 23:30~01:00에 뚫리면 체결 · 01:00까지 안 오면 취소\n"
+        f"{MSG_DIV}\n"
+        f"체결 뒤 +{MIT22_BE_TRIGGER_PTS:.0f}pt 가면 손절을 진입가+{MIT22_BE_LOCK_PTS:.0f}pt 로,"
+        f" +{MIT22_TRAIL_START_PTS:.0f}pt 부터는 고점-{MIT22_TRAIL_GAP_PTS:.0f}pt 로 봇이 알려드립니다\n"
+        f"{need_margin_line(sl_pts)}"
+    )
+
+
+def build_mit22_entry_message(t: dict, entry: float, sl: float, sl_pts: float, state: dict) -> str:
+    """MIT22 체결 알림 — 진입·손절·목표(표시 전용, 매매 로직과 분리)."""
+    px = lambda p: fmt_px(to_hts(p, state))
+    tp1, tp2 = h1_target_pts("mit22")
+    return (
+        "🎯 MIT22 체결 · 1D 상승추세 (NQ 1계약)\n"
+        f"22시봉 고점 {px(float(t['target']))} 돌파\n"
+        f"▶ 진입: {px(entry)}\n"
+        f"✖ 손절: {px(sl)} (-{sl_pts:.0f}pt · 약 {int(round(sl_pts * PT_KRW)):,}원)\n"
+        f"🎯 목표: +{tp1:.0f}pt(추적 시작) · +{tp2:.0f}pt\n"
+        f"{MSG_DIV}\n"
+        f"+{MIT22_BE_TRIGGER_PTS:.0f}pt 본절(+{MIT22_BE_LOCK_PTS:.0f}pt) · +{MIT22_TRAIL_START_PTS:.0f}pt 추적(고점-{MIT22_TRAIL_GAP_PTS:.0f}pt) — 1시간봉 마감마다\n"
+        "❓ 진입하셨나요?"
+    )
+
+
+def send_mit22_prealert(now_kst: datetime, state: dict) -> bool:
+    """23:00(22시봉 마감 직후) MIT 롱 예약 알림 — 1일 1회, state['mit22_target'] 저장.
+
+    조건: 평일 · 23:00~23:19 · 1D 상승추세 · 오늘 1H 진입/보유 없음 · 다른 포지션(5m·오일) 없음 · 손실한도 잠금 아님.
+    1D 하락/데이터 없음이면 오늘은 예약하지 않는다(last_mit22_date 기록 → 같은 세션 재조회 금지).
+    """
+    if now_kst.weekday() >= 5:
+        return False
+    lo, hi = MIT22_PREALERT_HHMM
+    hhmm = now_kst.hour * 100 + now_kst.minute
+    if not (lo <= hhmm <= hi):
+        return False
+    s_date = session_date_kst(now_kst)
+    if state.get("last_mit22_date") == s_date:
+        return False
+    if state.get("active_signal") is not None or state.get("active_1h_signal") is not None or _cl_active():
+        return False
+    if state.get("last_1h_trade_date") == s_date:
+        return False
+    if _risk_locked(state, now_kst):
+        return False
+    if not mit22_daily_up(s_date, state):
+        state["last_mit22_date"] = s_date
+        save_bot_state(state)
+        print(f"[MIT22] {s_date} 1D 하락/데이터 없음 — 오늘 밤 예약 없음")
+        return False
+    try:
+        bars, _src = fetch_1h_bars()
+    except Exception as exc:
+        print(f"[MIT22] 1H 조회 실패 — 다음 루프 재시도({type(exc).__name__}: {exc})")
+        return False
+    bars = [b for b in bars if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
+    if len(bars) < 70:
+        return False
+    last = bars[-1]
+    if last["dt"].hour != 22:
+        return False          # 22시봉이 아직 마감 전(23:00 정각 3초 포함) → 다음 루프
+    target = round_tick(float(last["high"]))
+    sl_pts = h1_sl_pts(h1_atr14_from_bars(bars))
+    t = {"session_date": s_date, "target": target, "sl_pts": sl_pts,
+         "sl": round_tick(target - sl_pts), "bar_dt": last["dt"].isoformat(),
+         "created": now_kst.isoformat(), "last_chk": time.time()}
+    ok = send_reliable(build_mit22_prealert_message(t, state), state)
+    state["mit22_target"] = t
+    state["last_mit22_date"] = s_date
+    save_bot_state(state)
+    print(f"[MIT22] {s_date} 예약 알림 — MIT 롱 {target:.2f} · 손절 {t['sl']:.2f} (-{sl_pts:.0f}pt) · 텔레그램 {'OK' if ok else '지연'}")
+    return True
+
+
+def mit22_target_for_session(now_kst: datetime, state: dict) -> dict | None:
+    """이번 세션에 유효한 MIT22 예약이면 dict, 아니면 None."""
+    t = state.get("mit22_target")
+    if not isinstance(t, dict):
+        return None
+    if t.get("session_date") != session_date_kst(now_kst):
+        return None
+    try:
+        float(t["target"])
+        float(t["sl"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return t
+
+
+def mit22_window_start_ts(now_kst: datetime) -> float:
+    """이번 세션 23:30(본장 시작)의 epoch — 돌파 판정에서 23:30 이전 꼬리는 보지 않는다."""
+    s_date = date.fromisoformat(session_date_kst(now_kst))
+    return datetime.combine(s_date, datetime.min.time(), tzinfo=KST).replace(hour=23, minute=30).timestamp()
+
+
+def enter_mit22(now_kst: datetime, state: dict, t: dict) -> None:
+    """MIT22 체결 처리 — 진입가 = 예약가(사용자가 HTS에 건 MIT 지정가), 손절 = 예약가 - 손절폭."""
+    s_date = t["session_date"]
+    entry = round_tick(float(t["target"]))
+    sl_pts = float(t["sl_pts"])
+    sl = round_tick(entry - sl_pts)
+    src_tag = classify_feed_source(str(state.get("price_source", "oanda")))
+    sig_id = str(int(time.time()))
+    ok = send_reliable(build_mit22_entry_message(t, entry, sl, sl_pts, state), state,
+                       reply_markup=entry_confirm_markup("1h", sig_id))
+    log_trade_event("1H_ENTRY", "LONG", entry, state, sl_oanda=sl, telegram_ok=ok,
+                    note="rule=mit22 | 22시봉 고점 MIT 롱 돌파 (1D 상승추세)")
+    queue_entry_chart("LONG", entry, sl, float(state.get("basis_offset", 43.5)), timeframe="60")
+    state["last_1h_trade_date"] = s_date
+    state["last_1h_bar"] = t.get("bar_dt", "")
+    state["last_1h_stop_sent"] = sl
+    state["active_1h_signal"] = {
+        "signal_id": sig_id, "dir": "LONG", "entry": entry, "sl": sl, "last_notified_sl": sl,
+        "peak": entry, "be_notified": False, "source": src_tag, "is_switch": False, "last_chk": time.time(),
+        "rule": "mit22", "session_date": s_date,
+        "last_move_bar": now_kst.replace(minute=0, second=0, microsecond=0).isoformat(),
+    }
+    state["mit22_target"] = None
+    save_bot_state(state)
+    print(f"[MIT22] {now_kst:%m-%d %H:%M} 체결 — LONG {entry:.2f} · 손절 {sl:.2f} (-{sl_pts:.0f}pt)")
+
+
+def check_mit22_fill(now_kst: datetime, state: dict) -> bool:
+    """23:30~00:59 실시간 돌파 체결 확인 — 예약가 이상이면 즉시 1H 포지션으로 진입 처리."""
+    t = mit22_target_for_session(now_kst, state)
+    if not t:
+        return False
+    if not in_1h_entry_window(now_kst):
+        return False
+    if state.get("active_signal") is not None or state.get("active_1h_signal") is not None or _cl_active():
+        return False
+    if state.get("last_1h_trade_date") == t["session_date"]:
+        return False
+    if _risk_locked(state, now_kst):
+        return False
+    start_ts = mit22_window_start_ts(now_kst)
+    since = max(float(t.get("last_chk", start_ts)), start_ts)
+    cur_p, bars_1m = _live_price_and_bars(since)
+    t["last_chk"] = time.time()
+    if cur_p is None:
+        state["mit22_target"] = t
+        return False
+    hi = max([float(b["high"]) for b in bars_1m if b["dt"].timestamp() >= start_ts] + [float(cur_p)])
+    if hi < float(t["target"]):
+        state["mit22_target"] = t
+        return False
+    enter_mit22(now_kst, state, t)
+    return True
+
+
+def expire_mit22_target(now_kst: datetime, state: dict) -> bool:
+    """01:00 이남·세션 변경 시 MIT22 예약 정리 — 01:00 을 넘긴 미체결 예약은 취소 안내 1줄."""
+    t = state.get("mit22_target")
+    if not isinstance(t, dict):
+        return False
+    s_date = session_date_kst(now_kst)
+    same = t.get("session_date") == s_date
+    expired = same and 1 <= now_kst.hour < 8      # 01:00(00시봉 마감 뒤)부터는 신규 체결 금지
+    if not (expired or not same):
+        return False
+    state["mit22_target"] = None
+    if expired:
+        try:
+            px = fmt_px(to_hts(float(t["target"]), state))
+        except (KeyError, TypeError, ValueError):
+            px = "-"
+        send_reliable(
+            "⏰ MIT22 미체결 — 01:00 지났습니다\n"
+            f"HTS에 걸어둔 MIT 매수 예약(예약가 {px})을 취소해 주세요\n"
+            "오늘 밤 MIT22 예약은 여기서 끝 · 다음 세션 23:00에 다시 알려드립니다",
+            state,
+        )
+    save_bot_state(state)
+    print(f"[MIT22] {now_kst:%m-%d %H:%M} 예약 정리 — {'미체결 취소 안내' if expired else '이전 세션 예약 폐기'}")
+    return True
+
+
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
+    expire_mit22_target(now_kst, state)     # 01:00 넘긴 MIT22 예약은 신규 체결 금지·정리
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
         # 규칙별 보호 수치와 이동 창구를 쓴다(G1 · 2026-12-06).
@@ -2186,17 +2469,19 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         # 손절선은 1H 봉이 마감될 때만 옮긴다(백테스트 run_exit·run_exit_bitgak 과 같은 순서:
         # 그 봉 안에서는 손절 먼저 → 봉 마감 고점으로 본절·추적 이동). 2026-12-06 실전·백테스트 일치화.
         res = h1_track_update(sig1h, now_kst, cur_p, bars_1m)
+        _mit22 = sig1h.get("rule") == "mit22"
         for kind, prev_sl, new_sl in res["moves"]:
             # 손절선 이동 자체는 스위치와 무관하게 위 h1_track_update 가 이미 sig1h["sl"] 에 반영했다.
             # 여기서는 텔레그램 발송만 스위치로 막는다(기본 OFF = 청산 알림만 받기).
+            # MIT22 는 손절선 이동이 승률의 핵심이라 스위치와 무관하게 1줄 알림을 보낸다(사용자가 HTS 예약가를 바꿔야 함).
             if kind == "trail":
                 if abs(new_sl - last_notified_sl) >= 10.0:
                     sig1h["last_notified_sl"] = new_sl
-                    if ENABLE_1H_SL_MOVE_ALERTS:
+                    if _mit22 or ENABLE_1H_SL_MOVE_ALERTS:
                         send_reliable(build_1h_sl_move_message("trail", dr, entry, _told_sl, new_sl, sig1h["peak"], state), state)
             elif not sig1h.get("be_notified", False):
                 sig1h["be_notified"] = True
-                if ENABLE_1H_SL_MOVE_ALERTS:
+                if _mit22 or ENABLE_1H_SL_MOVE_ALERTS:
                     send_reliable(build_1h_sl_move_message("be", dr, entry, _told_sl, new_sl, sig1h["peak"], state,
                                                            trigger_pts=be_trig), state)
         hit = res["exit_px"] is not None
@@ -2384,6 +2669,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         except Exception:
             pass
 
+    # MIT22(하이브리드 A): 23:00(22시봉 마감 직후) 1D 상승추세면 MIT 롱 예약가를 미리 알린다.
+    send_mit22_prealert(now_kst, state)
+
     if not in_1h_entry_window(now_kst):
         return
     if _risk_locked(state, now_kst):
@@ -2392,6 +2680,9 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
         return
     if state.get("active_signal") is not None or _cl_active():
         return  # 1계약 고정: 5분봉 포지션(또는 오일 포지션)이 있으면 1H 신규 진입 보류
+    # MIT22(하이브리드 A): 23:00 예약가를 뚫었으면 즉시 진입 — G1 판정보다 먼저 본다.
+    if check_mit22_fill(now_kst, state):
+        return
     bars, feed_src = fetch_1h_bars()
     bars = [b for b in bars if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
     if len(bars) < 70 or (now_kst - bars[-1]["dt"]).total_seconds() > 7800:
@@ -2579,6 +2870,10 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     state["last_1h_trade_date"] = s_date
     state["last_1h_bar"] = last["dt"].isoformat()
     state["last_1h_stop_sent"] = sl
+    if state.get("mit22_target"):
+        # MIT22 예약보다 G1 신호가 먼저 나왔다 — 예약은 해제하고 G1 으로 간다(같은 밤 1계약 원칙).
+        state["mit22_target"] = None
+        print(f"[MIT22] 23:30·00:00 G1 신호({rule_1h}) 선점 — 오늘 MIT22 예약 해제")
     state["active_1h_signal"] = {
         "signal_id": sig_id_1h,
         "dir": sig_dir, "entry": entry, "sl": sl, "last_notified_sl": sl,
@@ -3517,6 +3812,7 @@ def need_margin_line(sl_pts: float) -> str:
 MSG_DIV = "━━━━━━━━━━━━"
 FEE_KRW = 6_700                # NQ 1계약 왕복 수수료
 H1_RULE_KR = {
+    "mit22": "MIT22 (22시봉 고점)",
     "prevday_break": "전일 고저 돌파",
     "ema20_pullback": "EMA20 눌림",
     "daily_sr": "일봉 지지·저항",
