@@ -108,6 +108,7 @@ def test_prealert():
           and t.get("sl") == bot.round_tick(t["target"] - t["sl_pts"]), str(t))
     check("세션 날짜 저장", t.get("session_date") == bot.session_date_kst(now), str(t))
     check("알림 문구에 MIT 매수 예약가·손절", "MIT 매수 예약가" in sends[0] and "손절 예약가" in sends[0], sends[0][:200])
+    check("1계약 원칙 경고(낮장 지정가와 동시 진입 금지)", "1계약 원칙" in sends[0], sends[0][:400])
     check("last_mit22_date 기록", st.get("last_mit22_date") == bot.session_date_kst(now))
     # 같은 날 두 번째 호출은 알림 없음
     sends2 = []

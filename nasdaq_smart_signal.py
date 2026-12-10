@@ -2262,6 +2262,7 @@ def build_mit22_prealert_message(t: dict, state: dict) -> str:
         f"✖ 손절 예약가: {px(sl)} (-{sl_pts:.0f}pt · 약 {int(round(sl_pts * PT_KRW)):,}원)\n"
         f"🎯 목표: +{tp1:.0f}pt(추적 시작) · +{tp2:.0f}pt\n"
         "⏰ 23:30~01:00에 뚫리면 체결 · 01:00까지 안 오면 취소\n"
+        "※ 22:30 브리핑에서 건 낮장 지정가(①번)와 같이 걸면 2계약 — 1계약 원칙대로 하나만\n"
         f"{MSG_DIV}\n"
         f"체결 뒤 +{MIT22_BE_TRIGGER_PTS:.0f}pt 가면 손절을 진입가+{MIT22_BE_LOCK_PTS:.0f}pt 로,"
         f" +{MIT22_TRAIL_START_PTS:.0f}pt 부터는 고점-{MIT22_TRAIL_GAP_PTS:.0f}pt 로 봇이 알려드립니다\n"
