@@ -191,12 +191,13 @@ def _cfg_rules(key: str, default: tuple[str, ...], allowed: tuple[str, ...] | No
 H1_DEFAULT_RULES = ("prevday_break", "daily_sr", "larry", "bitgak", "donchian_55")
 H1_RULES = _cfg_rules("H1_RULES", H1_DEFAULT_RULES, allowed=H1_RULE_ORDER)
 
-# 1H 보호 수치 — daily_sr (현행 TR90/40 유지): +35pt 본절(진입±5pt) · +90pt부터 고점∓40pt 추적.
-# 2026-12-04 이전 = +80pt부터 고점∓35pt. 모의·실전 알림 문구도 이 값을 그대로 쓴다.
+# 1H 보호 수치 — daily_sr (③안 · 2026-12-15): +35pt 본절(진입±5pt) · +90pt부터 고점∓70pt 추적.
+# 2026-12-04 이전 = +80pt부터 고점∓35pt, 2026-12-04~12-14 = TR90/40(∓40pt).
+# 모의·실전 알림 문구도 이 값을 그대로 쓴다.
 H1_BE_TRIGGER_PTS = 35.0   # 본절 이동 발동 수익폭
 H1_BE_LOCK_PTS = 5.0       # 본절 손절선 = 진입가 ±5pt
 H1_TRAIL_START_PTS = 90.0  # 추적 손절 발동 수익폭
-H1_TRAIL_GAP_PTS = 40.0    # 추적 손절 거리 = 고점∓40pt
+H1_TRAIL_GAP_PTS = 70.0    # 추적 손절 거리 = 고점∓70pt (③안: 40→70)
 # 1H 빗각(bitgak) 전용 보호 수치 (2026-12-05 · 백테스트 150,70,50과 같은 값)
 #   +50pt 본절(진입±5) · +150pt부터 peak∓70 추적 · 01:00 정리 없이 손절 예약만 걸고 오버나잇 유지
 BITGAK_BE_TRIGGER_PTS = 50.0
@@ -204,18 +205,21 @@ BITGAK_BE_LOCK_PTS = 5.0
 BITGAK_TRAIL_START_PTS = 150.0
 BITGAK_TRAIL_GAP_PTS = 70.0
 BITGAK_MOVE_HOURS = (23, 0)   # 손절선을 옮길 수 있는 창구 봉(23시봉·00시봉)의 KST 시각
-# 1H 추세형 3종(larry·prevday_break·donchian_55) 전용 청산 — G1 (2026-12-06 · 백테스트 200,100,50)
-#   +50pt 본절(진입±5) · +200pt부터 peak∓100 추적 · 손절선은 23·00시 봉에서만 이동 · 01:00 정리 없음(오버나잇)
+# 1H 추세형 3종(larry·prevday_break·donchian_55) 전용 청산 — G1 → ③안 (2026-12-15 · 재호님 선택)
+#   +50pt 본절(진입±20) · +200pt부터 peak∓200 추적 · 손절선은 23·00시 봉에서만 이동 · 01:00 정리 없음(오버나잇)
+#   ③안 15년 재생(공식 기준선 재현 확인): 1,730건 · 승률 49.0% · 순수익 +5억 3,282만(현행 +4억 3,413만)
+#   · 청산MDD -2,629만(현행과 동일) · 전반 +6,762만 / 후반 +46,520만 · 최근 1년 +1억 6,190만
 H1_TREND_RULES = frozenset({"larry", "prevday_break", "donchian_55"})
 # 01:00 정리 없이 손절 예약만 걸고 밤새 보유하는 규칙(추세형 3종 + 빗각 + MIT22)
 H1_OVERNIGHT_RULES = frozenset(H1_TREND_RULES | {"bitgak", "mit22"})
 H1_TREND_BE_TRIGGER_PTS = 50.0
-H1_TREND_BE_LOCK_PTS = 5.0
+H1_TREND_BE_LOCK_PTS = 20.0       # ③안: 5→20pt (본절에서 20pt 확보)
 H1_TREND_TRAIL_START_PTS = 200.0
-H1_TREND_TRAIL_GAP_PTS = 100.0
+H1_TREND_TRAIL_GAP_PTS = 200.0    # ③안: 100→200pt (추세를 훨씬 길게 태운다)
 H1_TREND_MOVE_HOURS = (23, 0)
 # MIT22 (2026-12-10 · 하이브리드 A) — 22시봉 고점 MIT 롱(1D 상승추세) 진입
 #   청산: +30pt 본절(진입+10pt) · +150pt부터 peak-70pt 추적 · 손절선은 '매 1H 봉 마감'마다(낮 포함) 이동 · 01:00 정리 없음
+#   2026-12-15 ③안(재호님 선택: "승률도 높고 수익도 높아야지") — 추세형·daily_sr 청산만 바꾸고 MIT22 본절은 30pt 그대로 둔다.
 #   15년 백테스트(엄격 1계약 · -3pt): 하이브리드 A(mit22+G1) +4억 5,035만 · 승률 49.7% · PF 1.47 · MDD -2,707만
 MIT22_BE_TRIGGER_PTS = 30.0
 MIT22_BE_LOCK_PTS = 10.0
@@ -1666,8 +1670,8 @@ def h1_sl_pts(atr: float) -> float:
 def h1_exit_params(rule: str | None) -> dict:
     """규칙별 1H 보호 수치 — (본절 발동, 본절 잠금, 추적 발동, 추적 간격, 이동 창구, 01:00 정리 여부).
 
-    추세형 3종(larry·prevday_break·donchian_55) = 200/100/50 오버나잇,
-    빗각 = 150/70/50 오버나잇, 그 밖(daily_sr·ema20_pullback) = 현행 TR90/40 + 01:00 정리.
+    추세형 3종(larry·prevday_break·donchian_55) = 200/200/50 오버나잇(③안),
+    빗각 = 150/70/50 오버나잇, 그 밖(daily_sr·ema20_pullback) = +90/70 + 01:00 정리.
     move_hours=None 이면 창구 제한 없음(아무 때나 손절선을 옮긴다).
     """
     if rule in H1_TREND_RULES:
@@ -2439,13 +2443,267 @@ def expire_mit22_target(now_kst: datetime, state: dict) -> bool:
     return True
 
 
+# ── 보조 2종 독립 시그널 (2026-12-15 · 재호님 승인 ③안과 함께) ──────────────────
+# 전수 탐색(all_ind_work/RESULT.md)에서 '하이브리드 A 순수익'은 못 넘었지만 낙폭이 절반인 두 후보를
+# 보조·보험으로 채택했다.
+#   ① 30M 켈트너 EMA20/ATR21×3.5 롱 — 종가가 상단밴드 돌파하면 진입 / 하단밴드 아래 마감하면 청산 (SL 없음)
+#   ② 4H 스토캐스틱 9/K1/D5 (25→85) 롱 — %K가 %D를 25 미만에서 상향 / 85 초과에서 하향 (%K·%D 교차가 청산)
+# 재호님 지시: "포지션은 어차피 내가 하나만 들어가는거니까 상관없지 포지션은 계속 없는것처럼 주도록하고"
+#   → 기존 포지션(active_signal · active_1h_signal) 유무와 무관하게 독립 발송하고,
+#     같은 봉·같은 세션 중복만 막는다(state['supp_signals'] · _SUPP_LAST_EVAL).
+# 창구: 진입봉 시가가 23:30~01:00 KST 안 (탐색 WIN=(23,30,1,0)과 같다) · 세션당 1회
+SUPP_ENTRY_WINDOW = (2330, 100)
+KELTNER_EMA_P = 20
+KELTNER_ATR_P = 21
+KELTNER_MULT = 3.5
+STOCH_P = 9
+STOCH_K_SMOOTH = 1
+STOCH_D_SMOOTH = 5
+STOCH_OS = 25.0
+STOCH_OB = 85.0
+SUPP_30M_COUNT = 200           # 30M 봉 요청 수(EMA20·ATR21 워밍업)
+SUPP_1H_COUNT_FOR_4H = 400     # 4H 봉은 1H 4개 → 약 100봉 확보
+SUPP_KINDS = ("keltner30", "stoch4h")
+SUPP_NAME = {"keltner30": "30M 켈트너", "stoch4h": "4H 스토캐스틱"}
+SUPP_STATS = {"keltner30": "146건 · 승률 49.3% · PF 2.65 (MTM MDD -2,793만)",
+              "stoch4h": "42건 · 승률 92.9% · PF 41.4 (표본 적음 · MTM MDD -2,664만)"}
+_SUPP_LAST_EVAL: dict[str, str] = {}   # kind → 마지막으로 평가한 마감봉(재조회 방지 · 메모리만)
+
+
+def supp_in_entry_window(dt: datetime) -> bool:
+    """보조 시그널 진입 창구 — 진입봉 시가가 23:30~01:00 KST 안인지."""
+    if dt is None:
+        return False
+    hhmm = dt.hour * 100 + dt.minute
+    start, end = SUPP_ENTRY_WINDOW
+    return hhmm >= start or hhmm <= end
+
+
+# ── 지표 (순수 파이썬 · 봇의 다른 지표와 같은 점화식) ──
+def _ema_series(vals: list[float], span: int) -> list[float]:
+    k = 2.0 / (span + 1.0)
+    out, e = [], None
+    for v in vals:
+        e = float(v) if e is None else float(v) * k + e * (1.0 - k)
+        out.append(e)
+    return out
+
+
+def _rma_series(vals: list[float], p: int) -> list[float]:
+    """Wilder 평활(ATR) = ewm(alpha=1/p) — pandas adjust=False 와 같은 점화식."""
+    a = 1.0 / float(p)
+    out, e = [], None
+    for v in vals:
+        e = float(v) if e is None else float(v) * a + e * (1.0 - a)
+        out.append(e)
+    return out
+
+
+def _true_ranges(bars: list[dict]) -> list[float]:
+    out = []
+    for i, b in enumerate(bars):
+        h, lo = float(b["high"]), float(b["low"])
+        pc = float(bars[i - 1]["close"]) if i > 0 else float(b["close"])
+        out.append(max(h - lo, abs(h - pc), abs(lo - pc)))
+    return out
+
+
+def keltner_bands(bars: list[dict], ep: int = KELTNER_EMA_P, ap: int = KELTNER_ATR_P,
+                  mult: float = KELTNER_MULT) -> tuple[list[float], list[float], list[float]]:
+    """켈트너 밴드 = EMA(ep) ± mult × ATR(ap, Wilder). 반환 (ema, lower, upper)."""
+    e = _ema_series([float(b["close"]) for b in bars], ep)
+    a = _rma_series(_true_ranges(bars), ap)
+    lo = [x - mult * y for x, y in zip(e, a)]
+    up = [x + mult * y for x, y in zip(e, a)]
+    return e, lo, up
+
+
+def _sma_of(vals: list[float | None], p: int) -> list[float | None]:
+    if p <= 1:
+        return list(vals)
+    out: list[float | None] = [None] * len(vals)
+    for i in range(len(vals)):
+        win = vals[i - p + 1:i + 1]
+        if len(win) < p or any(v is None for v in win):
+            continue
+        out[i] = sum(win) / float(p)
+    return out
+
+
+def stochastic_kd(bars: list[dict], p: int = STOCH_P, ks: int = STOCH_K_SMOOTH,
+                  ds: int = STOCH_D_SMOOTH) -> tuple[list[float | None], list[float | None]]:
+    """스토캐스틱 %K·%D — %K=100×(C-LL(p))/(HH(p)-LL(p)) → K평활 ks → D평활 ds(SMA)."""
+    n = len(bars)
+    raw: list[float | None] = [None] * n
+    for i in range(p - 1, n):
+        hh = max(float(b["high"]) for b in bars[i - p + 1:i + 1])
+        ll = min(float(b["low"]) for b in bars[i - p + 1:i + 1])
+        raw[i] = 100.0 * (float(bars[i]["close"]) - ll) / (hh - ll) if hh > ll else None
+    k = _sma_of(raw, ks)
+    return k, _sma_of(k, ds)
+
+
+def resample_4h(bars_1h: list[dict]) -> list[dict]:
+    """1H 봉 → 4H 봉 (KST 00·04·08·12·16·20시 시작 · 라벨 = 시작 시각) — 탐색 데이터와 같은 경계."""
+    out: list[dict] = []
+    for b in bars_1h:
+        dt = b["dt"]
+        start = dt.replace(hour=(dt.hour // 4) * 4, minute=0, second=0, microsecond=0)
+        if out and out[-1]["dt"] == start:
+            o = out[-1]
+            o["high"] = max(o["high"], float(b["high"]))
+            o["low"] = min(o["low"], float(b["low"]))
+            o["close"] = float(b["close"])
+            o["volume"] = float(o.get("volume", 0.0)) + float(b.get("volume", 0.0))
+        else:
+            out.append({"dt": start, "open": float(b["open"]), "high": float(b["high"]),
+                        "low": float(b["low"]), "close": float(b["close"]),
+                        "volume": float(b.get("volume", 0.0))})
+    return out
+
+
+# ── 상태 판정 (마지막 마감봉 기준) ──
+def keltner_status(bars: list[dict]) -> dict | None:
+    """켈트너 롱 상태 — 상단밴드 상향 돌파(enter) / 하단밴드 하향 이탈(exit)."""
+    if len(bars) < max(KELTNER_EMA_P, KELTNER_ATR_P) + 3:
+        return None
+    e, lo, up = keltner_bands(bars)
+    i = len(bars) - 1
+    c1, c0 = float(bars[i]["close"]), float(bars[i - 1]["close"])
+    return {"close": c1, "ema": e[i], "lower": lo[i], "upper": up[i],
+            "enter": c1 > up[i] and c0 <= up[i - 1],
+            "exit": c1 < lo[i] and c0 >= lo[i - 1],
+            "band_pts": up[i] - lo[i]}
+
+
+def stoch_status(bars: list[dict]) -> dict | None:
+    """4H 스토캐스틱 롱 상태 — %K<25에서 %K/%D 상향(enter) / %K>85에서 하향(exit)."""
+    if len(bars) < STOCH_P + STOCH_D_SMOOTH + 2:
+        return None
+    k, d = stochastic_kd(bars)
+    i = len(bars) - 1
+    if None in (k[i], d[i], k[i - 1], d[i - 1]):
+        return None
+    return {"k": k[i], "d": d[i],
+            "enter": (k[i] > d[i] and k[i - 1] <= d[i - 1] and k[i] < STOCH_OS),
+            "exit": (k[i] < d[i] and k[i - 1] >= d[i - 1] and k[i] > STOCH_OB)}
+
+
+# ── 조회 (마감봉만) ──
+def _supp_bars_30m(now_kst: datetime) -> list[dict]:
+    bars, _used = _tv_fetch_timed("30", SUPP_30M_COUNT, TV_SYMBOL)
+    if not bars:
+        return []
+    return [b for b in bars if b["dt"] + timedelta(minutes=30, seconds=3) <= now_kst]
+
+
+def _supp_bars_4h(now_kst: datetime) -> list[dict]:
+    bars, _used = _tv_fetch_timed("60", SUPP_1H_COUNT_FOR_4H, TV_SYMBOL)
+    if not bars:
+        return []
+    b1h = [b for b in bars if b["dt"] + timedelta(hours=1, seconds=3) <= now_kst]
+    return [b for b in resample_4h(b1h) if b["dt"] + timedelta(hours=4, seconds=3) <= now_kst]
+
+
+# ── 알림 문구 ──
+def build_supp_signal_message(kind: str, entry: float, st: dict, state: dict, entry_dt: datetime) -> str:
+    """보조 시그널 진입 알림 — 포지션·진입 자리·청산 기준만 간결하게(현재 포지션과 무관)."""
+    px = lambda p: fmt_px(to_hts(float(p), state))
+    name = SUPP_NAME.get(kind, kind)
+    if kind == "keltner30":
+        body = (f"▶ 진입: {px(entry)} 지금 시장가 (NQ 1계약)\n"
+                f"🎯 청산: 30M 종가가 하단밴드 {px(st['lower'])} 아래로 마감하면 정리\n"
+                f"🛡️ 손절 없음(밴드 이탈이 청산) · 지금 밴드폭 {st['band_pts']:.0f}pt")
+    else:
+        body = (f"▶ 진입: {px(entry)} 지금 시장가 (NQ 1계약)\n"
+                f"🎯 청산: 4H %K가 %D를 아래로 꺾이면(%K {STOCH_OB:.0f} 위일 때) 정리\n"
+                f"🛡️ 손절 없음 · 지금 %K {st['k']:.0f} / %D {st['d']:.0f}")
+    return (f"📐 보조 시그널 · {name} 롱\n"
+            f"{entry_dt:%m/%d %H:%M} 창구(23:30~01:00) · 독립 시그널(1일 1회 · 다른 포지션과 별개)\n"
+            f"{MSG_DIV}\n{body}\n"
+            f"📊 검증 {SUPP_STATS.get(kind, '')} — 비중은 작게")
+
+
+def build_supp_exit_message(kind: str, rec: dict, st: dict, state: dict) -> str:
+    """보조 시그널 청산 알림 — 진입 때 잡은 자리가 청산 조건에 닿았을 때 1회."""
+    px = lambda p: fmt_px(to_hts(float(p), state))
+    name = SUPP_NAME.get(kind, kind)
+    entry = float(rec.get("entry", 0.0))
+    cur = float(st["close"]) if "close" in st else entry
+    gain = cur - entry if entry else 0.0
+    why = (f"30M 종가 {px(cur)} → 하단밴드 {px(st['lower'])} 아래"
+           if kind == "keltner30" else f"4H %K {st['k']:.0f}가 %D {st['d']:.0f}를 하향(%K {STOCH_OB:.0f} 위)")
+    return (f"📐 보조 청산 · {name} 롱\n"
+            f"{why}\n"
+            f"{MSG_DIV}\n"
+            f"진입 {px(entry)} → 지금 {px(cur)} ({fmt_pts(gain)}pt)\n"
+            "보유 중이면 정리하세요 (봇은 포지션을 잡지 않습니다)")
+
+
+# ── 실행 루프 ──
+def process_supp_signals(now_kst: datetime, state: dict) -> None:
+    """보조 2종 독립 시그널 — 기존 포지션과 무관하게 진입/청산 1줄씩 보낸다.
+
+    진입: 새로 마감된 봉의 다음 봉 시가(=진입 시각)가 23:30~01:00 안일 때, 세션당 1회.
+    청산: 이 시그널로 보낸 진입이 state 에 열려 있으면 이후 마감봉에서 청산 조건이 뜰 때 1회.
+    같은 마감봉 재평가는 _SUPP_LAST_EVAL 로 막고, 발송 성공 때만 state 를 갱신해 실패 시 다음 주기에 재시도한다.
+    """
+    supp = state.get("supp_signals")
+    if not isinstance(supp, dict):
+        supp = state["supp_signals"] = {}
+    for kind in SUPP_KINDS:
+        rec = supp.get(kind) if isinstance(supp.get(kind), dict) else {}
+        try:
+            bars = _supp_bars_30m(now_kst) if kind == "keltner30" else _supp_bars_4h(now_kst)
+            st = keltner_status(bars) if (bars and kind == "keltner30") else (stoch_status(bars) if bars else None)
+        except Exception as exc:
+            print(f"[보조 시그널 {kind} 계산 오류] {exc}")
+            continue
+        if not bars or st is None:
+            continue
+        last = bars[-1]
+        bar_key = last["dt"].isoformat()
+        bar_len = timedelta(minutes=30) if kind == "keltner30" else timedelta(hours=4)
+        entry_dt = last["dt"] + bar_len
+        session = session_date_kst(entry_dt)
+        want_entry = (st.get("enter") and supp_in_entry_window(entry_dt) and rec.get("date") != session
+                      and (now_kst - entry_dt).total_seconds() <= 600.0)   # 재시작·장지연으로 낡은 진입 금지
+        open_ref = bool(rec.get("open")) and rec.get("bar") and last["dt"].isoformat() > str(rec.get("bar"))
+        want_exit = bool(st.get("exit")) and open_ref
+        if not (want_entry or want_exit):
+            continue
+        if _SUPP_LAST_EVAL.get(kind) == bar_key:
+            continue
+        if want_entry:
+            cur = fetch_latest_price()
+            entry = float(cur if cur is not None else st.get("close", last["close"]))
+            ok = send_reliable(build_supp_signal_message(kind, entry, st, state, entry_dt), state)
+            if ok:
+                _SUPP_LAST_EVAL[kind] = bar_key
+                supp[kind] = {"date": session, "bar": bar_key, "entry": round(entry, 2),
+                              "signal_at": now_kst.isoformat(), "open": True}
+                state["supp_signals"] = supp
+                save_bot_state(state)
+                print(f"[보조 시그널] {now_kst:%m-%d %H:%M} {kind} 롱 진입 알림 {entry:.2f}")
+            continue
+        ok = send_reliable(build_supp_exit_message(kind, rec, st, state), state)
+        if ok:
+            _SUPP_LAST_EVAL[kind] = bar_key
+            rec = dict(rec)
+            rec.update({"open": False, "exit_at": now_kst.isoformat(), "exit_bar": bar_key})
+            supp[kind] = rec
+            state["supp_signals"] = supp
+            save_bot_state(state)
+            print(f"[보조 시그널] {now_kst:%m-%d %H:%M} {kind} 청산 알림")
+
+
 def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
     expire_mit22_target(now_kst, state)     # 01:00 넘긴 MIT22 예약은 신규 체결 금지·정리
     sig1h = state.get("active_1h_signal")
     if sig1h is not None:
-        # 규칙별 보호 수치와 이동 창구를 쓴다(G1 · 2026-12-06).
-        #   추세형 3종(larry·prevday_break·donchian_55) = 200/100/50 오버나잇
-        #   빗각 = 150/70/50 오버나잇, 그 밖(daily_sr·ema20_pullback) = TR90/40 + 01:00 정리
+        # 규칙별 보호 수치와 이동 창구를 쓴다(G1 · 2026-12-06 → ③안 2026-12-15).
+        #   추세형 3종(larry·prevday_break·donchian_55) = 200/200/50 오버나잇
+        #   빗각 = 150/70/50 오버나잇, 그 밖(daily_sr·ema20_pullback) = +90/70 + 01:00 정리
         ex = h1_exit_params(sig1h.get("rule"))
         be_trig, be_lock, tr_start, tr_gap = ex["be"], ex["lock"], ex["start"], ex["gap"]
         overnight_rule = not ex["at01"]
@@ -4722,6 +4980,13 @@ def main() -> None:
             process_1h_dayswing(now, state)
         except Exception as exc:
             print(f"[1시간봉 데이스윙 오류] {exc}")
+
+        # 보조 2종(30M 켈트너 · 4H 스토캐스틱) — 기존 포지션과 무관한 독립 시그널
+        if not _risk_locked(state, now):
+            try:
+                process_supp_signals(now, state)
+            except Exception as exc:
+                print(f"[보조 2종 시그널 오류] {exc}")
 
         if ENABLE_CL_BOT:
             try:

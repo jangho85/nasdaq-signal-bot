@@ -3,7 +3,7 @@
 
 검증 항목
   (a) 기본값 = 4종 정예 (prevday_break · ema20_pullback · larry · daily_sr), config.json 오버라이드 유지
-  (b) TR90/40 — +35pt 본절(진입±5pt) / +90pt부터 고점∓40pt (롱·숏), +89pt에서는 아직 추적 아님
+  (b) ③안 — +35pt 본절(진입±5pt) / +90pt부터 고점∓70pt (롱·숏), +89pt에서는 아직 추적 아님
   (c) 진입·정리 알림 문구가 새 수치(+90pt / -40pt)를 쓴다
   (d) daily_sr 규칙 — 일봉 지지선 반등 롱 · 저항선 반락 숏 · basis_offset 반영
   (e) 일봉 조회 실패 → daily_sr만 건너뛰고 판정은 계속(예외 전파 없음, 10분 재시도 제한)
@@ -57,7 +57,7 @@ def test_defaults():
     chk(tuple(bot.H1_DEFAULT_RULES) == ("prevday_break", "daily_sr", "larry", "bitgak", "donchian_55"),
         "H1_DEFAULT_RULES 순서(G1)", str(bot.H1_DEFAULT_RULES))
     chk((bot.H1_BE_TRIGGER_PTS, bot.H1_BE_LOCK_PTS, bot.H1_TRAIL_START_PTS, bot.H1_TRAIL_GAP_PTS) ==
-        (35.0, 5.0, 90.0, 40.0), "TR90/40 상수", f"{bot.H1_BE_TRIGGER_PTS}/{bot.H1_TRAIL_START_PTS}/{bot.H1_TRAIL_GAP_PTS}")
+        (35.0, 5.0, 90.0, 70.0), "본절 +35 · 추적 +90∓70 (③안)", f"{bot.H1_BE_TRIGGER_PTS}/{bot.H1_TRAIL_START_PTS}/{bot.H1_TRAIL_GAP_PTS}")
     chk(bot.H1_ENTRY_WINDOW == (2330, 59), "1H 창구 23:30~00:59 유지", str(bot.H1_ENTRY_WINDOW))
 
     # config.json 오버라이드 구조 유지 — 3종으로 되돌리는 설정이 그대로 먹는다
@@ -117,7 +117,7 @@ def _track(sig, now, cur, sl_move_alerts=True):
 
 
 def test_trail_tr90():
-    print("\n[(b) TR90/40 — 본절 +35 / 추적 +90∓40]")
+    print("\n[(b) ③안 — 본절 +35 / 추적 +90∓70]")
     now = datetime(2026, 3, 6, 0, 20, tzinfo=KST)     # 창구 안(정리 전)
     st, msgs, logs = _track(_sig(), now, 21000.0 + 34.0)
     chk(abs(st["active_1h_signal"]["sl"] - 20950.0) < 1e-9, "+34pt: 손절선 그대로(원 손절 20950)",
@@ -131,13 +131,13 @@ def test_trail_tr90():
     chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "+89pt: 아직 추적 아님(본절 21005 유지)",
         str(st.get("active_1h_signal")))
     st, msgs, logs = _track(_sig(), now, 21000.0 + 90.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21050.0) < 1e-9, "+90pt: 추적 시작(고점-40 = 21050)",
+    chk(abs(st["active_1h_signal"]["sl"] - 21020.0) < 1e-9, "+90pt: 추적 시작(고점-70 = 21020)",
         str(st.get("active_1h_signal")))
-    chk(any("추적 손절 올림" in m and "HTS 손절 예약: 20,950 → 21,050" in m for m in msgs), "추적 이동 알림 문구(이전 손절 → 새 손절)", str(msgs))
+    chk(any("추적 손절 올림" in m and "HTS 손절 예약: 20,950 → 21,020" in m for m in msgs), "추적 이동 알림 문구(이전 손절 → 새 손절)", str(msgs))
 
     # 숏 대칭: 저점이 진입-90pt → 저점+40pt
     st_s, msgs_s, _ = _track(_sig("SHORT", 21000.0, 21050.0), now, 21000.0 - 90.0)
-    chk(abs(st_s["active_1h_signal"]["sl"] - 20950.0) < 1e-9, "숏 +90pt: 저점+40 = 20950",
+    chk(abs(st_s["active_1h_signal"]["sl"] - 20980.0) < 1e-9, "숏 +90pt: 저점+70 = 20980",
         str(st_s.get("active_1h_signal")))
     st_s2, _, _ = _track(_sig("SHORT", 21000.0, 21050.0), now, 21000.0 - 35.0)
     chk(abs(st_s2["active_1h_signal"]["sl"] - 20995.0) < 1e-9, "숏 +35pt: 본절 이동(진입-5 = 20995)",

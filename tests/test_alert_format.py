@@ -128,12 +128,12 @@ def test_sl_move_and_exit():
         print("    " + be[0].replace("\n", "\n    "))
     _, msgs = _track(_sig(sl=21005.0, be=True, last_notified=20950.0, peak=21040.0), 21100.0, sl_move_alerts=True)
     tr = [m for m in msgs if "추적 손절 올림" in m]
-    chk(len(tr) == 1 and "HTS 손절 예약: 21,005 → 21,060" in tr[0], "ON: 본절 알림 뒤 추적은 본절가에서 출발", str(msgs))
-    chk(tr and "고점 21,100 (+100pt)" in tr[0] and "약 +161만 원 (+60pt" in tr[0], "고점·확보 원화", str(tr))
+    chk(len(tr) == 1 and "HTS 손절 예약: 21,005 → 21,030" in tr[0], "ON: 본절 알림 뒤 추적은 본절가에서 출발", str(msgs))
+    chk(tr and "고점 21,100 (+100pt)" in tr[0] and "약 +80만 원 (+30pt" in tr[0], "고점·확보 원화", str(tr))
     _, msgs = _track(_sig("SHORT", 21000.0, 20995.0, peak=20960.0, be=True, last_notified=21050.0), 20900.0,
                     sl_move_alerts=True)
     trs = [m for m in msgs if "추적 손절 내림" in m]
-    chk(len(trs) == 1 and "HTS 손절 예약: 20,995 → 20,940" in trs[0] and "🔴 숏" in trs[0], "숏 추적 내림", str(msgs))
+    chk(len(trs) == 1 and "HTS 손절 예약: 20,995 → 20,970" in trs[0] and "🔴 숏" in trs[0], "숏 추적 내림", str(msgs))
 
 
 def test_swing_long():
@@ -171,7 +171,7 @@ def test_logic_unchanged():
     st, _ = _track(_sig(), 21035.0)
     chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "+35pt 본절 = 진입+5")
     st, _ = _track(_sig(sl=21005.0, be=True, peak=21040.0), 21100.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21060.0) < 1e-9, "+100pt 추적 = 고점-40")
+    chk(abs(st["active_1h_signal"]["sl"] - 21030.0) < 1e-9, "+100pt 추적 = 고점-70")
     st, _ = _track(_sig(), 20940.0)
     chk(st["active_1h_signal"] is None, "손절선 도달 시 청산")
 

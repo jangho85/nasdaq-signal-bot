@@ -159,11 +159,24 @@ def test_live_sync():
     check("동적 손절 = 실전 공식 min(90,max(45,round(ATR×1.1)))",
           all(pt.sl_pts_of(a) == live_formula(a) for a in (10, 30, 45, 50, 55, 70, 90, 200)),
           f"{pt.sl_pts_of(55.0)} vs {live_formula(55)}")
-    # TR90/40 — 모의 추적 상수가 실전 모듈과 같아야 한다(한쪽만 바뀌면 수집 데이터가 어긍난다)
-    check("TR90/40 본졸 +35pt 동기화", (pt.H1_BE_TRIGGER_PTS, pt.H1_BE_LOCK_PTS) ==
+    # TR90/40 → ③안(2026-12-15): daily_sr = +35pt 본절(진입±5pt) · +90pt부터 고점∓70pt.
+    # 모의 추적 상수가 실전 모듈과 같아야 한다(한쪽만 바뀌면 수집 데이터가 어긍난다)
+    check("본절 +35pt 동기화", (pt.H1_BE_TRIGGER_PTS, pt.H1_BE_LOCK_PTS) ==
           (bot.H1_BE_TRIGGER_PTS, bot.H1_BE_LOCK_PTS), f"{pt.H1_BE_TRIGGER_PTS}/{pt.H1_BE_LOCK_PTS}")
-    check("TR90/40 추적 +90pt∓40pt 동기화", (pt.H1_TRAIL_START_PTS, pt.H1_TRAIL_GAP_PTS) ==
-          (bot.H1_TRAIL_START_PTS, bot.H1_TRAIL_GAP_PTS), f"{pt.H1_TRAIL_START_PTS}/{pt.H1_TRAIL_GAP_PTS}")
+    check("추적 +90pt∓70pt 동기화(③안)", (pt.H1_TRAIL_START_PTS, pt.H1_TRAIL_GAP_PTS) ==
+          (bot.H1_TRAIL_START_PTS, bot.H1_TRAIL_GAP_PTS) == (90.0, 70.0),
+          f"{pt.H1_TRAIL_START_PTS}/{pt.H1_TRAIL_GAP_PTS}")
+    # 추세형 3종도 모의가 실전과 같은 청산 수치를 써야 한다(③안: 본절 잔금 20 · 200부터 ∓200)
+    for rule in ("prevday_break", "larry", "donchian_55", "daily_sr", "ema20_pullback"):
+        want = bot.h1_exit_params(rule)
+        got = pt.h1_exit_of(rule)
+        check(f"규칙별 청산 동기화({rule})",
+              (got["be"], got["lock"], got["start"], got["gap"]) ==
+              (want["be"], want["lock"], want["start"], want["gap"]), f"{got} vs {want}")
+    check("추세형 ③안 값 = 50/20 · 200/200",
+          (pt.H1_TREND_BE_TRIGGER_PTS, pt.H1_TREND_BE_LOCK_PTS, pt.H1_TREND_TRAIL_START_PTS,
+           pt.H1_TREND_TRAIL_GAP_PTS) == (50.0, 20.0, 200.0, 200.0),
+          str(pt.h1_exit_of("larry")))
 
 
 # ── ② 5분봉 24시간 수집 ────────────────────────────────────────────────────
@@ -278,28 +291,28 @@ def test_open_time_and_exit_rules():
     p = Patch()
     try:
         p("_live_cfg", lambda: _cfg_with(()))   # 청산 추적만 (신규 진입 없음)
-        # +40pt 도달 → 본절 이동(진입 +5pt)
-        bars.append({"dt": bars[-1]["dt"] + timedelta(hours=1), "open": ep + 10, "high": ep + 40,
-                     "low": ep + 8, "close": ep + 30, "volume": 100})
+        # ③안 추세형: +50pt 본절(잔금 20pt) — +60pt 도달 → 손절선 ep+20 (봉 지지선 ep+22 는 미접촉)
+        bars.append({"dt": bars[-1]["dt"] + timedelta(hours=1), "open": ep + 22, "high": ep + 60,
+                     "low": ep + 22, "close": ep + 45, "volume": 100})
         st = pt.step([], bars, 0.0, log_dir=ldir, now=now + timedelta(hours=1))
-        check("+35pt 도달 → 본절 이동(진입+5pt)", abs(st["pos_1h"]["sl"] - (ep + 5.0)) < 1e-9, str(st.get("pos_1h")))
+        check("추세형 +50pt 도달 → 본절 이동(진입+20pt)", abs(st["pos_1h"]["sl"] - (ep + 20.0)) < 1e-9, str(st.get("pos_1h")))
         check("본절 플래그 기록", st["pos_1h"].get("be") is True, str(st.get("pos_1h")))
-        # +100pt 도달 → 고점 -40pt 추적 (TR90/40)
-        bars.append({"dt": bars[-1]["dt"] + timedelta(hours=1), "open": ep + 72, "high": ep + 100,
-                     "low": ep + 70, "close": ep + 95, "volume": 100})
+        # ③안 추세형: +200pt부터 고점-200pt 추적 — 고점 +300pt → 손절선 ep+100
+        bars.append({"dt": bars[-1]["dt"] + timedelta(hours=1), "open": ep + 120, "high": ep + 300,
+                     "low": ep + 110, "close": ep + 250, "volume": 100})
         st = pt.step([], bars, 0.0, log_dir=ldir, now=now + timedelta(hours=2))
-        check("+90pt 이후 고점-40pt 추적", abs(st["pos_1h"]["sl"] - (ep + 60.0)) < 1e-9, str(st.get("pos_1h")))
+        check("추세형 +200pt 이후 고점-200pt 추적", abs(st["pos_1h"]["sl"] - (ep + 100.0)) < 1e-9, str(st.get("pos_1h")))
         # 추적 손절선 이탈 → 청산
         trail_sl = st["pos_1h"]["sl"]
-        bars.append({"dt": bars[-1]["dt"] + timedelta(hours=1), "open": ep + 80, "high": ep + 82,
-                     "low": trail_sl - 5, "close": ep + 70, "volume": 100})
+        bars.append({"dt": bars[-1]["dt"] + timedelta(hours=1), "open": ep + 150, "high": ep + 160,
+                     "low": trail_sl - 5, "close": ep + 140, "volume": 100})
         st = pt.step([], bars, 0.0, log_dir=ldir, now=now + timedelta(hours=3))
         rows = _rows(ldir)
         check("추적 손절선 청산", st["pos_1h"] is None and len(rows) == 1, str(rows))
         check("청산가 = 추적 손절선", rows and abs(float(rows[0]["exit"]) - trail_sl) < 1e-9, str(rows))
         check("1H 청산 행 opened_at/in_main_window", rows and rows[0]["opened_at"] == "2026-12-03 23:35:05"
               and rows[0]["in_main_window"] == "True", str(rows))
-        check("1H 순손익 = +60pt - 0.5pt 수수료", rows and abs(float(rows[0]["pnl_pt"]) - 59.5) < 1e-9, str(rows))
+        check("1H 순손익 = +100pt - 0.5pt 수수료", rows and abs(float(rows[0]["pnl_pt"]) - 99.5) < 1e-9, str(rows))
     finally:
         p.restore()
 
@@ -414,26 +427,26 @@ def test_h1_short_exits():
           str(st.get("pos_1h")))
     check("숏: 손절선 유지(20060)", st["pos_1h"] and st["pos_1h"]["sl"] == sl0, str(st.get("pos_1h")))
 
-    # (b) +40pt(저점 19960) → 본절 이동(진입-5pt = 19995), 같은 봉 고가 19990은 아직 미접촉
-    st = _step_1h(ldir, bars, (19985, 19990, 19960, 19970), base + timedelta(hours=2))
+    # (b) ③안 추세형: +50pt(잔금 20pt) — 저점 19950 → 본절 이동(진입-20pt = 19980), 같은 봉 고가 19975는 아직 미접촉
+    st = _step_1h(ldir, bars, (19970, 19975, 19950, 19960), base + timedelta(hours=2))
     pos = st.get("pos_1h") or {}
-    check("숏 +35pt 도달 → 본절 이동(진입-5pt)", abs(pos.get("sl", 0) - 19995.0) < 1e-9, str(pos))
+    check("숏 +50pt 도달 → 본절 이동(진입-20pt)", abs(pos.get("sl", 0) - 19980.0) < 1e-9, str(pos))
     check("숏 본절 플래그 기록", pos.get("be") is True, str(pos))
     check("숏 본절 단계에서는 청산 없음", pos and _rows(ldir) == [], str(_rows(ldir)))
 
-    # (c) +120pt(저점 19880) → 저점+40pt 추적 = 19920 (TR90/40), 고가 19910은 미접촉
-    st = _step_1h(ldir, bars, (19890, 19910, 19880, 19900), base + timedelta(hours=3))
+    # (c) 고점 19700(gain 300pt) → ③안 추세형은 +200pt부터 저점+200pt 추적 = 19900
+    st = _step_1h(ldir, bars, (19720, 19730, 19700, 19720), base + timedelta(hours=3))
     pos = st.get("pos_1h") or {}
-    check("숏 +90pt 이후 저점+40pt 추적", abs(pos.get("sl", 0) - 19920.0) < 1e-9, str(pos))
+    check("숏 +200pt 이후 저점+200pt 추적", abs(pos.get("sl", 0) - 19900.0) < 1e-9, str(pos))
     check("숏 추적 단계에서는 청산 없음", pos and _rows(ldir) == [], str(_rows(ldir)))
 
-    # (d) 추적 손절선(19920) 접촉 → 청산, 순손익 = +80pt - 0.5pt
-    st = _step_1h(ldir, bars, (19925, 19935, 19920, 19930), base + timedelta(hours=4))
+    # (d) 추적 손절선(19900) 접촉 → 청산, 순손익 = +100pt - 0.5pt
+    st = _step_1h(ldir, bars, (19905, 19935, 19900, 19930), base + timedelta(hours=4))
     rows = _rows(ldir)
     check("숏 추적 손절선 청산", st["pos_1h"] is None and len(rows) == 1, str(rows))
-    check("숏 청산가 = 추적 손절선(19920)", rows and abs(float(rows[0]["exit"]) - 19920.0) < 1e-9, str(rows))
+    check("숏 청산가 = 추적 손절선(19900)", rows and abs(float(rows[0]["exit"]) - 19900.0) < 1e-9, str(rows))
     check("숏 청산 reason = 1H손절/추적(이미 추적선이 손절가)", rows and rows[0]["reason"] == "1H손절/추적", str(rows))
-    check("숏 순손익 = +80pt - 0.5pt 수수료", rows and abs(float(rows[0]["pnl_pt"]) - 79.5) < 1e-9, str(rows))
+    check("숏 순손익 = +100pt - 0.5pt 수수료", rows and abs(float(rows[0]["pnl_pt"]) - 99.5) < 1e-9, str(rows))
     check("숏 청산 행 opened_at/in_main_window 보존", rows and rows[0]["opened_at"] == "2026-12-03 15:05:05"
           and rows[0]["in_main_window"] == "False", str(rows))
 
@@ -452,11 +465,11 @@ def test_h1_short_exits():
     ldir3 = _tmp()
     _short_state(ldir3, ep, sl0)
     bars3 = _bars_1h(base)
-    st = _step_1h(ldir3, bars3, (19950, 19960, 19880, 19900), base + timedelta(hours=1))
+    st = _step_1h(ldir3, bars3, (19950, 19960, 19700, 19900), base + timedelta(hours=1))
     rows3 = _rows(ldir3)
     check("숏 같은 봉 추적 이동 → 1H본절/추적으로 청산", st["pos_1h"] is None and rows3
           and rows3[0]["reason"] == "1H본절/추적", str(rows3))
-    check("숏 같은 봉 추적 청산가 = 저점+40pt(19920)", rows3 and abs(float(rows3[0]["exit"]) - 19920.0) < 1e-9, str(rows3))
+    check("숏 같은 봉 추적 청산가 = 저점+200pt(19900)", rows3 and abs(float(rows3[0]["exit"]) - 19900.0) < 1e-9, str(rows3))
 
 
 # ── ⑪ CSV 방어 ────────────────────────────────────────────────────────────

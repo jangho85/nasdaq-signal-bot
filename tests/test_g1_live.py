@@ -4,16 +4,16 @@
 G1 = 진입(E) + 추세형 3종 오버나잇 청산
   진입: prevday_break · daily_sr · larry · bitgak(3,48,12) · donchian_55(맨 뒤), ema20_pullback OFF,
         바닥 숏 차단(20세션 저가 위 3×ATR14 이내 SHORT 금지), 손절 min(90, max(30, ATR14×1.1))
-  청산: 추세형 3종(larry·prevday_break·donchian_55) = 200/100/50 오버나잇
+  청산: 추세형 3종(larry·prevday_break·donchian_55) = 200/200/50 오버나잇 (③안 2026-12-15)
         (본절 +50 → 진입±5, +200부터 peak∓100, 손절선은 23·00시 봉에서만 이동, 01:00 정리 없음)
-        bitgak = 150/70/50 오버나잇, daily_sr = 현행 TR90/40 + 01:00 정리
+        bitgak = 150/70/50 오버나잇, daily_sr = +90∓70 + 01:00 정리
 
 검증 항목
   (a) donchian_55 — 55봉 신고가/신저가 신선 돌파만, 수식·경계·무리페인팅 없음
   (b) 바닥 숏 차단 — 20세션 저가 위 3×ATR 이내, 세션 정의·60세션 조건·대상(모든 규칙의 숏)
   (c) ema20_pullback OFF — 기본 제외, config 로 되살리기, OFF 면 신호 없음
   (d) 손절 하한 30pt — h1_sl_pts 경계와 진입 손절폭
-  (e) 추세 3종 200/100/50 오버나잇 청산 — 본절·추적·창구 이동·01:00 정리 없음 (bitgak·daily_sr 대조)
+  (e) 추세 3종 200/200/50 오버나잇 청산 — 본절(+20 잠금)·추적·창구 이동·01:00 정리 없음 (bitgak·daily_sr 대조)
   (f) 진입 경로 — donchian_55 진입(순서·알림 문구) · 바닥 숏 차단 시 다음 규칙으로
   (g) 미래참조 없음 — 꼬리 봉을 흔들어도 과거 판정 불변
 
@@ -204,13 +204,13 @@ def test_exit_params():
     for r in ("larry", "prevday_break", "donchian_55"):
         ex = bot.h1_exit_params(r)
         chk((ex["be"], ex["lock"], ex["start"], ex["gap"], ex["move_hours"], ex["at01"]) ==
-            (50.0, 5.0, 200.0, 100.0, (23, 0), False), f"{r} = 200/100/50 오버나잇", str(ex))
+            (50.0, 20.0, 200.0, 200.0, (23, 0), False), f"{r} = 200/200/50 오버나잇(③안)", str(ex))
     ex = bot.h1_exit_params("bitgak")
     chk((ex["be"], ex["start"], ex["gap"], ex["at01"]) == (50.0, 150.0, 70.0, False),
         "bitgak = 150/70/50 오버나잇", str(ex))
     ex = bot.h1_exit_params("daily_sr")
-    chk((ex["be"], ex["start"], ex["gap"], ex["move_hours"], ex["at01"]) == (35.0, 90.0, 40.0, None, True),
-        "daily_sr = TR90/40 + 01:00 정리", str(ex))
+    chk((ex["be"], ex["start"], ex["gap"], ex["move_hours"], ex["at01"]) == (35.0, 90.0, 70.0, None, True),
+        "daily_sr = +90∓70 + 01:00 정리(③안)", str(ex))
     chk(bot.h1_exit_params(None)["at01"] is True, "규칙 미상(옛 상태)은 현행 청산(안전)", "")
     chk(bot.h1_is_overnight("larry") and bot.h1_is_overnight("bitgak") and not bot.h1_is_overnight("daily_sr"),
         "오버나잇 규칙 구분(추세 3종·빗각)", "")
@@ -246,17 +246,20 @@ def _track(sig, now, cur, sl_move_alerts=True):
 
 
 def test_trend_overnight_exit():
-    print("\n[(e2) 추세 3종 200/100/50 오버나잇 — 실전 추적 경로]")
+    print("\n[(e2) 추세 3종 200/200/50 오버나잇 — 실전 추적 경로]")
     for rule in ("larry", "prevday_break", "donchian_55"):
         st, _, _ = _track(_sig(rule), datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST), 21049.0)
         chk(st["active_1h_signal"]["sl"] == 20950.0, f"{rule}: +49pt → 본절 아직(원 손절)", str(st["active_1h_signal"]["sl"]))
         st, msgs, _ = _track(_sig(rule), datetime(2026, 3, 6, 0, 0, 20, tzinfo=KST), 21050.0)
-        chk(st["active_1h_signal"]["sl"] == 21005.0 and any("+50pt" in m for m in msgs),
-            f"{rule}: 23시봉 마감(00:00) +50pt → 본절 21005 알림", str(msgs))
+        chk(st["active_1h_signal"]["sl"] == 21020.0 and any("+50pt" in m for m in msgs),
+            f"{rule}: 23시봉 마감(00:00) +50pt → 본절 21020(진입+20) 알림", str(msgs))
         st, _, _ = _track(_sig(rule), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21199.0)
-        chk(st["active_1h_signal"]["sl"] == 21005.0, f"{rule}: +199pt → 추적 아직(본절 유지)", str(st["active_1h_signal"]["sl"]))
+        chk(st["active_1h_signal"]["sl"] == 21020.0, f"{rule}: +199pt → 추적 아직(본절 유지)", str(st["active_1h_signal"]["sl"]))
         st, msgs, _ = _track(_sig(rule), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21200.0)
-        chk(st["active_1h_signal"]["sl"] == 21100.0, f"{rule}: 00시봉 마감(01:00) +200pt → peak-100", str(st["active_1h_signal"]["sl"]))
+        chk(st["active_1h_signal"]["sl"] == 21000.0, f"{rule}: 00시봉 마감(01:00) +200pt → peak-200 = 21000",
+            str(st["active_1h_signal"]["sl"]))
+        st, _, _ = _track(_sig(rule), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21300.0)
+        chk(st["active_1h_signal"]["sl"] == 21100.0, f"{rule}: +300pt → peak-200 = 21100", str(st["active_1h_signal"]["sl"]))
 
     # 창구(23·00시) 밖에서는 손절선을 옮기지 않는다(peak 는 계속 추적)
     st, msgs, _ = _track(_sig("donchian_55"), datetime(2026, 3, 6, 2, 30, tzinfo=KST), 21500.0)
@@ -264,7 +267,7 @@ def test_trend_overnight_exit():
         "02:30(+500pt, 01시봉 마감 뒤): 손절선 고정 · peak만 갱신", str(st["active_1h_signal"]))
     chk(not any("01:00 마감 정리" in m for m in msgs), "02:30에 01:00 정리 알림 없음", str(msgs))
     st, _, _ = _track(_sig("donchian_55", peak=21500.0), datetime(2026, 3, 7, 0, 0, 20, tzinfo=KST), 21500.0)
-    chk(st["active_1h_signal"]["sl"] == 21400.0, "다음 날 23시봉 마감(00:00)에 peak-100 로 이동", str(st["active_1h_signal"]["sl"]))
+    chk(st["active_1h_signal"]["sl"] == 21300.0, "다음 날 23시봉 마감(00:00)에 peak-200 로 이동(21500-200)", str(st["active_1h_signal"]["sl"]))
 
     # 01:00~07:59 미보호여도 정리하지 않는다(오버나잇)
     st, msgs, _ = _track(_sig("larry"), datetime(2026, 3, 6, 2, 0, tzinfo=KST), 21000.0)
@@ -276,11 +279,11 @@ def test_trend_overnight_exit():
 
     # 숏 대칭
     st, _, _ = _track(_sig("larry", direction="SHORT", sl=21050.0), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 20800.0)
-    chk(st["active_1h_signal"]["sl"] == 20900.0, "숏 +200pt → 저점+100 = 20900", str(st["active_1h_signal"]["sl"]))
+    chk(st["active_1h_signal"]["sl"] == 21000.0, "숏 +200pt → 저점+200 = 21000(본절선이 더 위)", str(st["active_1h_signal"]["sl"]))
 
-    # daily_sr 은 현행 그대로(TR90/40 + 01:00 정리)
+    # daily_sr 은 ③안(+90∓70 + 01:00 정리)
     st, _, _ = _track(_sig("daily_sr"), datetime(2026, 3, 5, 1, 0, 20, tzinfo=KST), 21090.0)
-    chk(st["active_1h_signal"]["sl"] == 21050.0, "daily_sr: +90pt → 고점-40", str(st["active_1h_signal"]["sl"]))
+    chk(st["active_1h_signal"]["sl"] == 21020.0, "daily_sr: +90pt → 고점-70", str(st["active_1h_signal"]["sl"]))
     st, msgs, _ = _track(_sig("daily_sr"), datetime(2026, 3, 6, 2, 0, tzinfo=KST), 21000.0)
     chk(any("01:00 마감 정리" in m for m in msgs), "daily_sr: 02:00 미보호 → 01:00 정리", str(msgs))
 
