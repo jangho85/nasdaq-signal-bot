@@ -60,6 +60,29 @@ H1_TREND_BE_TRIGGER_PTS = 50.0
 H1_TREND_BE_LOCK_PTS = 20.0        # ③안: 5→20pt
 H1_TREND_TRAIL_START_PTS = 200.0
 H1_TREND_TRAIL_GAP_PTS = 200.0     # ③안: 100→200pt
+# 넓은 꼬리봉 차단 (2026-12-16 · 실전 nasdaq_smart_signal 과 같은 식·같은 값) —
+#   신호봉이 (고가-저가) ≥ 1.5×ATR14 이면서 |종가-시가| ≤ 0.4×(고가-저가) 이면 그 봉의 G1 진입을 건너뛴다.
+# test_paper_sync 가 실전 함수와 결과를 직접 대조해 어긋나면 실패시킨다.
+WIDE_WICK_RANGE_ATR = 1.5
+WIDE_WICK_BODY_RATIO = 0.4
+
+
+def wide_wick_block(bar: dict, atr14: float | None = None) -> bool:
+    """넓은 꼬리봉 차단 — True 면 그 봉의 G1 진입을 건너뛴다(실전과 같은 식).
+
+    넓은데 몸통이 얇은 봉(꼬리로 밀린 휩쏘)만 손실 덩어리라 두 조건을 함께 본다.
+    값이 없거나 비정상이면 차단하지 않는다(기본 허용) — 실전과 동일.
+    """
+    try:
+        hi, lo = float(bar["high"]), float(bar["low"])
+        op, cl = float(bar["open"]), float(bar["close"])
+        atr = float(bar.get("atr14", 0.0)) if atr14 is None else float(atr14)
+    except (KeyError, TypeError, ValueError):
+        return False
+    rng = hi - lo
+    if rng <= 0 or atr <= 0:
+        return False
+    return rng >= WIDE_WICK_RANGE_ATR * atr and abs(cl - op) <= WIDE_WICK_BODY_RATIO * rng
 
 
 def h1_exit_of(rule: str | None) -> dict:
@@ -1055,6 +1078,12 @@ def step(bars_5m: list, bars_1h: list, offset: float, log_dir: str | None = None
             sig_dir, rule = judge_h1_rules(cfg["rules"], bars_1h, last1, prev1, e20, e60, _day_hl(bars_1h),
                                            cfg["compute"], daily_sr_fn=cfg.get("daily_sr"), offset=offset,
                                            session=session)
+            if sig_dir is not None and wide_wick_block(last1, atr14):
+                # 넓은 꼬리봉(휩쏘) 봉 — 실전과 같이 이 봉의 G1 진입은 건너뛴다(기록만, 알림 없음)
+                st["last_1h_signal_bar"] = ts1
+                events.append({"type": "SKIP", "horizon": "1H", "style": H1_STYLE[rule], "dir": sig_dir,
+                               "reason": f"넓은 꼬리봉 차단(폭≥{WIDE_WICK_RANGE_ATR}×ATR14 & 몸통≤{WIDE_WICK_BODY_RATIO}×폭)"})
+                sig_dir, rule = None, None
             if sig_dir is None:
                 st["last_1h_signal_bar"] = ts1
             else:

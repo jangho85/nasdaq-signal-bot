@@ -13,6 +13,7 @@
 - 현재 운영: **고승률 정예 4종** — `1H 래리 돌파` · `22:30 낮장(1H EMA60+ST)` · `1D 스윙` · `1W 장기`
 - **5분봉 단타 메인 알림 OFF** (`ENABLE_5M_ALERTS=False`, 보유 포지션은 청산까지 추적)
 - 1H 진입 = **G1**(2026-12-06) — `prevday_break`·`daily_sr`·`larry`·`bitgak`(3,48,12)·`donchian_55`(55봉 신고가/신저가), **`ema20_pullback` OFF**, **바닥 숏 차단**(20세션 저가 위 3×ATR), **손절 하한 30pt**
+- **넓은 꼬리봉 차단**(2026-12-16 · `filter_bt_work/RESULT.md`) — G1 진입 직전에만, 신호봉(22·23시 1H)이 **폭 ≥ 1.5×ATR14 이고 몸통 ≤ 0.4×폭** 이면 그 봉의 G1 진입을 건너뜀(`wide_wick_block()` · 실전·모의 동일식). **MIT22·보조 2종·청산 파라미터는 그대로** · 15년 1,730→1,638건·승률 49.0→50.7%·+5억 3,282만→+5억 7,895만·MDD -2,629→-2,141만
 - 1H 청산(③안·2026-12-15) = 추세형 3종(`larry`·`prevday_break`·`donchian_55`) **200/200/50 오버나잇**(+50pt 본절에 잠금 20pt · +200pt부터 peak∓200 · 23·00시 봉에서만 이동 · 01:00 정리 없음) · `bitgak` **150/70/50** · `daily_sr` **+90∓70 + 01:00 정리** · `MIT22` 본절 **+30**(+10) 그대로
 - 보조 2종 독립 시그널(2026-12-15) — `30M 켈트너 EMA20/ATR21×3.5`(상단밴드 돌파 진입·하단 이탈 청산) · `4H 스토캐스틱 9/K1/D5(25→85)`. 롱 전용 · 창구 23:30~01:00 · 세션당 1회 · **기존 포지션과 무관하게 독립 발송**(state `supp_signals`)
 - 모의(`paper_trader.py`)는 FHB·Noise Area 2트랙을 추가 수집(2026-12-04 · PR #16) — 실전 G1 중 `prevday_break`·`daily_sr`·`larry`만 판정(돈치안·새 청산은 미반영)
@@ -39,6 +40,9 @@ python3 -m py_compile nasdaq_smart_signal.py nasdaq_swing_long.py cl_signal_bot.
 
 # 고승률 개편 검증 (네트워크·텔레그램 없이 실행)
 python3 tests/test_high_winrate_plan.py
+
+# 넓은 꼬리봉 차단 필터 검증 (실전 함수 ↔ 검증 엔진 로직 일치 · MIT22 비차단 · 모의 동기화)
+python3 tests/test_wide_wick_filter.py
 
 # 지표 엔진 일치 확인 (라이브 시세 필요, NumPy vs 순수 파이썬)
 python3 tests/check_indicator_parity.py

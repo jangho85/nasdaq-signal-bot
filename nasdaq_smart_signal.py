@@ -237,6 +237,14 @@ DONCHIAN_N = 55
 BOTTOM_SHORT_SESSIONS = 20
 BOTTOM_SHORT_MIN_SESSIONS = 60   # 세션 특징을 쓰려면 직전 60세션 이상 필요(백테스트 run_lib 와 같은 조건)
 BOTTOM_SHORT_ATR_MULT = 3.0
+# 넓은 꼬리봉 차단 (2026-12-16 · 재호님 승인 · filter_bt_work/RESULT.md 채택안)
+#   신호봉(방금 마감된 22시·23시 1H 봉)이 (고가-저가) ≥ 1.5×ATR14 이면서 |종가-시가| ≤ 0.4×(고가-저가) 이면
+#   그 봉의 G1 진입만 건너뛴다(변동성은 크게 터졌는데 몸통이 얇다 = 꼬리로 밀린 휩쏘 봉).
+#   MIT22(23:00 예약·23:30~00:59 체결)와 보조 2종·손절/익절/본절/추적 청산은 건드리지 않는다.
+#   15년 전수검증(③안 기준선 대비): 1,730→1,638건 · 승률 49.0→50.7% · PF 1.57→1.69
+#   · 순수익 +5억 3,282만→+5억 7,895만(+4,612만) · 청산MDD -2,629만→-2,141만 · 최장연패 10→9
+WIDE_WICK_RANGE_ATR = 1.5     # 차단 최소 봉폭 = ATR14 × 1.5
+WIDE_WICK_BODY_RATIO = 0.4    # 차단 최대 몸통 = 봉폭 × 0.4
 # 지표 엔진: "auto"(NumPy 있으면 가속) / "python"(순수 파이썬 강제 — 비교·장애 대비용)
 INDICATOR_ENGINE = str(_CFG.get("INDICATOR_ENGINE") or os.getenv("INDICATOR_ENGINE") or "auto").strip().lower()
 # ==============================================================================
@@ -262,6 +270,9 @@ VOLUME_MULT = 1.1
 MAX_TRADES_PER_DAY = 3
 ALLOW_INSTANT_SWITCH = False
 CHECK_INTERVAL_SEC = 30
+# 터미널 '대기 중' 로그 간격 (2026-12-16 · 재호님 요청) — 30초 폴링(시세·신호 판정)은 그대로 두고
+# 이 출력만 5분에 1회 또는 상태(글로벌 흐름·보유·잠금)가 바뀔 때만 찍는다.
+IDLE_LOG_INTERVAL_SEC = 300
 
 US_MARKET_HOLIDAYS = {"2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15",
                       "2027-03-26", "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"}  # NYSE 기준 — CME 단축/정상 여부는 직접 확인
@@ -1667,6 +1678,27 @@ def h1_sl_pts(atr: float) -> float:
     return min(H1_SL_MAX_PTS, max(H1_SL_MIN_PTS, float(round(float(atr) * H1_SL_ATR_MULT))))
 
 
+def wide_wick_block(bar: dict, atr14: float | None = None) -> bool:
+    """넓은 꼬리봉 차단 — 이 신호봉의 G1 진입을 건너뛸지 판정한다(True = 건너뛴다).
+
+    검증 엔진(`filter_bt_work/fbt.py`의 `rangeATR`·`body`, `widewick.py`의 차단식)과 같은 형태다:
+        rng = high - low · body = |close - open| · atr14 = 같은 봉 기준 ATR14
+        atr14 > 0 and rng > 0 and rng >= 1.5×atr14 and body <= 0.4×rng  →  차단
+    넓은데 몸통이 얇은 봉만 손실 덩어리였고(단독 체결 평균 -9.1pt·승률 30.8%) 좁은 도지 봉은
+    오히려 좋은 자리였으므로 두 조건을 **함께** 본다. 값이 없거나 비정상이면 차단하지 않는다(기본 허용).
+    """
+    try:
+        hi, lo = float(bar["high"]), float(bar["low"])
+        op, cl = float(bar["open"]), float(bar["close"])
+        atr = float(bar.get("atr14", 0.0)) if atr14 is None else float(atr14)
+    except (KeyError, TypeError, ValueError):
+        return False
+    rng = hi - lo
+    if rng <= 0 or atr <= 0:
+        return False
+    return rng >= WIDE_WICK_RANGE_ATR * atr and abs(cl - op) <= WIDE_WICK_BODY_RATIO * rng
+
+
 def h1_exit_params(rule: str | None) -> dict:
     """규칙별 1H 보호 수치 — (본절 발동, 본절 잠금, 추적 발동, 추적 간격, 이동 창구, 01:00 정리 여부).
 
@@ -3027,6 +3059,18 @@ def process_1h_dayswing(now_kst: datetime, state: dict) -> None:
                     state,
                 )
     if last["dt"].isoformat() == state.get("last_1h_bar"):
+        return
+    # 넓은 꼬리봉 차단 (2026-12-16): 이 봉이 휩쏘 봉이면 G1 진입만 건너뛴다.
+    #   MIT22 예약·체결(check_mit22_fill)은 위에서 이미 처리됐고 여기서 손대지 않는다.
+    #   차단은 스팸이 되지 않게 알림 없이 로그로만 남기고, 봉은 소비 처리해 다음 루프 재판정을 막는다.
+    _atr_ww = float(last.get("atr14", 55.0))
+    if wide_wick_block(last, _atr_ww):
+        state["last_1h_bar"] = last["dt"].isoformat()
+        save_bot_state(state)
+        _rng_ww = float(last["high"]) - float(last["low"])
+        _body_ww = abs(float(last["close"]) - float(last["open"]))
+        print(f"[넓은 꼬리봉 차단] {last['dt']:%m-%d %H:%M} 봉 폭 {_rng_ww:.1f}pt ≥ {WIDE_WICK_RANGE_ATR}×ATR {_atr_ww:.1f}"
+              f" · 몸통 {_body_ww:.1f}pt ≤ {WIDE_WICK_BODY_RATIO}×폭 {_rng_ww * WIDE_WICK_BODY_RATIO:.1f} — G1 진입 건너뜀")
         return
     c, pc = last["close"], prev["close"]
     sig_dir = None
@@ -4885,6 +4929,25 @@ def check_and_auto_update(force: bool = False, active_signal=None) -> None:
         if force:
             send_telegram(f"⚠️ 업데이트 확인 실패: {e}")
 
+
+def idle_log_due(last: dict, now_ts: float, key: tuple, interval: float = IDLE_LOG_INTERVAL_SEC) -> bool:
+    """터미널 '대기 중' 로그를 지금 찍을지 — 5분에 1회 또는 상태(key)가 바뀌었을 때만 True.
+
+    30초 폴링(시세 확인·신호 판정)은 그대로 두고 **이 출력만** 줄인다.
+    오류·진입·청산·자동 업데이트 같은 중요 로그는 이 함수를 거치지 않고 즉시 찍힌다.
+    last = {"key": ..., "ts": ...} 를 제자리에서 갱신한다(호출부 상태 보관용).
+    """
+    try:
+        same = key == last.get("key")
+        since = float(now_ts) - float(last.get("ts", 0.0))
+    except (TypeError, ValueError):
+        same, since = False, interval
+    if same and since < interval:
+        return False
+    last["key"], last["ts"] = key, float(now_ts)
+    return True
+
+
 def main() -> None:
     print("나스닥100 텔레그램 시그널 봇 시작 (최종 완전체 · HTS NQ 기준)...")
     start_bg_worker()  # 텔레그램 파일·차트 전송용 백그라운드 워커
@@ -4906,6 +4969,7 @@ def main() -> None:
     last_bias_refresh = datetime.now(KST)
     last_offset_refresh = datetime.now(KST)
     last_heartbeat_ts = time.time()
+    idle_log = {"key": None, "ts": 0.0}   # '대기 중' 터미널 로그 쓰로틀(5분 경과·상태 변경 시에만)
     tv_fail_count = 0
     tv_alerted = False
     plan = calc_position_plan(state["margin_krw"], state.get("consec_losses", 0))
@@ -5362,7 +5426,11 @@ def main() -> None:
                 print(f"[오류] {exc}")
 
         else:
-            print(f"[{now.strftime('%H:%M:%S')}] 대기 중 ({cached_bias[0]}, 증거금 {state['margin_krw']:,}원, 금일 {trades_today}/{MAX_TRADES_PER_DAY})")
+            _idle_key = (str(cached_bias[0]), int(cached_bias[1]) if len(cached_bias) > 1 else 0,
+                         int(state.get("margin_krw", 0)), int(trades_today),
+                         bool(state.get("active_1h_signal")), bool(_risk_locked(state, now)))
+            if idle_log_due(idle_log, time.time(), _idle_key):
+                print(f"[{now.strftime('%H:%M:%S')}] 대기 중 ({cached_bias[0]}, 증거금 {state['margin_krw']:,}원, 금일 {trades_today}/{MAX_TRADES_PER_DAY})")
 
         wait_until = time.time() + CHECK_INTERVAL_SEC
         while time.time() < wait_until:
