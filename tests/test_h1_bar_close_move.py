@@ -58,7 +58,7 @@ def test_move_at_close_then_check():
     bars = [m1(datetime(2026, 12, 4, 0, 59, tzinfo=KST), 27600.0, 27635.0, 27598.0, 27613.0),
             m1(datetime(2026, 12, 4, 1, 0, tzinfo=KST), 27612.5, 27620.0, 27610.0, 27615.0)]
     r = bot.h1_track_update(s, t, 27615.0, bars)
-    chk(r["moves"] == [("be", 27401.5, 27456.5)] and s["sl"] == 27456.5, "00시봉 고점 +183.5pt → 본절(+5) 1회 이동", str(r))
+    chk(r["moves"] == [("be", 27401.5, 27471.5)] and s["sl"] == 27471.5, "00시봉 고점 +183.5pt → 본절(+20) 1회 이동", str(r))
     chk(s["last_move_bar"] == "2026-12-04T00:00:00+09:00", "마감 봉 기록(같은 봉 두 번 이동 없음)", s["last_move_bar"])
     r2 = bot.h1_track_update(s, t + timedelta(seconds=40), 27615.0, [])
     chk(not r2["moves"], "같은 봉 재처리 없음", str(r2))
@@ -76,7 +76,7 @@ def test_move_at_close_then_check():
     bars = [m1(datetime(2026, 12, 4, 0, 59, tzinfo=KST), 27500.0, 27510.0, 27490.0, 27495.0),
             m1(datetime(2026, 12, 4, 1, 0, tzinfo=KST), 27470.0, 27472.0, 27440.0, 27445.0)]
     r = bot.h1_track_update(s, t, 27445.0, bars)
-    chk(s["sl"] == 27456.5 and r["exit_px"] == 27456.5, "01:00 본절 이동 → 01:00 봉에서 본절가 청산(+5pt)", str(r))
+    chk(s["sl"] == 27471.5 and r["exit_px"] == 27470.0, "01:00 본절 이동 → 본절선 아래에서 시작한 1분봉 시가 청산(27470, +18.5pt)", str(r))
 
 
 def test_window_and_gap():
@@ -91,7 +91,7 @@ def test_window_and_gap():
     ds["peak"] = 27560.0
     ds["last_move_bar"] = "2026-12-04T00:00:00+09:00"
     r = bot.h1_track_update(ds, t, 27550.0, [m1(datetime(2026, 12, 4, 1, 59, tzinfo=KST), 27550.0, 27560.0, 27545.0, 27550.0)])
-    chk(r["moves"] and ds["sl"] == 27520.0, "daily_sr: 매 봉 마감 이동(+108.5pt → 고점-40)", str(r) + str(ds["sl"]))
+    chk(r["moves"] and ds["sl"] == 27490.0, "daily_sr: 매 봉 마감 이동(+108.5pt → 고점-70)", str(r) + str(ds["sl"]))
 
     s = sig(sl=27456.5)
     t3 = datetime(2026, 12, 4, 3, 5, 30, tzinfo=KST)
@@ -108,7 +108,7 @@ def test_window_and_gap():
     sh["last_move_bar"] = "2026-12-03T22:00:00+09:00"   # 23:30 진입(22시봉 신호)
     r = bot.h1_track_update(sh, datetime(2026, 12, 4, 0, 0, 30, tzinfo=KST), 26960.0,
                             [m1(datetime(2026, 12, 3, 23, 59, tzinfo=KST), 26950.0, 26955.0, 26940.0, 26950.0)])
-    chk(sh["sl"] == 26995.0 and r["moves"], "숏 대칭: 23시봉 마감 +70pt → 본절(진입-5)", str(r) + str(sh["sl"]))
+    chk(sh["sl"] == 26980.0 and r["moves"], "숏 대칭: 23시봉 마감 +70pt → 본절(진입-20)", str(r) + str(sh["sl"]))
 
 
 def test_entry_key():
@@ -126,7 +126,7 @@ def test_entry_key():
     g = sig(last_move_bar=d23.isoformat())
     g["peak"] = 27560.0
     r = bot.h1_track_update(g, datetime(2026, 12, 4, 2, 10, 0, tzinfo=KST), 27550.0, [])
-    chk(r["moves"] and g["sl"] == 27456.5, "봇 00:50~02:10 꺼짐 → 놓친 00시봉 마감 이동을 복귀 때 반영", str(r))
+    chk(r["moves"] and g["sl"] == 27471.5, "봇 00:50~02:10 꺼짐 → 놓친 00시봉 마감 이동을 복귀 때 반영", str(r))
     s = sig(rule="bitgak", direction="SHORT", entry=30476.75, sl=30566.75, last_move_bar=d23.isoformat())
     s["peak"] = 30417.75
     r = bot.h1_track_update(s, datetime(2026, 12, 3, 23, 55, 20, tzinfo=KST), 30440.0, [])

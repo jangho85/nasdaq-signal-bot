@@ -108,8 +108,8 @@ def test_defaults():
     chk((bot.BITGAK_BE_TRIGGER_PTS, bot.BITGAK_TRAIL_START_PTS, bot.BITGAK_TRAIL_GAP_PTS,
          bot.BITGAK_BE_LOCK_PTS) == (50.0, 150.0, 70.0, 5.0),
         "빗각 전용 청산 150/70/50(본절 잠금 5pt)", "")
-    chk(bot.H1_BE_TRIGGER_PTS == 35.0 and bot.H1_TRAIL_START_PTS == 90.0 and bot.H1_TRAIL_GAP_PTS == 40.0,
-        "기존 4종 TR90/40 수치 불변", "")
+    chk(bot.H1_BE_TRIGGER_PTS == 35.0 and bot.H1_TRAIL_START_PTS == 90.0 and bot.H1_TRAIL_GAP_PTS == 70.0,
+        "daily_sr 보호 수치 = +35 / +90∓70 (③안 2026-12-15)", "")
     chk(bot.rule_kr("bitgak") == "빗각 돌파", "알림용 한글 이름", bot.rule_kr("bitgak"))
 
     saved = dict(bot._CFG)
@@ -356,12 +356,12 @@ def test_bitgak_exit():
 
 # ─────────────────────────────────────────────────────────────── (g)
 def test_four_rules_unchanged():
-    print("\n[(g) daily_sr 불변 — TR90/40 · 01:00 정리]")
+    print("\n[(g) daily_sr 청산 — ③안(+90∓70) · 01:00 정리]")
     st, msgs, _ = _track(_sig(rule="daily_sr"), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21040.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "daily_sr: +40pt → 본절 21005(TR90/40 그대로)",
+    chk(abs(st["active_1h_signal"]["sl"] - 21005.0) < 1e-9, "daily_sr: +40pt → 본절 21005(변경 없음)",
         str(st.get("active_1h_signal")))
     st, _, _ = _track(_sig(rule="daily_sr"), datetime(2026, 3, 6, 1, 30, tzinfo=KST), 21095.0)
-    chk(abs(st["active_1h_signal"]["sl"] - 21055.0) < 1e-9, "daily_sr: +95pt → 고점-40 추적", str(st.get("active_1h_signal")))
+    chk(abs(st["active_1h_signal"]["sl"] - 21025.0) < 1e-9, "daily_sr: +95pt → 고점-70 추적(③안)", str(st.get("active_1h_signal")))
     st, msgs, logs = _track(_sig(rule="daily_sr"), datetime(2026, 3, 6, 2, 0, tzinfo=KST), 21000.0)
     chk(st.get("active_1h_signal") is None, "daily_sr: 02:00 미보호 → 01:00 정리로 종료", str(st.get("active_1h_signal")))
     chk(any("01:00 마감 정리" in m for m in msgs), "daily_sr 정리 알림 유지", str(msgs))

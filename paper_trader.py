@@ -6,8 +6,9 @@
 (스케줄 액션 check.sh가 기록 후 sys.exit(1)로 조용히 끝나는 구조 유지).
 
 1H 진입 판정은 실전 1H 4종 정예(prevday_break → ema20_pullback → daily_sr → larry)와 같은 조건식·
-같은 손절/청산 수치(ATR14×1.1 동적 45~90pt, +35pt 본절(진입+5pt), +90pt부터 고점∓40pt = TR90/40)를
-쓴다. 다만 24시간 수집이므로 실전의 '23:30~00:59 창구 제한·세션당 1회'는 진입을 막지 않고
+같은 손절/청산 수치(ATR14×1.1 동적 45~90pt, 추세형은 +50pt 본절(진입+20pt)·+200pt부터 고점∓200pt,
+나머지는 +35pt 본절(진입+5pt)·+90pt부터 고점∓70pt = ③안 2026-12-15)를 쓴다. 다만 24시간 수집이므로
+실전의 '23:30~00:59 창구 제한·세션당 1회'는 진입을 막지 않고
 `in_main_window` 컬럼(본장 창구 진입 여부)으로만 표시해, 나중에 창구 안/밖 성적을 나눠 볼 수 있게 한다.
 
 호출(스케줄 액션 check.sh): paper_trader.step(bars, b1h, offset, log_dir="state")
@@ -47,10 +48,31 @@ MAX_BAR_AGE_SEC = 7800          # 실전과 동일: 마지막 1H 봉이 130분 �
 
 # 1H 보호 수치 — 실전 모듈(nasdaq_smart_signal H1_BE_*/H1_TRAIL_*)과 같아야 한다.
 # test_paper_sync ①이 두 값을 직접 대조해 어긋나면 실패시킨다.
+# ③안(2026-12-15): daily_sr·ema20_pullback 추적 폭 40→70pt.
 H1_BE_TRIGGER_PTS = 35.0   # +35pt 본절
 H1_BE_LOCK_PTS = 5.0       # 본절 손절선 = 진입±5pt
-H1_TRAIL_START_PTS = 90.0  # TR90/40: +90pt부터 추적
-H1_TRAIL_GAP_PTS = 40.0    # 추적 거리 = 고점∓40pt
+H1_TRAIL_START_PTS = 90.0  # ③안: +90pt부터 추적
+H1_TRAIL_GAP_PTS = 70.0    # ③안: 추적 거리 = 고점∓70pt (40→70)
+# 추세형 3종(larry·prevday_break·donchian_55) 전용 청산 — 실전 H1_TREND_* 와 같아야 한다(③안).
+# 실전과 같은 값으로 수집해야 '수집 데이터의 추세형 성적'이 실전과 어긋나지 않는다.
+H1_TREND_RULES = ("larry", "prevday_break", "donchian_55")
+H1_TREND_BE_TRIGGER_PTS = 50.0
+H1_TREND_BE_LOCK_PTS = 20.0        # ③안: 5→20pt
+H1_TREND_TRAIL_START_PTS = 200.0
+H1_TREND_TRAIL_GAP_PTS = 200.0     # ③안: 100→200pt
+
+
+def h1_exit_of(rule: str | None) -> dict:
+    """규칙별 1H 본절·추적 수치 — 실전 nasdaq_smart_signal.h1_exit_params 와 같은 값(③안).
+
+    (be=본절 발동pt, lock=본절 잠금pt, start=추적 발동pt, gap=추적 폭pt)
+    모의는 이동 창구(move_hours)·01:00 정리까지는 흔하지 않는다(24시간 수집용 단순 모델).
+    """
+    if rule in H1_TREND_RULES:
+        return {"be": H1_TREND_BE_TRIGGER_PTS, "lock": H1_TREND_BE_LOCK_PTS,
+                "start": H1_TREND_TRAIL_START_PTS, "gap": H1_TREND_TRAIL_GAP_PTS}
+    return {"be": H1_BE_TRIGGER_PTS, "lock": H1_BE_LOCK_PTS,
+            "start": H1_TRAIL_START_PTS, "gap": H1_TRAIL_GAP_PTS}
 
 # 규칙 → 매매일지 style 이름 (규칙별 성적을 나눠 보기 위한 표기)
 H1_STYLE = {
@@ -463,10 +485,16 @@ def _manage_5m(st: dict, last5: dict, offset: float, events: list, ldir: str, cp
 
 
 def _manage_1h(st: dict, last1: dict, offset: float, events: list, ldir: str, cpath: str, now: datetime) -> None:
-    """보유 1H 포지션 추적 — 실전 process_1h_dayswing과 동일(+35pt 본절 진입+5pt / +90pt부터 고점-40pt = TR90/40)."""
+    """보유 1H 포지션 추적 — 실전 process_1h_dayswing 과 동일한 규칙별 수치(③안).
+
+    추세형(larry·prevday_break·donchian_55): +50pt 본절(진입+20pt) / +200pt부터 고점∓200pt
+    나머지(daily_sr·ema20_pullback): +35pt 본절(진입+5pt) / +90pt부터 고점∓70pt
+    """
     p1 = st.get("pos_1h")
     if not p1:
         return
+    xp = h1_exit_of(p1.get("rule"))
+    be_trig, be_lock, tr_start, tr_gap = xp["be"], xp["lock"], xp["start"], xp["gap"]
     h1, l1 = float(last1["high"]), float(last1["low"])
     is_l = p1["dir"] == "LONG"
     hit = False
@@ -478,10 +506,10 @@ def _manage_1h(st: dict, last1: dict, offset: float, events: list, ldir: str, cp
         else:
             p1["pk"] = max(p1["pk"], h1)
             g = p1["pk"] - p1["ep"]
-            if g >= H1_TRAIL_START_PTS:
-                p1["sl"] = max(p1["sl"], round_tick(p1["pk"] - H1_TRAIL_GAP_PTS))
-            elif g >= H1_BE_TRIGGER_PTS and not p1.get("be"):
-                p1["sl"] = max(p1["sl"], round_tick(p1["ep"] + H1_BE_LOCK_PTS))
+            if g >= tr_start:
+                p1["sl"] = max(p1["sl"], round_tick(p1["pk"] - tr_gap))
+            elif g >= be_trig and not p1.get("be"):
+                p1["sl"] = max(p1["sl"], round_tick(p1["ep"] + be_lock))
                 p1["be"] = True
             if l1 <= p1["sl"]:
                 hit, ex, rsn = True, p1["sl"], "1H본절/추적"
@@ -491,10 +519,10 @@ def _manage_1h(st: dict, last1: dict, offset: float, events: list, ldir: str, cp
         else:
             p1["pk"] = min(p1["pk"], l1)
             g = p1["ep"] - p1["pk"]
-            if g >= H1_TRAIL_START_PTS:
-                p1["sl"] = min(p1["sl"], round_tick(p1["pk"] + H1_TRAIL_GAP_PTS))
-            elif g >= H1_BE_TRIGGER_PTS and not p1.get("be"):
-                p1["sl"] = min(p1["sl"], round_tick(p1["ep"] - H1_BE_LOCK_PTS))
+            if g >= tr_start:
+                p1["sl"] = min(p1["sl"], round_tick(p1["pk"] + tr_gap))
+            elif g >= be_trig and not p1.get("be"):
+                p1["sl"] = min(p1["sl"], round_tick(p1["ep"] - be_lock))
                 p1["be"] = True
             if h1 >= p1["sl"]:
                 hit, ex, rsn = True, p1["sl"], "1H본절/추적"
