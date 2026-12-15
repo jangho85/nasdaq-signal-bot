@@ -6,15 +6,15 @@
     "entry": 26003.75,
     "sl": 26093.75,
     "last_notified_sl": 26093.75,
-    "peak": 25969.6,
+    "peak": 25966.0,
     "be_notified": false,
     "source": "oanda",
     "is_switch": false,
-    "last_chk": 1797348803.1807332,
+    "last_chk": 1797348834.267834,
     "rule": "larry",
     "session_date": "2026-12-15",
     "last_move_bar": "2026-12-15T23:00:00+09:00"
   },
   "basis_offset": 283.0,
-  "updated_at": "2026-12-16T00:33:23.494399+09:00"
+  "updated_at": "2026-12-16T00:33:54.592500+09:00"
 }
