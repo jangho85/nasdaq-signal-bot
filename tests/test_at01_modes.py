@@ -107,7 +107,9 @@ def test_live_none_skips():
     bars = m13.make_1h_bars(80, datetime(2026, 3, 2, 15, 0, tzinfo=bot.KST))
     last = bars[-1]
     last["dt"] = datetime(2026, 3, 5, 22, 0, tzinfo=bot.KST)
-    last["low"] = last["open"] - 25.0
+    # 2026-12-16: 예전 꼬리(low=open-25)는 넓은 꼬리봉 차단 필터(폭≥1.5×ATR & 몸통≤0.4×폭)에
+    #   걸려 진입 자체가 없어진다 → 이 테스트의 관심사(진입가·재판정)만 남기고 일반 봉(폭 17·몸통 10)으로 둔다.
+    last["low"] = last["open"] - 5.0
     last["close"] = last["open"] + 10.0
     last["high"] = last["close"] + 2.0
     state = {"active_signal": None, "active_1h_signal": None, "last_1h_trade_date": "", "last_1h_bar": "",
