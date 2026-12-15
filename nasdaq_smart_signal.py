@@ -2467,6 +2467,7 @@ SUPP_KINDS = ("keltner30", "stoch4h")
 SUPP_NAME = {"keltner30": "30M 켈트너", "stoch4h": "4H 스토캐스틱"}
 SUPP_STATS = {"keltner30": "146건 · 승률 49.3% · PF 2.65 (MTM MDD -2,793만)",
               "stoch4h": "42건 · 승률 92.9% · PF 41.4 (표본 적음 · MTM MDD -2,664만)"}
+SUPP_EVAL_GRACE_SEC = 300            # 봉 마감 뒤 이 시간 안에서만 시세를 조회한다(폴링 부담 제한)
 _SUPP_LAST_EVAL: dict[str, str] = {}   # kind → 마지막으로 평가한 마감봉(재조회 방지 · 메모리만)
 
 
@@ -2641,6 +2642,17 @@ def build_supp_exit_message(kind: str, rec: dict, st: dict, state: dict) -> str:
 
 
 # ── 실행 루프 ──
+def _supp_closed_bar_start(now_kst: datetime, minutes: int) -> datetime:
+    """now 기준으로 가장 최근에 '마감된' 봉의 시작 시각 — KST 자정 경계(30M·4H 봉과 같은 정렬).
+
+    KST 는 UTC+9 라 4시간 봉은 UTC 기준으로 자르면 3시간 어긋난다 → 자정からの 경과분으로 계산한다.
+    """
+    since_midnight = now_kst.replace(second=0, microsecond=0) - now_kst.replace(hour=0, minute=0, second=0, microsecond=0)
+    mins = int(since_midnight.total_seconds() // 60)
+    start = (mins // minutes) * minutes - minutes
+    return now_kst.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(minutes=start)
+
+
 def process_supp_signals(now_kst: datetime, state: dict) -> None:
     """보조 2종 독립 시그널 — 기존 포지션과 무관하게 진입/청산 1줄씩 보낸다.
 
@@ -2651,8 +2663,14 @@ def process_supp_signals(now_kst: datetime, state: dict) -> None:
     supp = state.get("supp_signals")
     if not isinstance(supp, dict):
         supp = state["supp_signals"] = {}
-    for kind in SUPP_KINDS:
+    for kind, mins in (("keltner30", 30), ("stoch4h", 240)):
         rec = supp.get(kind) if isinstance(supp.get(kind), dict) else {}
+        # 봉 마감 직후 SUPP_EVAL_GRACE_SEC 안에서만 조회한다(30초마다 시세를 다시 받지 않게).
+        closed_start = _supp_closed_bar_start(now_kst, mins)
+        if (now_kst - (closed_start + timedelta(minutes=mins))).total_seconds() > SUPP_EVAL_GRACE_SEC:
+            continue
+        if _SUPP_LAST_EVAL.get(kind) == closed_start.isoformat():
+            continue
         try:
             bars = _supp_bars_30m(now_kst) if kind == "keltner30" else _supp_bars_4h(now_kst)
             st = keltner_status(bars) if (bars and kind == "keltner30") else (stoch_status(bars) if bars else None)
@@ -2662,6 +2680,8 @@ def process_supp_signals(now_kst: datetime, state: dict) -> None:
         if not bars or st is None:
             continue
         last = bars[-1]
+        if last["dt"] != closed_start:
+            continue          # 방금 마감한 봉이 아직 시세에 안 들어옴 → 다음 주기에 재시도
         bar_key = last["dt"].isoformat()
         bar_len = timedelta(minutes=30) if kind == "keltner30" else timedelta(hours=4)
         entry_dt = last["dt"] + bar_len
@@ -2671,8 +2691,6 @@ def process_supp_signals(now_kst: datetime, state: dict) -> None:
         open_ref = bool(rec.get("open")) and rec.get("bar") and last["dt"].isoformat() > str(rec.get("bar"))
         want_exit = bool(st.get("exit")) and open_ref
         if not (want_entry or want_exit):
-            continue
-        if _SUPP_LAST_EVAL.get(kind) == bar_key:
             continue
         if want_entry:
             cur = fetch_latest_price()
