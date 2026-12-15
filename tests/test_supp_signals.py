@@ -330,6 +330,38 @@ def test_stoch_events():
           str(state.get("supp_signals")))
 
 
+# ── ⑦-2 봉 마감 경계 게이트 ────────────────────────────────────────────────
+def test_eval_gate():
+    print("\n[⑦-2] 봉 마감 경계 — 마감 직후에만 조회(30초 폴링 부담 제한)")
+    check("30M 마감봉 시작 23:00", bot._supp_closed_bar_start(datetime(2026, 12, 3, 23, 30, 5, tzinfo=KST), 30)
+          == datetime(2026, 12, 3, 23, 0, tzinfo=KST), "")
+    check("30M 마감봉 시작 23:30(00:00 직후)", bot._supp_closed_bar_start(datetime(2026, 12, 4, 0, 0, 5, tzinfo=KST), 30)
+          == datetime(2026, 12, 3, 23, 30, tzinfo=KST), "")
+    check("4H 마감봉 시작 20:00(KST 자정 경계)", bot._supp_closed_bar_start(datetime(2026, 12, 4, 0, 0, 5, tzinfo=KST), 240)
+          == datetime(2026, 12, 3, 20, 0, tzinfo=KST), "")
+    check("4H 마감봉 시작 04:00", bot._supp_closed_bar_start(datetime(2026, 12, 4, 4, 2, tzinfo=KST), 240)
+          == datetime(2026, 12, 4, 0, 0, tzinfo=KST), "")
+
+    calls = []
+    bars = _bars30(datetime(2026, 12, 3, 23, 0, tzinfo=KST), 40)
+    _spike(bars, 21_000.0)
+    sends = []
+    state = {"basis_offset": 0.0, "manual_offset": True}
+    bot._SUPP_LAST_EVAL.clear()
+    p = _patched(sends)
+    p("_supp_bars_30m", lambda n: (calls.append(1), bars)[1])
+    p("_supp_bars_4h", lambda n: [])
+    try:
+        bot.process_supp_signals(datetime(2026, 12, 3, 23, 40, 5, tzinfo=KST), state)   # 마감 10분 경과
+        check("마감 10분 뒤에는 조회 안 함", calls == [] and sends == [], f"{len(calls)}회")
+        bot.process_supp_signals(datetime(2026, 12, 3, 23, 30, 5, tzinfo=KST), state)   # 마감 직후
+        check("마감 직후 1회 조회", len(calls) == 1 and len(sends) == 1, f"{len(calls)}회/{len(sends)}건")
+        bot.process_supp_signals(datetime(2026, 12, 3, 23, 30, 35, tzinfo=KST), state)  # 같은 봉 30초 뒤
+        check("같은 마감봉 재조회 없음", len(calls) == 1, f"{len(calls)}회")
+    finally:
+        p.restore()
+
+
 # ── ⑧ 탐색 엔진 대조(있을 때만) ────────────────────────────────────────────
 def test_engine_parity():
     print("\n[⑧] 탐색 엔진(all_ind_work) 대조")
@@ -369,6 +401,7 @@ def main():
     test_position_independent()
     test_exit_signal()
     test_stoch_events()
+    test_eval_gate()
     test_engine_parity()
     print(f"\n결과: {len(PASS)} PASS / {len(SKIP)} SKIP / {len(FAIL)} FAIL")
     return 1 if FAIL else 0
