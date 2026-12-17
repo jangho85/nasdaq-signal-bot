@@ -140,5 +140,11 @@ check("corner off only in practice", 'KillSwitch(STOP_FILE, corner=(mode != "pra
 check("corner check gated", "if self.corner and x <=" in win_src)
 check("hotkey not gated", "RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT" in win_src)
 
+# 8) 연습 모드는 텔레그램 없음, 시작 알림은 로컬만
+check("practice no telegram", 'Alerter(cfg, telegram=(mode != "practice"))' in app_src)
+a = app.Alerter({"TELEGRAM_BOT_TOKEN": "x", "TELEGRAM_CHAT_ID": "y"}, telegram=False)
+check("alerter disabled", a.token == "" and a.chat == "")
+check("start local only", 'else " / 마우스 왼쪽 위 모서리"), local_only=True)' in app_src)
+
 print(f"{PASS} PASS / {FAIL} FAIL")
 sys.exit(1 if FAIL else 0)
