@@ -426,18 +426,26 @@ def send_telegram_photo(photo_path: str, caption: str = "") -> bool:
     )
     body = b"".join(parts)
     url = f"https://api.telegram.org/bot{token}/sendPhoto"
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(body))},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.status == 200
-    except Exception as exc:
-        print(f"[텔레그램 차트 전송 오류] {exc}")
-        return False
+    # 일시적 네트워크 오류([Errno 104] Connection reset by peer, timeout 등)로 차트가 유실되지 않도록
+    # 최대 3회 시도한다. 시도마다 Request 객체를 새로 만든다(1초, 2초 간격).
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(body))},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception as exc:
+            last_exc = exc
+        if attempt < 2:
+            time.sleep(1.0 * (attempt + 1))
+    print(f"[텔레그램 차트 전송 오류] 3회 시도 실패: {last_exc}")
+    return False
 
 
 # ==================== 백그라운드 워커 (텔레그램 파일·차트 전송) ====================
