@@ -4,17 +4,17 @@
     "signal_id": "1797521903",
     "dir": "LONG",
     "entry": 27019.25,
-    "sl": 27039.25,
-    "last_notified_sl": 26929.25,
+    "sl": 27285.75,
+    "last_notified_sl": 27285.75,
     "peak": 27485.8,
     "be_notified": true,
     "source": "oanda",
     "is_switch": false,
-    "last_chk": 1797605998.0503194,
+    "last_chk": 1797606029.2809925,
     "rule": "larry",
     "session_date": "2026-12-17",
-    "last_move_bar": "2026-12-18T22:00:00+09:00"
+    "last_move_bar": "2026-12-18T23:00:00+09:00"
   },
   "basis_offset": 276.75,
-  "updated_at": "2026-12-18T23:59:58.429279+09:00"
+  "updated_at": "2026-12-19T00:00:30.974626+09:00"
 }
